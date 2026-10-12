@@ -416,10 +416,7 @@ fn execute(cli: Cli) -> Result<i32> {
         if let Err(e) = launchd::relearn_signatures() {
             eprintln!("cones: schedules may not fire: {e:#}");
         }
-        let home = dirs::home_dir().context("missing home directory")?;
-        if let Err(e) = cones::harness::install_skill(&state, &claude, &home) {
-            eprintln!("cones: the cones skill was not installed: {e:#}");
-        }
+        install_skill(&state, &claude);
         return cones::tui::run(
             &std::env::current_exe()?,
             &jobs_path,
@@ -565,6 +562,11 @@ fn execute(cli: Cli) -> Result<i32> {
             }
             let prompt = prompt.unwrap_or_default();
             let start = harness::start(kind, &dir, prompt.trim(), &policy)?;
+            if !print_command {
+                // The session about to start learns cones from the installed skill, and an
+                // agent may launch one before any dashboard has run this build.
+                install_skill(&state, &claude);
+            }
             if print_command {
                 let command = match start {
                     harness::Start::Background(c) => c,
@@ -1054,6 +1056,17 @@ fn comms(folder: &cones::coordinator::Folder, task: CommsTask) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// Install or upgrade the bundled `cones` skill; a failure is reported and never stops the
+/// command that asked.
+fn install_skill(state: &std::path::Path, claude: &std::path::Path) {
+    let installed = dirs::home_dir()
+        .context("missing home directory")
+        .and_then(|home| cones::harness::install_skill(state, claude, &home));
+    if let Err(e) = installed {
+        eprintln!("cones: the cones skill was not installed: {e:#}");
+    }
 }
 
 /// Launchers such as fzf hand children the `/dev/tty` clone device. Bun-based harnesses

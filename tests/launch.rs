@@ -497,6 +497,39 @@ fn a_launch_with_no_prompt_detaches_and_is_named_like_any_other() {
 }
 
 #[test]
+fn a_launch_installs_the_skill_the_new_session_will_read() {
+    // An agent can launch before any dashboard has run this build, and the session it starts
+    // learns cones from the installed skill.
+    let f = Fixture::new();
+    let bundled = include_str!("../assets/coordinator/skills/cones/SKILL.md");
+    let installed = [
+        f.path().join("claude/skills/cones/SKILL.md"),
+        f.path().join(".agents/skills/cones/SKILL.md"),
+    ];
+    let out = f.cones(
+        "ok",
+        &[
+            "launch",
+            "--dir",
+            f.work.to_str().unwrap(),
+            "--harness",
+            "claude",
+            "--print-command",
+            "a prompt",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    for path in &installed {
+        assert!(!path.exists(), "printing a command installed {path:?}");
+    }
+    let out = f.launch("ok", "claude", "a prompt");
+    assert!(out.status.success(), "{}", stderr(&out));
+    for path in &installed {
+        assert_eq!(fs::read_to_string(path).unwrap(), bundled, "{path:?}");
+    }
+}
+
+#[test]
 fn print_command_starts_nothing_and_keeps_naming_the_folder() {
     let f = Fixture::new();
     for harness in ["claude", "pi"] {

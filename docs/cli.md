@@ -324,7 +324,8 @@ not load it into existing sessions; `coordinator start` loads it only into the s
 The skills contain prose and no helpers.
 
 The [cones skill](../assets/coordinator/skills/cones/SKILL.md) tells any agent what cones can do for it,
-where to find the commands and how to change settings. The dashboard installs it on start into
+where to find the commands and how to change settings. The dashboard on start, and `cones
+launch` before it starts a session, install it into
 `skills/cones/SKILL.md` under the Claude Code home and `~/.agents/skills`, which Codex, pi and
 OpenCode read. `STATE_DIR/skill/cones/SKILL.md` records the installed text: a copy still equal
 to it follows upgrades, while one edited or deleted afterwards, or present before the first
