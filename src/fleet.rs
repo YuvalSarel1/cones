@@ -1880,6 +1880,18 @@ pub fn pass_usage(pids: impl Iterator<Item = u32>) -> HashMap<u32, Usage> {
     pass_table("/bin/ps").map_or_else(|_| HashMap::new(), |table| usage_in(&table, pids))
 }
 
+/// Processor share of every process outside the listed pids' trees: load on the machine that
+/// no session row shows, such as a dev server an agent detached or a harness's spare process.
+pub fn pass_outside_cpu(pids: impl Iterator<Item = u32>) -> Option<f32> {
+    let table = pass_table("/bin/ps").ok()?;
+    let inside: f32 = usage_in(&table, pids).values().map(|u| u.cpu).sum();
+    let all: f32 = process_lines(&table)
+        .iter()
+        .map(|l| recent_cpu(l.pid, l.cpu))
+        .sum();
+    Some((all - inside).max(0.0))
+}
+
 fn usage_in(table: &str, pids: impl Iterator<Item = u32>) -> HashMap<u32, Usage> {
     let wanted: std::collections::HashSet<u32> = pids.collect();
     if wanted.is_empty() {

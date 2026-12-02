@@ -12,7 +12,10 @@ The summary counts working, input, idle and done sessions, and failed ones, afte
 while there are any. A blue `❯ shell`
 count joins them while a session's turn has ended with a background shell still running; only
 Claude Code reports that, see [state](harness.md#state). That ended turn is an unread completion
-like any other. `! stale` means a
+like any other. `N% other` ends the line: the processor share, in percent of one core, of
+every process outside the sessions' process trees, such as a dev server an agent started
+detached or a harness's spare process. The kernel keeps no link from those back to a session,
+so no row is charged for them. `! stale` means a
 read failed: previous rows remain visible with the error until a refresh succeeds.
 
 A green `✉` before the title marks an unread completion. Viewing its painted live pane or focusing its loaded output

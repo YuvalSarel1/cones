@@ -1078,6 +1078,17 @@ fn fleet_view_lists_live_sessions_and_collapses_cones_runs() {
         "three pinned header lines count the run's agent with the loose one: {}",
         plain(lines[1])
     );
+    // The machine's processor share outside every session's tree follows the counts; its value
+    // is live, so only its shape is fixed.
+    let summary = plain(lines[1]);
+    let outside = summary
+        .split_once("✓ 0 done  ")
+        .and_then(|(_, tail)| tail.split_once("% other"))
+        .map(|(n, _)| n.to_owned());
+    assert!(
+        outside.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())),
+        "the summary ends with the share outside sessions: {summary}"
+    );
     let names = lines.iter().find(|l| l.contains("context")).unwrap();
     assert!(
         names.starts_with("hdr\t-\t")

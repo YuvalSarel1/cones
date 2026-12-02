@@ -413,6 +413,8 @@ pub struct Data {
     /// The row under the cursor, filled by the dashboard: a run there stays among the sessions
     /// once it is read, so it never leaves from under its reader.
     pub selected: Option<String>,
+    /// Processor share outside every session's process tree, for the header.
+    pub outside_cpu: Option<f32>,
     diagnostics: Option<LoadDiagnostics>,
 }
 
@@ -467,6 +469,8 @@ impl Data {
         // session to the ledger, so drop the row after the hand-off instead of before it,
         // or the hidden run comes back as an agent row for the user to delete again.
         runs.retain(|r| !hidden.contains(&r.started.run_id));
+        let outside_cpu =
+            fleet::pass_outside_cpu(sessions.iter().chain(&run_sessions).filter_map(|s| s.pid));
         let hosts: Vec<_> = terminal_host::records(state)
             .into_iter()
             .filter(|h| {
@@ -617,6 +621,7 @@ impl Data {
             sort: config::file_sort(jobs_path).unwrap_or_default(),
             unread: HashSet::new(),
             selected: None,
+            outside_cpu,
             diagnostics,
         })
     }
@@ -856,6 +861,11 @@ impl Data {
                 style.add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(format!(" {title}"), style));
+            spans.push(sep());
+        }
+        // Last, so a narrow header clips it before any count.
+        if let Some(cpu) = self.outside_cpu {
+            spans.push(Span::styled(format!("{cpu:.0}% other"), dim()));
             spans.push(sep());
         }
         spans.pop();
