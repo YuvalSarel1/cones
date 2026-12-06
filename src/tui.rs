@@ -945,9 +945,11 @@ impl Data {
         let mut chosen: HashSet<&str> = HashSet::new();
         let pin = Place::Tag(crate::places::PINNED.into());
         // Unless worktrees are folders of their own, the worktree a session runs in names a
-        // heading inside its repository's folder.
+        // heading inside its repository's folder, when that is the folder it is listed in: one
+        // launched elsewhere that moved into a worktree stays a plain row of its launch folder.
         let tree_heading = |s: &Session| {
             self.repo_of(s.dir())
+                .filter(|repo| self.folder_name(repo) == self.home_folder(s))
                 .and(self.trees.get(s.dir()))
                 .and_then(|top| top.file_name())
                 .map(|name| format!("{TREE_HEADING}{}", name.to_string_lossy()))

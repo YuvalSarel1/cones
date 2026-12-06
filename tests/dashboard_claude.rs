@@ -1256,6 +1256,47 @@ fn worktrees_as_folders_head_each_worktree_like_any_folder() {
     d.quit();
 }
 
+/// The 2026-12-06 report: a session launched in a folder outside the repository that later
+/// `cd`s into a worktree stays a plain row of its launch folder. Its folder came from the
+/// launch, its `⑂` heading from where it works, so the launch folder grew a worktree heading
+/// over the session.
+#[test]
+fn a_session_that_moved_into_a_worktree_gets_no_heading_in_its_launch_folder() {
+    let Worktree {
+        mut d,
+        tree,
+        _sessions,
+        ..
+    } = worktree("claude-worktree-moved");
+    let outside = d.path("notes");
+    fs::create_dir_all(&outside).unwrap();
+    let outside = outside.canonicalize().unwrap();
+    let moved = seed(&d, &tree, 4, "Mac overheating", "idle", Some("idle"));
+    let state = d
+        .home()
+        .join(".claude/jobs")
+        .join(&moved.short)
+        .join("state.json");
+    fs::write(
+        &state,
+        json!({"state": "idle", "tempo": "idle", "sessionId": moved.id,
+               "cwd": outside.to_string_lossy()})
+        .to_string(),
+    )
+    .unwrap();
+    d.start();
+
+    let screen = d.wait_text("Mac overheating");
+    let at = heading(&screen, &outside.display().to_string()).unwrap_or_else(|| panic!("{screen}"));
+    assert_eq!(row(&screen, "Mac overheating"), at + 1, "{screen}");
+    assert_eq!(
+        screen.matches(&format!("─ ⑂ {}", leaf(&tree))).count(),
+        1,
+        "only the repository's folder heads the worktree:\n{screen}"
+    );
+    d.quit();
+}
+
 /// Idan's ask: a worktree session is tagged without leaving its repository. ctrl+l names the
 /// repository as the session's folder; a tag checked with it nests inside the repository's
 /// heading in the tag colour, a branch of the folder's tree, and the session is listed once,
