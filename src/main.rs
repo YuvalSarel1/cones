@@ -229,7 +229,6 @@ enum Action {
     /// it as a background task, so its exit wakes you; see docs/cli.md.
     Wait {
         /// Full session ids as `cones ls` prints them, a job's session included.
-        #[arg(required = true)]
         ids: Vec<String>,
         /// Give up after this many seconds, fractions allowed, and exit 2. It does not limit or
         /// stop any session.
@@ -1069,6 +1068,13 @@ fn execute(cli: Cli) -> Result<i32> {
             }))
         }
         Action::Wait { ids, timeout } => {
+            // Not clap's `required`: its usage error exits 2, which a watcher loop reads as a
+            // timeout and re-arms at once. An empty list from a drained id file is an error.
+            ensure!(
+                !ids.is_empty(),
+                "no session ids to wait on; an empty list means nothing is left to watch, so stop \
+                 the loop"
+            );
             match cones::launch::wait(&state, &claude, &jobs_path, &ids, None, timeout)? {
                 Some(settled) => print!("{settled}"),
                 None => {

@@ -143,7 +143,9 @@ that crashes, stops to ask for input or forgets sends nothing, so also launch it
 `cones launch --wait ...` as a background task: that command exits when the harness reports
 the worker stopped, and its exit wakes you. For a worker already running, after you send it
 more work, `cones wait ID...` as a background task does the same. Then read the worker's
-report.
+report. In a shell loop around `cones wait`, stop on any exit but 0 or 2, check the id list by
+content (`[[ -n $(<ids) ]]`, not `-s`), drop each settled id before waiting again, and kill the
+loop before you end; a detached watcher outlives you and burns a core.
 
 New work for a worker you stopped goes to `cones send` if `cones ls` still lists it, as a
 stopped Codex thread stays; otherwise `cones resume ID` and check `cones ls` before sending, or

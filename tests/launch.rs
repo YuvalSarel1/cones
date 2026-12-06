@@ -1680,6 +1680,15 @@ fn wait_returns_when_a_named_session_settles_including_a_job_s() {
     let out = f.cones("ok", &["wait", &id]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), format!("{id}\tidle"));
+    // An empty id list, as `cones wait $(cat ids)` gives once the file is drained, exits 1 at
+    // once, never 2: a watcher loop reads 2 as a timeout and re-arms, spinning forever.
+    let out = f.cones("ok", &["wait"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("no session ids to wait on"),
+        "{}",
+        stderr(&out)
+    );
     // A prefix is refused at once, naming the full id, and is never reported as settled.
     let out = f.cones("ok", &["wait", &id[..8], "--timeout", "30"]);
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));

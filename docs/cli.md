@@ -351,6 +351,12 @@ running. An agent runs it as a background task, so the exit wakes it; the state 
 look, not that the task is done. `launch --wait` uses the same watch, but ignores a state
 reported before the new session's first turn.
 
+Exit 0 means a session settled, 2 a timeout, and 1 anything else: no ids, an unknown id or a
+prefix. A script that waits in a loop drops the settled id before waiting again, stops on any
+exit other than 0 or 2, and tests its id list by content, not file size, since a file holding a
+single newline is not empty. Each pass costs a roster read, so a loop that ignores the exit
+code spins a core. End such a loop with the agent that started it; never leave one detached.
+
 ### Sending a note
 
 ```sh
