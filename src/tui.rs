@@ -404,6 +404,8 @@ pub struct Data {
     trees: BTreeMap<PathBuf, PathBuf>,
     /// Head each linked worktree as a folder of its own, as `worktrees: folder` says.
     pub tree_folders: bool,
+    /// Head a worktree's sessions with `⑂` inside its repository's folder, unless `worktrees: repo`.
+    pub tree_headings: bool,
     /// Group ids folded with ←, as `state/folded.json` keeps them.
     pub folded: BTreeSet<String>,
     /// The order of sessions inside each group, as `sort` says.
@@ -617,6 +619,7 @@ impl Data {
             roots,
             trees,
             tree_folders: config::worktree_folders(jobs_path),
+            tree_headings: config::worktree_headings(jobs_path),
             folded: BTreeSet::new(),
             sort: config::file_sort(jobs_path).unwrap_or_default(),
             unread: HashSet::new(),
@@ -949,6 +952,7 @@ impl Data {
         // launched elsewhere that moved into a worktree stays a plain row of its launch folder.
         let tree_heading = |s: &Session| {
             self.repo_of(s.dir())
+                .filter(|_| self.tree_headings)
                 .filter(|repo| self.folder_name(repo) == self.home_folder(s))
                 .and(self.trees.get(s.dir()))
                 .and_then(|top| top.file_name())
@@ -5337,9 +5341,9 @@ const FIELDS: [Field; 81] = [
         name: "worktrees",
         short: "worktree sessions",
         hint: "List worktree sessions in their repository's folder.",
-        long: "nested lists a linked worktree's sessions in its repository's folder, under a ⑂ heading of their own. folder lists every worktree as a folder of its own, with its own heading and tags.",
+        long: "nested lists a linked worktree's sessions in its repository's folder, under a ⑂ heading of their own. repo lists them among the repository's own, each naming its worktree dim after its title. folder lists every worktree as a folder of its own, with its own heading and tags.",
         builtin: "nested",
-        input: Answer::Pick(&["-", "nested", "folder"]),
+        input: Answer::Pick(&["-", "nested", "folder", "repo"]),
     },
     Field {
         group: "cones",
@@ -8128,6 +8132,7 @@ fn sort_value(jobs_path: &Path) -> String {
 fn worktrees_value(jobs_path: &Path) -> String {
     match config::file_worktrees(jobs_path) {
         Some(config::Worktrees::Nested) => "nested".into(),
+        Some(config::Worktrees::Repo) => "repo".into(),
         Some(config::Worktrees::Folder) => "folder".into(),
         None => String::new(),
     }
@@ -14146,6 +14151,7 @@ impl App {
                             return;
                         }
                         self.data.tree_folders = config::worktree_folders(&self.jobs_path);
+                        self.data.tree_headings = config::worktree_headings(&self.jobs_path);
                     }
                 }
                 // And the session order.

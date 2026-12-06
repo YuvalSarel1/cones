@@ -412,12 +412,14 @@ pub struct JobsFile {
 }
 
 /// `nested` lists a linked worktree's sessions in its repository's folder, under a heading of
-/// their own; `folder` lists a worktree as a folder of its own. `repo` and `flat`, earlier names, read as `nested`.
+/// their own; `repo` lists them among the repository's own, each naming its worktree; `folder`
+/// lists a worktree as a folder of its own. `flat`, an earlier name, reads as `repo`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Worktrees {
-    #[serde(alias = "repo", alias = "flat")]
     Nested,
+    #[serde(alias = "flat")]
+    Repo,
     Folder,
 }
 
@@ -994,6 +996,12 @@ pub fn file_highlight(path: &Path) -> Option<String> {
 /// lists its sessions in the repository's folder.
 pub fn worktree_folders(path: &Path) -> bool {
     file_worktrees(path) == Some(Worktrees::Folder)
+}
+
+/// Whether a linked worktree's sessions get a `⑂` heading inside their repository's folder;
+/// `worktrees: repo` lists them among the repository's own.
+pub fn worktree_headings(path: &Path) -> bool {
+    file_worktrees(path) != Some(Worktrees::Repo)
 }
 
 /// The session order inside groups, read without applying defaults.

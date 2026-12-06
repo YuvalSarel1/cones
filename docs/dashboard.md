@@ -155,7 +155,8 @@ stay in one column: a folder's own rows, then its tags, `├─` for each and `�
 with a tag's rows one level further in. A linked Git worktree's sessions sit in their
 repository's folder under a heading of its own, `└─ ⑂ NAME`, at the tags' level. A worktree
 session listed elsewhere, under a tag, names its worktree dim after its title,
-`fix pager · in ⑂ NAME`. [`worktrees: folder`](jobs.md#list-settings) lists every
+`fix pager · in ⑂ NAME`. [`worktrees: repo`](jobs.md#list-settings) lists every
+worktree session that way, among its repository's own, and `worktrees: folder` lists every
 worktree as a folder of its own instead. Every heading counts its sessions that are working, at a shell,
 waiting for input, failed or done, in the header's marks and colours, after its name; idle
 sessions go uncounted.

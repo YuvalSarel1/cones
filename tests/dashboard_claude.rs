@@ -1256,6 +1256,54 @@ fn worktrees_as_folders_head_each_worktree_like_any_folder() {
     d.quit();
 }
 
+/// `worktrees: repo` lists a worktree's sessions among the repository's own, with no `⑂`
+/// heading: each names its worktree dim after its title, and none is indented beneath another.
+#[test]
+fn worktrees_repo_lists_worktree_sessions_among_the_repository_s_own() {
+    let Worktree {
+        mut d,
+        main,
+        tree,
+        _sessions,
+        ..
+    } = worktree("claude-worktree-repo");
+    let yaml = fs::read_to_string(d.path("jobs.yaml")).unwrap();
+    fs::write(d.path("jobs.yaml"), format!("{yaml}worktrees: repo\n")).unwrap();
+    d.start();
+
+    let screen = d.wait_text("Autoscaling plan");
+    d.capture("worktree-repo");
+    let at = heading(&screen, &main.display().to_string()).unwrap_or_else(|| panic!("{screen}"));
+    assert_eq!(
+        heading(&screen, &tree.display().to_string()),
+        None,
+        "{screen}"
+    );
+    assert!(
+        !screen.contains(&format!("─ ⑂ {}", leaf(&tree))),
+        "{screen}"
+    );
+    for title in [
+        "Rank tenants",
+        "Cost visibility dashboard",
+        "Autoscaling plan",
+    ] {
+        assert!(row(&screen, title) > at, "{title}:\n{screen}");
+        assert_eq!(
+            column(&screen, title),
+            column(&screen, "Rank tenants"),
+            "{title}:\n{screen}"
+        );
+    }
+    for title in ["Cost visibility dashboard", "Autoscaling plan"] {
+        assert!(
+            line_of(&screen, title).contains(&format!("· in ⑂ {}", leaf(&tree))),
+            "{title}:\n{screen}"
+        );
+    }
+    d.quit();
+}
+
 /// The 2026-12-06 report: a session launched in a folder outside the repository that later
 /// `cd`s into a worktree stays a plain row of its launch folder. Its folder came from the
 /// launch, its `⑂` heading from where it works, so the launch folder grew a worktree heading
