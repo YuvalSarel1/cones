@@ -2542,7 +2542,20 @@ fn table(
         let now = rows
             .iter()
             .filter_map(|r| r.get(c))
-            .map(|(t, _)| Span::raw(t.as_str()).width())
+            // The dim `· in` folder or worktree after a title widens its column only up to
+            // `SUFFIX_UNTIL`; past that it is clipped, so one long name does not push the
+            // other columns right.
+            .map(|(t, _)| {
+                let full = Span::raw(t.as_str()).width();
+                match fitted == Some(c) {
+                    true => full.min(
+                        Span::raw(t.split(ELSEWHERE).next().unwrap_or(t))
+                            .width()
+                            .max(SUFFIX_UNTIL),
+                    ),
+                    false => full,
+                }
+            })
             .max()
             .unwrap_or(0);
         *w = if fitted == Some(c) {
@@ -2556,8 +2569,16 @@ fn table(
             let n = r.len();
             r.into_iter()
                 .enumerate()
-                .flat_map(|(c, (text, style))| {
-                    let pad = widths[c] - Span::raw(text.as_str()).width()
+                .flat_map(|(c, (mut text, style))| {
+                    if Span::raw(text.as_str()).width() > widths[c] {
+                        let cut = clip(&text, widths[c]);
+                        // A cut through the ` · in ` marker drops the folder whole.
+                        text = match cut.contains(ELSEWHERE) {
+                            true => cut,
+                            false => text.split(ELSEWHERE).next().unwrap_or("").to_owned(),
+                        };
+                    }
+                    let pad = widths[c].saturating_sub(Span::raw(text.as_str()).width())
                         + if c + 1 == n { 0 } else { 2 };
                     split_meter(format!("{text}{:pad$}", ""), style)
                 })
@@ -3719,6 +3740,8 @@ const UNREAD: &str = "✉";
 const LAUNCHED: &str = "⚙";
 /// Leads the folder a launch works in when it is listed under a launcher elsewhere, drawn dim.
 const ELSEWHERE: &str = " · in ";
+/// The title column width a title's ` · in` suffix may grow it to: a clipped title and its tree.
+const SUFFIX_UNTIL: usize = 46;
 
 fn brand(harness: &str) -> Style {
     harness::by_name(harness)
