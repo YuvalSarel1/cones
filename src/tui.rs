@@ -404,7 +404,7 @@ pub struct Data {
     trees: BTreeMap<PathBuf, PathBuf>,
     /// Head each linked worktree as a folder of its own, as `worktrees: folder` says.
     pub tree_folders: bool,
-    /// Head a worktree's sessions with `⑂` inside its repository's folder, unless `worktrees: repo`.
+    /// Head a worktree's sessions with `⑂` inside its repository's folder, unless `worktrees: inline`.
     pub tree_headings: bool,
     /// Group ids folded with ←, as `state/folded.json` keeps them.
     pub folded: BTreeSet<String>,
@@ -5364,9 +5364,9 @@ const FIELDS: [Field; 81] = [
         name: "worktrees",
         short: "worktree sessions",
         hint: "List worktree sessions in their repository's folder.",
-        long: "nested lists a linked worktree's sessions in its repository's folder, under a ⑂ heading of their own. repo lists them among the repository's own, each naming its worktree dim after its title. folder lists every worktree as a folder of its own, with its own heading and tags.",
+        long: "nested lists a linked worktree's sessions in its repository's folder, under a ⑂ heading of their own. inline lists them among the repository's own, each naming its worktree dim after its title. folder lists every worktree as a folder of its own, with its own heading and tags.",
         builtin: "nested",
-        input: Answer::Pick(&["-", "nested", "folder", "repo"]),
+        input: Answer::Pick(&["-", "nested", "folder", "inline"]),
     },
     Field {
         group: "cones",
@@ -8155,7 +8155,7 @@ fn sort_value(jobs_path: &Path) -> String {
 fn worktrees_value(jobs_path: &Path) -> String {
     match config::file_worktrees(jobs_path) {
         Some(config::Worktrees::Nested) => "nested".into(),
-        Some(config::Worktrees::Repo) => "repo".into(),
+        Some(config::Worktrees::Inline) => "inline".into(),
         Some(config::Worktrees::Folder) => "folder".into(),
         None => String::new(),
     }

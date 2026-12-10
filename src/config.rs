@@ -412,14 +412,16 @@ pub struct JobsFile {
 }
 
 /// `nested` lists a linked worktree's sessions in its repository's folder, under a heading of
-/// their own; `repo` lists them among the repository's own, each naming its worktree; `folder`
-/// lists a worktree as a folder of its own. `flat`, an earlier name, reads as `repo`.
+/// their own; `inline` lists them among the repository's own, each naming its worktree; `folder`
+/// lists a worktree as a folder of its own. A shipped value never takes a new meaning: `repo`
+/// reads as `nested`, as it did from 0.4.37 to 0.4.41, and `flat` as `inline`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Worktrees {
+    #[serde(alias = "repo")]
     Nested,
     #[serde(alias = "flat")]
-    Repo,
+    Inline,
     Folder,
 }
 
@@ -999,9 +1001,9 @@ pub fn worktree_folders(path: &Path) -> bool {
 }
 
 /// Whether a linked worktree's sessions get a `⑂` heading inside their repository's folder;
-/// `worktrees: repo` lists them among the repository's own.
+/// `worktrees: inline` lists them among the repository's own.
 pub fn worktree_headings(path: &Path) -> bool {
-    file_worktrees(path) != Some(Worktrees::Repo)
+    file_worktrees(path) != Some(Worktrees::Inline)
 }
 
 /// The session order inside groups, read without applying defaults.

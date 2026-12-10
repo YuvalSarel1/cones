@@ -1256,23 +1256,23 @@ fn worktrees_as_folders_head_each_worktree_like_any_folder() {
     d.quit();
 }
 
-/// `worktrees: repo` lists a worktree's sessions among the repository's own, with no `⑂`
+/// `worktrees: inline` lists a worktree's sessions among the repository's own, with no `⑂`
 /// heading: each names its worktree dim after its title, and none is indented beneath another.
 #[test]
-fn worktrees_repo_lists_worktree_sessions_among_the_repository_s_own() {
+fn worktrees_inline_lists_worktree_sessions_among_the_repository_s_own() {
     let Worktree {
         mut d,
         main,
         tree,
         _sessions,
         ..
-    } = worktree("claude-worktree-repo");
+    } = worktree("claude-worktree-inline");
     let yaml = fs::read_to_string(d.path("jobs.yaml")).unwrap();
-    fs::write(d.path("jobs.yaml"), format!("{yaml}worktrees: repo\n")).unwrap();
+    fs::write(d.path("jobs.yaml"), format!("{yaml}worktrees: inline\n")).unwrap();
     d.start();
 
     let screen = d.wait_text("Autoscaling plan");
-    d.capture("worktree-repo");
+    d.capture("worktree-inline");
     let at = heading(&screen, &main.display().to_string()).unwrap_or_else(|| panic!("{screen}"));
     assert_eq!(
         heading(&screen, &tree.display().to_string()),
@@ -1298,6 +1298,37 @@ fn worktrees_repo_lists_worktree_sessions_among_the_repository_s_own() {
     for title in ["Cost visibility dashboard", "Autoscaling plan"] {
         assert!(
             line_of(&screen, title).contains(&format!("· in ⑂ {}", leaf(&tree))),
+            "{title}:\n{screen}"
+        );
+    }
+    d.quit();
+}
+
+/// The 2026-12-09 report: a `jobs.yaml` saved with `worktrees: repo` while it read as `nested`
+/// lost its `⑂` headings when 0.4.42 gave `repo` a new meaning. A shipped value keeps its last
+/// meaning, so `repo` heads the worktree inside its repository's folder, as `nested` does.
+#[test]
+fn worktrees_repo_saved_by_an_earlier_release_still_heads_each_worktree() {
+    let Worktree {
+        mut d,
+        main,
+        tree,
+        _sessions,
+        ..
+    } = worktree("claude-worktree-repo");
+    let yaml = fs::read_to_string(d.path("jobs.yaml")).unwrap();
+    fs::write(d.path("jobs.yaml"), format!("{yaml}worktrees: repo\n")).unwrap();
+    d.start();
+
+    let screen = d.wait_text("Autoscaling plan");
+    d.capture("worktree-repo");
+    let at = heading(&screen, &main.display().to_string()).unwrap_or_else(|| panic!("{screen}"));
+    let sub = format!("└─ ⑂ {}", leaf(&tree));
+    assert_eq!(row(&screen, &sub), at + 2, "{screen}");
+    for title in ["Cost visibility dashboard", "Autoscaling plan"] {
+        assert!(row(&screen, title) > at + 2, "{title}:\n{screen}");
+        assert!(
+            !line_of(&screen, title).contains("· in ⑂"),
             "{title}:\n{screen}"
         );
     }
