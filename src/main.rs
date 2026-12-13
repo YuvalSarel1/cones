@@ -276,7 +276,8 @@ enum Action {
         /// The conversation's full id as `cones search` or `cones ls` prints it.
         id: String,
         question: String,
-        /// The model the fork answers on, instead of the configured default.
+        /// The model the fork answers on, instead of a Claude conversation's own or, for other
+        /// harnesses, the configured default. Another model reads the context uncached.
         #[arg(long)]
         model: Option<String>,
         /// Give up after this many seconds, fractions allowed, end the fork and exit 2.

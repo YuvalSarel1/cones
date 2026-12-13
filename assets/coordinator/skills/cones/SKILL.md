@@ -50,8 +50,9 @@ built on the same commands, so you can reach as far as the owner does.
    jobs. `cones config` prints the file, the rules and the full reference.
 
 Reading never touches the session being read: `ls`, `show` and `search` attach, resume and
-wake nothing. No cones command calls a model, though a note you send can start the recipient's
-turn.
+wake nothing. Two commands do call a model: `cones btw` runs one over the session's whole
+context to answer, and `cones compact` has the session's harness summarize it. A note you send
+can also start the recipient's turn.
 
 ## Finding the commands
 
@@ -78,9 +79,9 @@ session's context through its harness's own `/compact`.
 
 Asked to "arrange my sessions", list them with `cones ls --json` and `cones place`, which
 prints the place each already sits in. For a session whose title does not say what it is about,
-ask it with `cones btw ID "what are you working on, and for whom?"`. Propose tags that group
-the work, such as one per person or question, and clearer names, and wait for the owner to
-agree. Then apply them with `cones place ID set "# NAME"` (or `"folder › # NAME"` for a heading
+read `cones show ID --tail 5`, which calls no model; only when that does not tell you, ask it
+with `cones btw ID "what are you working on, and for whom?"`. Propose tags that group the work,
+such as one per person or question, and clearer names, and wait for the owner to agree. Then apply them with `cones place ID set "# NAME"` (or `"folder › # NAME"` for a heading
 inside its folder), `cones place ID remove` to return it to its folder's list, and
 `cones rename ID NAME`. A session sits in exactly one place, and `set` moves it out of the one it
 was in; a place changes only where the dashboard lists it, never its folder or where it runs.

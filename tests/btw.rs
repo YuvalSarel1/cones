@@ -293,6 +293,62 @@ fn every_harness_answers_from_a_read_only_fork_it_keeps_nothing_of() {
     }
 }
 
+/// A Claude fork runs on the model and effort the conversation's last answer ran on, whatever the
+/// configured defaults are, so it shares that conversation's prompt cache. An error placeholder
+/// and a half-written last line are not answers. `--model` still wins, and what the transcript
+/// does not name in a form every provider takes is the default.
+#[test]
+fn a_claude_fork_runs_on_the_conversation_s_own_model_and_effort() {
+    let f = Fixture::new();
+    fs::write(
+        &f.jobs,
+        "version: 4\ndefaults:\n  model: opus[1m]\n  effort: medium\njobs: []\n",
+    )
+    .unwrap();
+    let claude = f.conversations().remove(0);
+    let first = fs::read_to_string(&claude).unwrap();
+    let answer = |model: &str, effort: &str| {
+        json!({"type":"assistant","effort":effort,
+               "timestamp":"2026-10-17T10:00:02Z","message":{"model":model,"content":[]}})
+        .to_string()
+    };
+    let flags = |lines: &[String], extra: &[&str]| {
+        fs::write(&claude, format!("{first}{}", lines.join("\n"))).unwrap();
+        let out = f.cones("ok", &[&["btw"], extra, &[CLAUDE, "why?"]].concat());
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let args = args(&f.asked().pop().unwrap());
+        let end = args.iter().position(|a| a == "--").unwrap();
+        let start = args.iter().position(|a| a == "--model").unwrap();
+        args[start..end].to_vec()
+    };
+    let own = [
+        answer("claude-opus-5-5", "high"),
+        answer("claude-sonnet-5-5", "low"),
+        json!({"type":"assistant","message":{"model":"<synthetic>","content":[]}}).to_string(),
+        r#"{"type":"assistant","effort":"max","mess"#.to_owned(),
+    ];
+    assert_eq!(
+        flags(&own, &[]),
+        ["--model", "claude-sonnet-5-5", "--effort", "low"]
+    );
+    assert_eq!(
+        flags(&own, &["--model", "opus"]),
+        ["--model", "opus", "--effort", "low"]
+    );
+    assert_eq!(
+        flags(
+            &[answer("anthropic.claude-haiku-4-5-20251001-v1:0", "low")],
+            &[]
+        ),
+        ["--model", "opus[1m]", "--effort", "low"]
+    );
+    // The conversation as the fixture has it: no effort recorded and no name Claude would take.
+    assert_eq!(
+        flags(&[], &[]),
+        ["--model", "opus[1m]", "--effort", "medium"]
+    );
+}
+
 /// `--model` reaches each harness through its own model flag, ahead of the question.
 #[test]
 fn a_model_override_is_the_harness_s_own_flag() {

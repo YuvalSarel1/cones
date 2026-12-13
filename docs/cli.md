@@ -457,11 +457,16 @@ is the full one `cones search` or `cones ls` prints.
 | OpenCode | `opencode run --session ID --fork --format json` | `--agent plan` | OpenCode saves every fork; cones deletes the one its events name with `opencode session delete`, never the conversation it came from. |
 
 Each runs in the conversation's folder and native home. The owner's skip-permissions setting
-is never added. The fork answers on the configured default model, or on `--model`, through
-the harness's own model flag. A fork on another model than the conversation's reads the whole
-context without the prompt cache. `--timeout S` ends the fork after S seconds and exits 2 with
-`timeout`; OpenCode's fork is still deleted. An error the harness reports is printed and
-exits 1. Other harnesses have no verified fork that keeps nothing, and are refused. Verified
+is never added. A Claude fork answers on the model and effort the conversation's last answer
+ran on, which its transcript records, because the prompt cache is kept per model and, on
+Bedrock, per effort; the configured defaults fill in what the transcript does not name. Forks
+on other harnesses answer on the configured defaults. `--model` overrides the model, and a
+fork on another model than the conversation's reads the whole context without the cache.
+Claude Code records no `[1m]` suffix, so for a conversation on a model that needs it for a
+long context, pass `--model` with the suffix. Cache reuse was checked on Claude Code 2.1.346.
+
+`--timeout S` ends the fork after S seconds and exits 2 with `timeout`; OpenCode's fork is
+still deleted. An error the harness reports is printed and exits 1. Other harnesses have no verified fork that keeps nothing, and are refused. Verified
 against Claude Code 2.1.302, Codex 0.163.0 on a loopback provider, pi 0.85.1 and OpenCode
 1.18.31: Claude Code and Codex on a live session, Claude Code, pi and OpenCode on one from
 history. The shape of an OpenCode error event is unverified.

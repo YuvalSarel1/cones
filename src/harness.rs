@@ -1115,8 +1115,12 @@ pub fn compact(session: &crate::fleet::Session, home: &Path, state: &Path) -> Re
 /// mode, Codex's read-only sandbox, pi's read-only tools and OpenCode's plan agent. cones adds
 /// no permission flag of its own and never the owner's skip-permissions one. None of it is
 /// kept: Claude and Codex save nothing, pi saves into a directory cones removes, and OpenCode's
-/// fork is deleted by the id its own events report. `model` overrides the configured default;
-/// a fork on another model than the conversation's reads its whole context without the cache.
+/// fork is deleted by the id its own events report.
+///
+/// A Claude fork runs on the conversation's own model and effort, because the prompt cache is
+/// kept per model and, on Bedrock, per effort: on another one the fork reads the whole context
+/// uncached. The configured defaults fill in what the conversation does not name, and `model`
+/// overrides both.
 pub fn btw(
     entry: &crate::history::Entry,
     policy: &Policy,
@@ -1157,12 +1161,20 @@ pub fn btw(
     }
     let scratch = tempfile::Builder::new().prefix("cones-btw-").tempdir()?;
     let answer = scratch.path().join("answer");
+    let (own_model, own_effort) = match kind {
+        HarnessKind::Claude => claude_settings(&entry.transcript)?,
+        _ => (None, None),
+    };
+    let model = model
+        .or(own_model.as_deref())
+        .or_else(|| policy.model_for(kind));
+    let effort = own_effort.as_deref().or_else(|| policy.effort_for(kind));
     let mut flags = Vec::new();
     if let Some(launch) = &spec.launch {
         for (flag, value) in [
-            (&launch.model, model.or(policy.model_for(kind))),
+            (&launch.model, model),
             (&launch.provider, policy.provider_for(kind)),
-            (&launch.effort, policy.effort_for(kind)),
+            (&launch.effort, effort),
         ] {
             if let (Some(flag), Some(value)) = (flag, value) {
                 flags.extend([flag.clone(), value.to_owned()]);
@@ -1257,6 +1269,33 @@ pub fn btw(
     let text = text.trim();
     ensure!(!text.is_empty(), "{} answered with nothing", spec.name);
     Ok(Some(text.to_owned()))
+}
+
+/// The model and effort a Claude conversation's last answer ran on, as its transcript records
+/// them. Only a `claude-` name is taken: Claude Code accepts it on the Anthropic API and on
+/// Bedrock alike, while a provider's own id, which older versions recorded, fails on the other.
+fn claude_settings(transcript: &Path) -> Result<(Option<String>, Option<String>)> {
+    use std::io::BufRead;
+    let mut last = Value::Null;
+    for line in std::io::BufReader::new(std::fs::File::open(transcript)?).split(b'\n') {
+        // A live session may be part way through writing its last line.
+        let Ok(event) = serde_json::from_slice::<Value>(&line?) else {
+            continue;
+        };
+        if event["type"] == "assistant"
+            && event["isSidechain"] != true
+            && event["message"]["model"] != "<synthetic>"
+        {
+            last = event;
+        }
+    }
+    Ok((
+        last["message"]["model"]
+            .as_str()
+            .filter(|model| model.starts_with("claude-"))
+            .map(str::to_owned),
+        last["effort"].as_str().map(str::to_owned),
+    ))
 }
 
 /// Run `command` to its end, or until `timeout`, and say which. Past the timeout its process
