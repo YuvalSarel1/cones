@@ -35,6 +35,8 @@ pub mod tui;
 pub mod update;
 mod viewer;
 
+pub use attention::unread_runs;
+
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{self, File, OpenOptions},

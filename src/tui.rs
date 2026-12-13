@@ -806,7 +806,7 @@ impl Data {
                     .iter()
                     .find(|s| Some(s.session_id.as_str()) == owned)
             })
-            .filter(|s| !matches!(s.state.as_str(), "exited" | "done" | "stopped"))
+            .filter(|s| !s.state.left())
     }
 
     /// Folders to offer under `+ add folder`: the pinned ones not open, `query` keeping those

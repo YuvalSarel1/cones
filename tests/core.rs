@@ -126,6 +126,47 @@ fn ls_scopes_runs_and_sessions_to_a_folder_and_its_worktrees() {
         )
         .unwrap();
     }
+    // Two runs over, their agents still on Claude's list: one settled, one waiting on its owner.
+    for (run, short, state) in [
+        ("settled-run", "aaaaaaaa", "done"),
+        ("waiting-run", "bbbbbbbb", "blocked"),
+    ] {
+        let session = format!("{short}-1111-4111-8111-111111111111");
+        let record = claude.join("jobs").join(short);
+        fs::create_dir_all(&record).unwrap();
+        fs::write(
+            record.join("state.json"),
+            serde_json::json!({"state": state, "tempo": state, "sessionId": session, "cwd": real(&sibling)})
+                .to_string(),
+        )
+        .unwrap();
+        let mut started = Record::new(run.into(), Status::Started);
+        started.job = Some("nightly".into());
+        started.harness = Some(HarnessKind::Claude);
+        started.cwd = Some(real(&sibling));
+        started.session_id = Some(session);
+        ledger.append(&started).unwrap();
+        ledger
+            .append(&Record::new(run.into(), Status::Input))
+            .unwrap();
+    }
+    // A finish nobody has read, as the dashboard records it.
+    let mut unread = Record::new("unread-run".into(), Status::Started);
+    unread.job = Some("nightly".into());
+    unread.cwd = Some(real(&sibling));
+    ledger.append(&unread).unwrap();
+    ledger
+        .append(&Record::new("unread-run".into(), Status::Failed))
+        .unwrap();
+    fs::write(
+        d.path().join("attention.json"),
+        serde_json::json!({"run:unread-run": {
+            "observation": {"key": "run:unread-run", "state": "failed", "revision": ""},
+            "unread": true, "touched": 1
+        }})
+        .to_string(),
+    )
+    .unwrap();
     let run = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_cones"))
             .args([
@@ -160,11 +201,21 @@ fn ls_scopes_runs_and_sessions_to_a_folder_and_its_worktrees() {
             "plain read is missing {row}: {listed}"
         );
     }
-    for row in ["mine", "theirs"] {
+    assert!(
+        listed.contains("waiting-run\tnightly\tblocked\t"),
+        "a live agent, at its own state: {listed}"
+    );
+    assert!(listed.contains("unread-run\tnightly\tfailed\t"), "{listed}");
+    let blocked = run(&["ls", "--status", "blocked"]);
+    assert!(
+        blocked.starts_with("waiting-run\t") && blocked.lines().count() == 1,
+        "--status reads the state shown: {blocked}"
+    );
+    for row in ["mine", "theirs", "settled-run"] {
         assert!(!listed.contains(row), "a finished run is listed: {listed}");
     }
     let all = run(&["ls", "--runs"]);
-    for row in ["mine", "theirs", "in-worktree", "elsewhere"] {
+    for row in ["mine", "theirs", "settled-run", "in-worktree", "elsewhere"] {
         assert!(all.contains(row), "unscoped read is missing {row}: {all}");
     }
     let job = run(&["ls", "--job", "mine"]);
@@ -192,6 +243,38 @@ fn ls_scopes_runs_and_sessions_to_a_folder_and_its_worktrees() {
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["kind"].to_string())
         .collect();
     assert_eq!(kinds, ["\"run\"", "\"session\""], "row kinds: {json}");
+
+    // stdout and stderr in one place have a reader, who gets a table that does not wrap.
+    let screen = d.path().join("screen");
+    let out = fs::File::create(&screen).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_cones"))
+        .args([
+            "--jobs",
+            jobs.to_str().unwrap(),
+            "--state-dir",
+            d.path().to_str().unwrap(),
+            "ls",
+        ])
+        .env("HOME", d.path().canonicalize().unwrap())
+        .env("CLAUDE_CONFIG_DIR", &claude)
+        .env("CODEX_HOME", d.path().join("missing-codex"))
+        .env("PI_CODING_AGENT_DIR", d.path().join("missing-pi"))
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let table = fs::read_to_string(&screen).unwrap();
+    assert_eq!(
+        table,
+        "  state    title      age  harness  cost  id\n\
+         ~/other\n\
+         \x20 blocked  ◆ nightly  -    claude   -     waiting-run\n\
+         \x20 failed   ◆ nightly  -    -        -     unread-run\n\
+         \x20 idle     -          -    claude   -     elsewhere\n\
+         ~/project/.worktrees/feature\n\
+         \x20 idle     -          -    claude   -     in-worktree\n"
+    );
 }
 
 /// `/resume` inside a Claude background job moves the registry entry to the resumed

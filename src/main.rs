@@ -904,13 +904,16 @@ fn execute(cli: Cli) -> Result<i32> {
                     p == *scope || p.starts_with(scope)
                 }
             };
-            // The columns are named on stderr: a person or an agent reading the rows sees which
-            // is which, and a script cutting fields from stdout gets rows only.
-            if !json {
+            // A reader gets a table; a script taking stdout alone gets tab-separated rows, their
+            // columns named on stderr.
+            let width = if json { None } else { table_width() };
+            let mut table = Vec::new();
+            if !json && width.is_none() {
                 eprintln!("id\tjob or folder\tstatus\tstarted\tharness\tcost\treason or tokens");
             }
             // A run the dashboard hid is out of its rows here too; the ledger keeps it.
             let hidden = ledger.hidden()?;
+            let unread = cones::unread_runs(&state);
             // Launches carry `launched_by` as the dashboard nests them, so a script sees its tree.
             let related = |mut rows: Vec<cones::fleet::Session>| -> anyhow::Result<_> {
                 cones::relations::apply(
@@ -933,13 +936,24 @@ fn execute(cli: Cli) -> Result<i32> {
                         .find(|s| s.session_id == id || s.native_id.as_deref() == Some(id))
                 })
             };
+            // A live agent's state stands for its run's, as in the dashboard's row.
+            let shown = |run: &cones::ledger::Run| {
+                agent(run)
+                    .filter(|s| !s.state.left())
+                    .map_or_else(|| run.status(), |s| s.state.to_string())
+            };
             for run in ledger.runs()?.into_iter().rev().filter(|r| {
                 !hidden.contains(&r.started.run_id)
-                    && (history || r.status() == "started" || agent(r).is_some())
+                    && (history
+                        || r.status() == "started"
+                        || unread.contains(&r.started.run_id)
+                        || agent(r).is_some_and(|s| !s.state.left()))
                     && job
                         .as_ref()
                         .is_none_or(|j| r.started.job.as_ref() == Some(j))
-                    && status.as_ref().is_none_or(|s| r.status() == *s)
+                    && status.as_ref().is_none_or(|s| {
+                        shown(r) == *s || (s == "started" && r.status() == "started")
+                    })
                     && inside(
                         r.started
                             .cwd
@@ -974,22 +988,46 @@ fn execute(cli: Cli) -> Result<i32> {
                     );
                 } else {
                     let last = run.terminal.as_ref().unwrap_or(&run.started);
+                    let job = run.started.job.as_deref();
+                    let harness = run
+                        .started
+                        .harness
+                        .map_or_else(|| "-".into(), |h| h.to_string());
+                    // The ledger's cost stops at the run's end; its session may have gone on.
+                    let cost = agent(&run)
+                        .filter(|s| s.cost_usd.is_some())
+                        .map(|s| cones::cost::display(s.cost_usd, s.cost_info.as_ref()))
+                        .or_else(|| last.cost_usd.map(cones::fleet::cost))
+                        .unwrap_or_else(|| "-".into());
+                    let state = shown(&run);
+                    if width.is_some() {
+                        table.push(Listed {
+                            folder: run
+                                .started
+                                .cwd
+                                .as_deref()
+                                .or(last.cwd.as_deref())
+                                .map_or_else(|| "-".into(), cones::fleet::tilde),
+                            state,
+                            title: format!("◆ {}", job.unwrap_or("run")),
+                            age: run
+                                .started
+                                .fired_at
+                                .map_or_else(|| "-".into(), cones::fleet::age),
+                            harness,
+                            cost,
+                            id: run.started.run_id.clone(),
+                        });
+                        continue;
+                    }
                     println!(
                         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         run.started.run_id,
-                        run.started.job.as_deref().unwrap_or("-"),
-                        run.status(),
-                        run.started
-                            .fired_at
-                            .map(|t| t.with_timezone(&chrono::Local).to_rfc3339())
-                            .unwrap_or_else(|| "-".into()),
-                        run.started
-                            .harness
-                            .map(|h| h.to_string())
-                            .unwrap_or_else(|| "-".into()),
-                        last.cost_usd
-                            .map(cones::fleet::cost)
-                            .unwrap_or_else(|| "-".into()),
+                        job.unwrap_or("-"),
+                        state,
+                        local_time(run.started.fired_at),
+                        harness,
+                        cost,
                         last.reason.as_deref().unwrap_or("-")
                     );
                 }
@@ -1012,20 +1050,31 @@ fn execute(cli: Cli) -> Result<i32> {
                         "{}",
                         serde_json::json!({"kind":"session","id":s.session_id,"status":s.state,"session":s})
                     );
+                } else if width.is_some() {
+                    table.push(Listed {
+                        folder: cones::fleet::tilde(&s.cwd),
+                        state: s.state.to_string(),
+                        title: s.title.clone().unwrap_or_else(|| "-".into()),
+                        age: s.started.map_or_else(|| "-".into(), cones::fleet::age),
+                        harness: s.harness.clone(),
+                        cost: cones::cost::display(s.cost_usd, s.cost_info.as_ref()),
+                        id: s.session_id.clone(),
+                    });
                 } else {
                     println!(
                         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         s.session_id,
                         cones::fleet::tilde(&s.cwd),
                         s.state,
-                        s.started
-                            .map(|t| t.with_timezone(&chrono::Local).to_rfc3339())
-                            .unwrap_or_else(|| "-".into()),
+                        local_time(s.started),
                         s.harness,
                         cones::cost::display(s.cost_usd, s.cost_info.as_ref()),
                         cones::fleet::tokens(&s)
                     );
                 }
+            }
+            if let Some(width) = width {
+                print!("{}", listed_table(table, width));
             }
             Ok(0)
         }
@@ -1749,6 +1798,119 @@ fn live_parent(rows: &[cones::fleet::Session], parent: &str) -> Result<String> {
         "--parent {parent}: no live session; `cones ls` lists them"
     );
     Ok(id)
+}
+
+fn local_time(at: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    at.map_or_else(
+        || "-".into(),
+        |t| {
+            t.with_timezone(&chrono::Local)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+        },
+    )
+}
+
+/// How wide to draw `ls` for a reader, or `None` when a script takes the rows. Output with no
+/// terminal still has a reader when stdout and stderr are one place, as in a Claude Code `!`
+/// command: a pipe, a redirect or a capture of stdout alone separates them.
+fn table_width() -> Option<usize> {
+    use std::os::unix::fs::MetadataExt;
+    if std::io::stdout().is_terminal() {
+        // A terminal nobody sized reports zero columns.
+        let size = crossterm::terminal::size().ok().filter(|(w, _)| *w > 0);
+        return Some(size.map_or(80, |(w, _)| w.into()));
+    }
+    let place = |fd: std::os::fd::BorrowedFd| {
+        let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
+        let m = file.metadata().ok()?;
+        (m.ino() != 0).then(|| (m.dev(), m.ino()))
+    };
+    use std::os::fd::AsFd;
+    let out = place(std::io::stdout().as_fd())?;
+    // What an 80-column terminal leaves inside Claude Code's margin.
+    (Some(out) == place(std::io::stderr().as_fd())).then_some(75)
+}
+
+/// One row of the table `ls` draws for a reader.
+struct Listed {
+    folder: String,
+    state: String,
+    title: String,
+    age: String,
+    harness: String,
+    cost: String,
+    id: String,
+}
+
+/// Rows under their folders, ids whole because every command refuses a shortened one. The title
+/// takes the room left, and the harness then the age go when there is little.
+fn listed_table(rows: Vec<Listed>, width: usize) -> String {
+    const TITLE: usize = 5;
+    if rows.is_empty() {
+        return "no sessions\n".into();
+    }
+    let cells = |r: Listed| {
+        // A title is the harness's text: one line, no escapes.
+        let title = r.title.replace(char::is_control, " ");
+        [r.state, title, r.age, r.harness, r.cost, r.id]
+    };
+    let mut folders: std::collections::BTreeMap<String, Vec<[String; 6]>> = Default::default();
+    for mut row in rows {
+        let folder = std::mem::take(&mut row.folder);
+        folders.entry(folder).or_default().push(cells(row));
+    }
+    let head = ["state", "title", "age", "harness", "cost", "id"].map(str::to_owned);
+    let cell_width = |s: &str| ratatui::text::Span::raw(s).width();
+    let mut widths = head.each_ref().map(|h| cell_width(h));
+    for row in folders.values().flatten() {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell_width(cell));
+        }
+    }
+    // Every column but the title, each with two spaces before it, and the title's own two.
+    let fixed = |cut: &[usize]| {
+        (0..6)
+            .filter(|i| *i != 1 && !cut.contains(i))
+            .map(|i| widths[i] + 2)
+            .sum::<usize>()
+            + 2
+    };
+    let cut = [&[][..], &[3], &[3, 2]]
+        .into_iter()
+        .find(|cut| fixed(cut) + widths[1].min(24) <= width)
+        .unwrap_or(&[3, 2]);
+    widths[1] = widths[1].min(width.saturating_sub(fixed(cut)).max(TITLE));
+    let line = |row: &[String; 6]| {
+        let mut out = String::new();
+        for (i, cell) in row.iter().enumerate().filter(|(i, _)| !cut.contains(i)) {
+            let mut text = String::new();
+            let mut used = 0;
+            let whole = cell_width(cell) <= widths[i];
+            for c in cell.chars() {
+                let w = cell_width(c.encode_utf8(&mut [0; 4]));
+                if !whole && used + w + 1 > widths[i] {
+                    text.push('…');
+                    used += 1;
+                    break;
+                }
+                text.push(c);
+                used += w;
+            }
+            out += "  ";
+            out += &text;
+            out.extend(std::iter::repeat_n(' ', widths[i].saturating_sub(used)));
+        }
+        out.truncate(out.trim_end().len());
+        out + "\n"
+    };
+    let mut out = line(&head);
+    for (folder, rows) in &folders {
+        out += &format!("{folder}\n");
+        for row in rows {
+            out += &line(row);
+        }
+    }
+    out
 }
 
 /// The targets as given, or with a lone `-` the first tab-separated field of each stdin line, so

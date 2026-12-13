@@ -53,6 +53,12 @@ impl State {
             Self::Other(word) => word,
         }
     }
+
+    /// The agent is gone, so it no longer keeps its job run listed. The harness may still
+    /// keep the record, as Claude keeps a background job's until `claude rm`.
+    pub fn left(&self) -> bool {
+        matches!(self.as_str(), "exited" | "done" | "stopped")
+    }
 }
 
 impl From<&str> for State {

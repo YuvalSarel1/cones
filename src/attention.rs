@@ -242,6 +242,18 @@ impl Tracker {
     }
 }
 
+/// The ids of runs whose finish nobody has read, as the dashboard last recorded.
+pub fn unread_runs(state: &Path) -> HashSet<String> {
+    fs::read(state.join("attention.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<HashMap<String, Entry>>(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, e)| e.unread)
+        .filter_map(|(key, _)| key.strip_prefix("run:").map(str::to_owned))
+        .collect()
+}
+
 /// Notification delivery cannot block drawing or change a read marker.
 pub(crate) fn notify(notices: Vec<Notice>) {
     if notices.is_empty() {
