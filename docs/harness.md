@@ -248,7 +248,8 @@ claim a permission mode. A session that bypasses permission prompts therefore ho
 shows it to its user as "Held message from another session" and delivers it only after the
 user approves it. Setting `"crossSessionInbound": "accept"` in `~/.claude/settings.json`
 delivers these notes without approval; a note held before the change still needs one approval.
-cones cannot see whether a note was held, and never releases one by typing into the terminal.
+cones cannot see whether a note was held, so a send to such a session says it may not have been
+read. cones never releases a held note by typing into the terminal.
 
 pi and OpenCode have no delivery command, so the reporter cones loads into a client it
 launched submits the note through the harness's extension API: pi's `sendUserMessage` with

@@ -2388,6 +2388,84 @@ fn send_reaches_a_session_in_any_folder_and_names_its_sender() {
     );
 }
 
+/// Claude Code can hold a note to a session that bypasses permission prompts, and reports nothing
+/// back, so both send commands say it may be waiting and neither says that it is.
+#[test]
+fn a_note_to_a_session_that_bypasses_prompts_is_reported_as_possibly_held() {
+    use sha2::Digest;
+    use std::io::Read;
+    let f = Coordinated::new();
+    f.run(&["claim"]);
+    let pid = std::process::id();
+    let id = "0f1e2d3c-4b5a-4978-8a1b-2c3d4e5f6a7b";
+    fs::remove_file(f.registry.join("worker-one.json")).unwrap();
+    let work = f.work.canonicalize().unwrap();
+    let socket = f.dir.path().join("in.sock");
+    fs::write(
+        f.registry.join(format!("{pid}.json")),
+        serde_json::json!({
+            "pid": pid, "sessionId": id, "cwd": work, "kind": "interactive", "status": "idle",
+            "version": "2.1.281", "messagingSocketPath": socket, "peerProtocol": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let digest = sha2::Sha256::digest(socket.to_str().unwrap().as_bytes());
+    fs::write(
+        f.registry.join(format!("{pid}.{digest:x}.key")),
+        r#"{"peerToken":"0123456789abcdef0123456789abcdef"}"#,
+    )
+    .unwrap();
+    let project = f.dir.path().join("claude/projects").join(
+        work.to_str()
+            .unwrap()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-"),
+    );
+    fs::create_dir_all(&project).unwrap();
+    let inbox = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let received = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let mut text = String::new();
+            inbox.accept().unwrap().0.read_to_string(&mut text).unwrap();
+            assert!(text.contains("hello"), "{text}");
+        }
+    });
+    for (mode, caution) in [
+        ("default", ""),
+        (
+            "bypassPermissions",
+            "It may not have been read: that session skips permission prompts, and Claude Code \
+             can hold such a note until its user approves it. cones cannot see whether it did.\n",
+        ),
+    ] {
+        fs::write(
+            project.join(format!("{id}.jsonl")),
+            format!("{{\"type\":\"user\",\"permissionMode\":\"{mode}\"}}\n"),
+        )
+        .unwrap();
+        let direct = std::process::Command::new(env!("CARGO_BIN_EXE_cones"))
+            .args(["--jobs", f.jobs.to_str().unwrap(), "--state-dir"])
+            .arg(f.dir.path())
+            .args(["send", id, "hello"])
+            .env("HOME", f.dir.path())
+            .env("CLAUDE_CONFIG_DIR", f.dir.path().join("claude"))
+            .env("CODEX_HOME", f.dir.path().join("missing-codex"))
+            .env("PI_CODING_AGENT_DIR", f.dir.path().join("missing-pi"))
+            .env("CONES_TEST_FAST", "1")
+            .output()
+            .unwrap();
+        assert!(
+            direct.status.success(),
+            "{}",
+            String::from_utf8_lossy(&direct.stderr)
+        );
+        let expected = format!("sent to {id} (claude)\n{caution}");
+        assert_eq!(String::from_utf8_lossy(&direct.stdout), expected, "{mode}");
+        assert_eq!(f.run(&["send", id, "hello"]), expected, "{mode}");
+    }
+    received.join().unwrap();
+}
+
 /// Two coordinators can write the folder's record at once: a replacement overlapping the one it
 /// takes over from, or a watcher left armed from an earlier arm. A shared temporary name means
 /// the second writer's rename destroys the first writer's source, and that process dies.

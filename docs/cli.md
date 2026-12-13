@@ -371,6 +371,10 @@ sender: a session cones can place, by its process chain or else by the `$CODEX_T
 `cones send` to it, and anything else is "another agent, not the owner". There is no folder,
 roster, greeting or inbox; [`cones comms`](#comms) adds those for agents sharing a folder.
 
+`sent to ID` means the harness took the note. For a Claude session that skips permission
+prompts, `send` and `comms send` add that it may not have been read:
+[Claude Code can hold it](harness.md#message-delivery) until its user approves it.
+
 ### Stopping a session
 
 ```sh

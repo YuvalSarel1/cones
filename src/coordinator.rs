@@ -660,7 +660,21 @@ pub fn send(folder: &Folder, id: &str, text: &str, greet: bool) -> Result<String
         greeted.push(id.to_owned());
         write_atomically(&greeted_path, &serde_json::to_string(&greeted)?)?;
     }
-    Ok(format!("sent to {id} ({})\n", row.harness))
+    Ok(sent(row))
+}
+
+/// What the sender is told once the harness took the note. Claude Code can hold a note sent to a
+/// session that bypasses permission prompts until its user approves it, and reports neither the
+/// hold nor the setting that lifts it, so this says the note may wait, never that it does.
+fn sent(row: &Session) -> String {
+    let caution = match row.harness == "claude" && row.bypass == Some(true) {
+        true => {
+            "It may not have been read: that session skips permission prompts, and Claude Code \
+             can hold such a note until its user approves it. cones cannot see whether it did.\n"
+        }
+        false => "",
+    };
+    format!("sent to {} ({})\n{caution}", row.session_id, row.harness)
 }
 
 /// One note to any live session, by the id `rows` lists it under, with no folder, roster or
@@ -687,7 +701,7 @@ pub fn send_direct(
         None => format!("[another agent, not the owner] {text}"),
     };
     crate::harness::message(row, &crate::harness::home_of(row, claude), state, &note, me)?;
-    Ok(format!("sent to {id} ({})\n", row.harness))
+    Ok(sent(row))
 }
 
 /// How the note introduces its sender. Only the folder's claim holder may call itself the

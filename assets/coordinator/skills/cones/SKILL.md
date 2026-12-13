@@ -26,7 +26,9 @@ built on the same commands, so you can reach as far as the owner does.
    inbox: `cones comms --dir PATH wait` blocks until one lands, `mail` prints it, and
    `mail --ack N` marks it handled. For one session in any folder, with no roster or inbox,
    `cones send ID TEXT` delivers a note naming you; between two Claude sessions SendMessage is
-   still the channel to use.
+   still the channel to use. "sent" means the harness took the note, not that the agent read
+   it: Claude Code can hold a note to a session that skips permission prompts until its user
+   approves it. `send` says when that may apply, and cones cannot see whether it happened.
 3. **Start new work.** Launch a session in any folder on any enabled harness, the way the
    owner's dashboard does, and get its id back. `cones launch --dir PATH --harness NAME PROMPT`
    runs detached, needs no terminal and prints the id on stdout; give it the whole task as
@@ -138,10 +140,11 @@ to a file or left in its own conversation does none of these, so tell each such 
 its report into your conversation: a Claude worker under a Claude launcher uses SendMessage to
 the name ListAgents gives you, and any other worker runs
 `cones comms --dir WORKER_FOLDER send YOUR_ID '<report>'`, where YOUR_ID is your
-`$CLAUDE_CODE_SESSION_ID` or `$CODEX_THREAD_ID`, or your row in `cones ls --json`. A worker
-that crashes, stops to ask for input or forgets sends nothing, so also launch it with
-`cones launch --wait ...` as a background task: that command exits when the harness reports
-the worker stopped, and its exit wakes you. For a worker already running, after you send it
+`$CLAUDE_CODE_SESSION_ID` or `$CODEX_THREAD_ID`, or your row in `cones ls --json`. If you are a
+Claude session that skips permission prompts, that report may be held for the owner's approval
+and not wake you. A worker that crashes, stops to ask for input or forgets sends nothing, so
+also launch it with `cones launch --wait ...` as a background task: that command exits when the
+harness reports the worker stopped, and its exit wakes you. For a worker already running, after you send it
 more work, `cones wait ID...` as a background task does the same. Then read the worker's
 report. In a shell loop around `cones wait`, stop on any exit but 0 or 2, check the id list by
 content (`[[ -n $(<ids) ]]`, not `-s`), drop each settled id before waiting again, and kill the
