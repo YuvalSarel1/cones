@@ -1,14 +1,14 @@
 class Cones < Formula
   desc "A terminal workspace for coding agents"
   homepage "https://github.com/YuvalSarel1/cones"
-  url "https://github.com/YuvalSarel1/cones/archive/refs/tags/v0.4.44.tar.gz"
-  sha256 "8052e78d19b42c5516163859c62510d167a3a346293cb1e2953441b075eb4600"
+  url "https://github.com/YuvalSarel1/cones/archive/refs/tags/v0.4.45.tar.gz"
+  sha256 "6819051316b301f9f2db62acb953af405816dcbe7e6271cb93e7ae2d63c11d1a"
   license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/YuvalSarel1/cones.git", branch: "main"
 
   bottle do
-    root_url "https://github.com/YuvalSarel1/cones/releases/download/v0.4.44"
-    sha256 cellar: :any_skip_relocation, arm64_big_sur: "5e074e30a6b3b7ddf23b698a749cb1dd50913bb8f331630cdd34fd7f77298261"
+    root_url "https://github.com/YuvalSarel1/cones/releases/download/v0.4.45"
+    sha256 cellar: :any_skip_relocation, arm64_big_sur: "59be78d86f718eb25cb86f0ba5fe915949340f985d2cb215b935354ea3bcf0f8"
   end
 
   depends_on "rust" => :build
