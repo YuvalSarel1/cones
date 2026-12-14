@@ -3983,9 +3983,10 @@ fn fleet_rows_observed(
     let mut out = Vec::new();
     let mut collapsed = Vec::new();
     for s in live {
-        // Native-home fixtures already scope the archive-backed readers. The six
-        // terminal-only readers have no home to isolate: keep their test-owned
-        // clients, including native smoke launches, without importing host agents.
+        // Native-home fixtures scope the archive-backed readers whose home the Claude root
+        // names. Terminal-only readers have no home to isolate and an XDG home is the user's:
+        // keep their test-owned clients, including native smoke launches, without importing
+        // host agents.
         #[cfg(test)]
         if !fixture_session(&s) {
             continue;
@@ -4052,7 +4053,12 @@ fn fleet_rows_observed(
 
 #[cfg(test)]
 fn fixture_session(session: &Session) -> bool {
-    if !harness::by_name(&session.harness).is_some_and(|s| s.kind.terminal_only()) {
+    // An XDG home is the user's own, which a test's Claude root does not scope, so its live
+    // clients are the machine's unless this test started them.
+    if !harness::by_name(&session.harness).is_some_and(|s| {
+        s.kind.terminal_only()
+            || matches!(s.home.default, harness::spec::HomeDefault::XdgData { .. })
+    }) {
         return true;
     }
     let mut pid = session.pid;
@@ -24431,8 +24437,12 @@ states:
             host.pid = Some(1);
             assert_eq!(
                 fixture_session(&host),
-                !kind.terminal_only(),
-                "{kind}: process-only fixtures exclude unrelated clients"
+                !kind.terminal_only()
+                    && !matches!(
+                        spec.home.default,
+                        harness::spec::HomeDefault::XdgData { .. }
+                    ),
+                "{kind}: process-only and user-home fixtures exclude unrelated clients"
             );
 
             let pid = open.viewer.pid();
