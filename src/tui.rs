@@ -941,8 +941,8 @@ impl Data {
             .collect();
         let parent = |id: &str| parents.get(id).copied();
         let mut placed: Vec<(&Session, (String, String, String), bool)> = Vec::new();
-        // Sessions listed only under tags above the folders, which leave their folder without
-        // a row.
+        // Sessions listed only under tags above the folders, or beneath a launcher in another
+        // folder, which leave their folder without a row.
         let mut lifted: HashSet<&str> = HashSet::new();
         // Sessions placed by hand; the rest follow their launcher.
         let mut chosen: HashSet<&str> = HashSet::new();
@@ -1075,6 +1075,9 @@ impl Data {
                     Entry::Session(s)
                 });
         }
+        // A launch listed beneath its launcher in another folder leaves its own folder without
+        // a row, so an opened folder holding only such launches heads one of its own.
+        lifted.extend(&moved);
         for dir in self.open.iter().filter(|_| !jobs_view) {
             let key = if by_state {
                 let (sort, name) = folder(dir);

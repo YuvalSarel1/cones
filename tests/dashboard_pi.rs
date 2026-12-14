@@ -567,6 +567,27 @@ fn a_launch_from_an_agent_is_listed_beneath_it() {
     let open = fs::read_to_string(d.path("state/open-folders.json")).unwrap();
     assert!(!open.contains(other.to_str().unwrap()), "{open}");
 
+    // Its folder opened by hand heads a row of its own to start sessions in, though the launch
+    // that works there stays beneath its launcher.
+    d.start();
+    d.wait_for("the launch beneath its launcher", |s| s.contains(elsewhere));
+    for _ in 0..8 {
+        if selected(&d.screen()).contains("+ add folder") {
+            break;
+        }
+        d.press("down", b"\x1b[B");
+    }
+    d.typed(other.to_str().unwrap());
+    d.press("enter", b"\r");
+    let screen = d.wait_for("the opened folder's own row", |s| {
+        s.contains(&other.display().to_string()) && s.contains("no sessions here")
+    });
+    assert!(screen.contains(elsewhere), "{screen}");
+    assert!(selected(&screen).contains("no sessions here"), "{screen}");
+    d.quit();
+    let open = fs::read_to_string(d.path("state/open-folders.json")).unwrap();
+    assert!(open.contains(other.to_str().unwrap()), "{open}");
+
     // pi is listed by its process until it writes a session file, and then by its own id.
     // A record naming either session by an id it is no longer listed under still finds both
     // by their pids.
