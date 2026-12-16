@@ -2413,40 +2413,61 @@ fn short(n: u64) -> String {
 }
 
 /// Every model Bedrock serves, under the name it presents it by, from
-/// `aws bedrock list-foundation-models` on 2026-09-16. Keyed by [`stem`], so one
+/// `aws bedrock list-foundation-models` on 2026-12-16. Keyed by [`stem`], so one
 /// row answers for the id in every region and every `-v1:0` revision of it.
 /// Regenerate when a provider ships a model cones should name.
-const NAMES: [(&str, &str); 70] = [
+const NAMES: [(&str, &str); 93] = [
     ("claude-fable-5", "Claude Fable 5"),
     ("claude-fable-5-1", "Claude Fable 5.1"),
+    ("claude-fable-5-2", "Claude Fable 5.2"),
     ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("claude-mythos-5-1", "Claude Mythos 5.1"),
+    ("claude-mythos-5-2", "Claude Mythos 5.2"),
     ("claude-opus-4-1-20250805", "Claude Opus 4.1"),
     ("claude-opus-4-5-20251101", "Claude Opus 4.5"),
     ("claude-opus-4-6", "Claude Opus 4.6"),
     ("claude-opus-4-7", "Claude Opus 4.7"),
     ("claude-opus-4-8", "Claude Opus 4.8"),
     ("claude-opus-5", "Claude Opus 5"),
+    ("claude-opus-5-5", "Claude Opus 5.5"),
     ("claude-sonnet-4-20250514", "Claude Sonnet 4"),
     ("claude-sonnet-4-5-20250929", "Claude Sonnet 4.5"),
     ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
     ("claude-sonnet-5", "Claude Sonnet 5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
     ("devstral-2-123b", "Devstral 2 123B"),
     ("gemma-3-12b-it", "Gemma 3 12B IT"),
     ("gemma-3-4b-it", "Gemma 3 4B IT"),
     ("glm-4.7", "GLM 4.7"),
     ("glm-4.7-flash", "GLM 4.7 Flash"),
     ("glm-5", "GLM 5"),
+    ("glm-5.3", "GLM 5.3"),
+    ("glm-5.4", "GLM 5.4"),
     ("gpt-5.6-luna", "GPT-5.6 Luna"),
     ("gpt-5.6-sol", "GPT-5.6 Sol"),
     ("gpt-5.6-terra", "GPT-5.6 Terra"),
     ("gpt-6-astra", "GPT-6 Astra"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("gpt-6-sol", "GPT-6 Sol"),
+    ("gpt-6.1-sol", "GPT-6.1 Sol"),
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.3-astra", "GPT-6.3 Astra"),
+    ("gpt-daybreak-blue-5.6-sol", "Daybreak Blue GPT-5.6 Sol"),
+    ("gpt-daybreak-blue-6-luna", "Daybreak Blue GPT-6 Luna"),
+    ("gpt-daybreak-blue-6-sol", "Daybreak Blue GPT-6 Sol"),
     ("gpt-oss-120b-1", "gpt-oss-120b"),
     ("gpt-oss-20b-1", "gpt-oss-20b"),
     ("gpt-oss-safeguard-120b", "GPT OSS Safeguard 120B"),
     ("gpt-oss-safeguard-20b", "GPT OSS Safeguard 20B"),
     ("grok-4.6", "Grok 4.6"),
+    ("grok-4.7", "Grok 4.7"),
     ("kimi-k2-thinking", "Kimi K2 Thinking"),
     ("kimi-k2.5", "Kimi K2.5"),
+    ("kimi-k3", "Kimi K3"),
+    ("kimi-k3.1", "Kimi K3.1"),
     ("llama3-1-70b-instruct", "Llama 3.1 70B Instruct"),
     ("llama3-1-8b-instruct", "Llama 3.1 8B Instruct"),
     ("llama3-3-70b-instruct", "Llama 3.3 70B Instruct"),
@@ -2470,6 +2491,7 @@ const NAMES: [(&str, &str); 70] = [
     ("mistral-large-3-675b-instruct", "Mistral Large 3"),
     ("mixtral-8x7b-instruct", "Mixtral 8x7B Instruct"),
     ("nemotron-nano-3-30b", "Nemotron Nano 3 30B"),
+    ("nova-2-5-sonic", "Nova 2.5 Sonic"),
     ("nova-2-lite", "Nova 2 Lite"),
     ("nova-2-sonic", "Nova 2 Sonic"),
     ("nova-lite", "Nova Lite"),
@@ -2478,6 +2500,7 @@ const NAMES: [(&str, &str); 70] = [
     ("palmyra-x4", "Palmyra X4"),
     ("palmyra-x5", "Palmyra X5"),
     ("pegasus-1-2", "Pegasus v1.2"),
+    ("pegasus-1-5", "Pegasus v1.5"),
     ("pixtral-large-2502", "Pixtral Large (25.02)"),
     ("qwen3-235b-a22b-2507", "Qwen3 235B A22B 2507"),
     ("qwen3-32b", "Qwen3 32B (dense)"),
@@ -2496,25 +2519,33 @@ const NAMES: [(&str, &str); 70] = [
 /// revision. `us.anthropic.claude-sonnet-4-5-20250929-v1:0` is
 /// `claude-sonnet-4-5-20250929`.
 fn stem(id: &str) -> &str {
-    let mut id = id;
+    let id = bare(id);
+    id.rsplit_once("-v")
+        .filter(|(_, rev)| !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(id, |(head, _)| head)
+}
+
+/// A model id without its provider path, region and provider words, or `:` suffix:
+/// `amazon-bedrock/us.meta.llama3-3-70b-instruct-v1:0:128k` is
+/// `llama3-3-70b-instruct-v1`.
+fn bare(id: &str) -> &str {
+    // OpenCode leads with its provider: `amazon-bedrock/us.moonshotai.kimi-k3.1`.
+    let mut id = id.rsplit('/').next().unwrap_or(id);
     // Region and provider lead in dotted words; a version carries digits.
     while let Some((word, rest)) = id.split_once('.')
         && word.chars().all(|c| c.is_ascii_alphabetic())
     {
         id = rest;
     }
-    let id = id.split(':').next().unwrap_or(id);
-    id.rsplit_once("-v")
-        .filter(|(_, rev)| !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(id, |(head, _)| head)
+    id.split(':').next().unwrap_or(id)
 }
 
 /// Name a model the way it is presented: `claude-fable-5-1` is Fable 5.1 and
 /// `us.openai.gpt-5.6-sol` is GPT-5.6 Sol. [`NAMES`] answers first. An id it does
 /// not carry is spelled from its own words, so a model newer than the table is
 /// named too, and the vendor word leads only when the id does not say the family.
-/// An id of no family cones knows, and a bare alias a job writes by hand, are
-/// shown verbatim.
+/// An id of no family cones knows shows its [`bare`] words, without the region and
+/// provider words, and a bare alias a job writes by hand stands as written.
 pub fn model(id: &str) -> String {
     let (base, window) = id
         .split_once("[1m]")
@@ -2549,7 +2580,8 @@ pub fn model(id: &str) -> String {
     }
     // A family word on its own is an alias, not a model: `sonnet` stays `sonnet`.
     let Some(family) = family.filter(|_| !version.is_empty() || !rest.is_empty()) else {
-        return id.into();
+        // `-v2` is the model's own generation when no table row says otherwise.
+        return bare(id.split("[1m]").next().unwrap_or(id)).to_owned() + window;
     };
     let version = version.join(".");
     // Claude spaces its version off the family, GPT carries it in the name.
@@ -2742,6 +2774,7 @@ mod tests {
             ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "Sonnet 4.5"),
             ("openai.gpt-6-astra", "GPT-6 Astra"),
             ("us.openai.gpt-5.6-sol", "GPT-5.6 Sol"),
+            ("amazon-bedrock/us.moonshotai.kimi-k3.1", "Kimi K3.1"),
             (
                 "meta.llama3-3-70b-instruct-v1:0:128k",
                 "Llama 3.3 70B Instruct",
@@ -2749,9 +2782,12 @@ mod tests {
             ("amazon.nova-pro-v1:0", "Nova Pro"),
             ("deepseek.r1-v1:0", "DeepSeek-R1"),
             ("openai.gpt-oss-120b-1:0", "gpt-oss-120b"),
-            // Bedrock's own name loses to the id here, so the id stands.
-            ("google.gemma-3-27b-it", "google.gemma-3-27b-it"),
-            ("nvidia.nemotron-nano-9b-v2", "nvidia.nemotron-nano-9b-v2"),
+            // Bedrock's own name loses to the id here, so the id's own words stand.
+            ("google.gemma-3-27b-it", "gemma-3-27b-it"),
+            ("nvidia.nemotron-nano-9b-v2", "nemotron-nano-9b-v2"),
+            // A model newer than the table and of no family cones spells.
+            ("amazon-bedrock/us.moonshotai.kimi-k4", "kimi-k4"),
+            ("openrouter/z-ai/glm-6", "glm-6"),
             // Not a model Bedrock serves: spelled from the id's own words.
             ("gpt-5-codex", "GPT-5 Codex"),
             ("claude-opus-6", "Opus 6"),
