@@ -11,12 +11,24 @@
 //
 // `FAKE_REPORTER=deaf` starts without loading the reporter, as a client does when its
 // extensions are disabled. `FAKE_REPORTER=uncompactable` fails every compaction, as a session
-// with nothing to compact does.
+// with nothing to compact does. `FAKE_REPORTER=opencode2` implements OpenCode 2's setup API.
+// `FAKE_REPORTER=opencode2slow` delays the compaction event until after its call returns, and
+// `FAKE_REPORTER=interrupt-refuses` is OpenCode 2 refusing every interrupt.
+import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
 const name = basename(process.argv[1]);
+// OpenCode's headless side question and fork removal are fake_btw.py's, which logs each call to
+// `$HOME/calls.jsonl`, so the client log shows whether a side question reached the session.
+if (name === "opencode" && ["run", "session"].includes(args[0])) {
+  const btw = join(dirname(fileURLToPath(import.meta.url)), "fake_btw.py");
+  const run = spawnSync("python3", [btw, ...args],
+    { stdio: "inherit", env: { ...process.env, FAKE_BTW_NAME: "opencode" } });
+  process.exit(run.status ?? 1);
+}
 if (args.includes("--version")) { console.log("0.0.0-fixture"); process.exit(0); }
 if (args.includes("--help")) {
   const flags = "--prompt --session --model --prompt-interactive fork";
@@ -27,7 +39,8 @@ const directory = join(process.env.HOME, "reporter-fixture");
 mkdirSync(directory, { recursive: true });
 const record = (value) =>
   appendFileSync(join(directory, `${process.pid}.jsonl`), `${JSON.stringify(value)}\n`);
-const deaf = process.env.FAKE_REPORTER === "deaf";
+const mode = process.env.FAKE_REPORTER;
+const deaf = mode === "deaf";
 const cwd = process.cwd();
 
 if (name === "pi") {
@@ -48,7 +61,7 @@ if (name === "pi") {
       // Pi reports the end of a compaction later, through the callbacks it was given.
       compact: ({ onComplete, onError }) => {
         record({ compact: true });
-        setTimeout(() => process.env.FAKE_REPORTER === "uncompactable"
+        setTimeout(() => mode === "uncompactable"
           ? onError(new Error("Nothing to compact")) : onComplete({}), 300);
       },
     });
@@ -56,7 +69,51 @@ if (name === "pi") {
 } else if (name === "opencode") {
   const session = `ses_fixture${process.pid}`;
   record({ harness: name, session, args });
-  if (!deaf) {
+  if (["opencode2", "opencode2slow", "interrupt-refuses"].includes(mode)) {
+    const dir = dirname(process.env.CONES_OPENCODE_REPORT);
+    const { default: plugin } = await import(join(dir, "tui.mjs"));
+    const now = Date.now();
+    let compaction, failedCompaction;
+    const data = {
+      session: {
+        get: () => ({ id: session, location: { directory: cwd }, title: "fixture",
+          time: { created: now, updated: now } }),
+        message: { list: () => [], sync: async () => {} },
+        permission: { list: () => [] },
+        form: { list: () => [] },
+        cost: () => 0,
+        status: () => "idle",
+      },
+      on: (event, handler) => {
+        if (event === "session.compaction.ended") compaction = handler;
+        if (event === "session.compaction.failed") failedCompaction = handler;
+        return () => {
+          if (event === "session.compaction.ended") compaction = undefined;
+          if (event === "session.compaction.failed") failedCompaction = undefined;
+        };
+      },
+      listen: (handler) => { compaction = handler; return () => {}; },
+    };
+    await plugin.setup({
+      data,
+      ui: { router: { current: () => ({ type: "session", sessionID: session }) } },
+      client: { session: {
+        prompt: async (input) => { record(input); },
+        update: async (input) => { record({ update: input }); },
+        compact: async (input) => {
+          record({ compact: input });
+          setTimeout(() => {
+            compaction?.({ data: { sessionID: session } });
+            record({ compaction: "ended" });
+          }, mode === "opencode2slow" ? 1200 : 300);
+        },
+        interrupt: async (input) => {
+          if (mode === "interrupt-refuses") throw Error("interrupt refused");
+          record({ interrupt: input });
+        },
+      } },
+    });
+  } else if (!deaf) {
     const config = JSON.parse(readFileSync(process.env.OPENCODE_TUI_CONFIG, "utf8"));
     const [path, options] = config.plugin.at(-1);
     const { default: plugin } = await import(path);
@@ -80,6 +137,7 @@ if (name === "pi") {
       client: { session: {
         promptAsync: async (input) => { record(input); return {}; },
         update: async (input) => { record({ update: input }); return {}; },
+        abort: async (input) => { record({ abort: input }); return {}; },
         summarize: async (input) => {
           await new Promise((done) => setTimeout(done, 300));
           record({ summarize: input });

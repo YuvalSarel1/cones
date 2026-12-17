@@ -8614,6 +8614,14 @@ const SEED_BYTES: usize = 64 * 1024;
 
 /// The first prompt of a cross-harness fork: the conversation, newest end kept, and where
 /// the whole of it lives for the new agent to read further back.
+/// The key a session or history row keeps its side answer under.
+fn row_key(kind: &Kind) -> Option<&str> {
+    match kind {
+        Kind::Session(id, _) | Kind::History(id) => Some(id),
+        _ => None,
+    }
+}
+
 fn seed_prompt(entry: &history::Entry, conversation: &str) -> String {
     let mut start = conversation.len().saturating_sub(SEED_BYTES);
     while !conversation.is_char_boundary(start) {
@@ -8632,6 +8640,24 @@ fn seed_prompt(entry: &history::Entry, conversation: &str) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+enum SessionAction {
+    Send,
+    Btw,
+    Compact,
+}
+
+struct SessionActionInput {
+    action: SessionAction,
+    input: Input,
+}
+
+struct ActionResult {
+    message: String,
+    /// A side question's row key, question and answer.
+    answer: Option<(String, String, String)>,
+}
+
 enum Mode {
     Normal,
     Filter,
@@ -8639,6 +8665,7 @@ enum Mode {
     Config(Box<ConfigForm>),
     Columns(Box<ColumnsPicker>),
     Rename(Input),
+    SessionAction(SessionActionInput),
     /// Search and scroll state for the keyboard guide.
     Guide(Guide),
     /// A compact list over the bottom of the session list: the copy actions.
@@ -8859,6 +8886,7 @@ enum KeyAction {
     Cancel,
     Clear,
     Complete,
+    Actions,
     Coordinate,
     Copy,
     Cycle,
@@ -10125,6 +10153,12 @@ struct App {
     claiming: HashMap<String, Instant>,
     opening: Option<Opening>,
     rename: Option<NativeRename>,
+    session_actions: Vec<(String, mpsc::Receiver<Result<ActionResult>>)>,
+    /// The last side answer for each row it was asked from, previewed in place of that row's
+    /// conversation while the dashboard runs. The files are Claude-shaped so the preview reads
+    /// them as it reads any conversation.
+    answers: HashMap<String, PathBuf>,
+    answers_dir: Option<tempfile::TempDir>,
     tick: usize,
     refreshed: Instant,
     /// The read in flight, if any.
@@ -10585,6 +10619,9 @@ impl App {
             claiming: HashMap::new(),
             opening: None,
             rename: None,
+            session_actions: Vec::new(),
+            answers: HashMap::new(),
+            answers_dir: None,
             tick: 0,
             refreshed: Instant::now(),
             loading: None,
@@ -10789,7 +10826,7 @@ impl App {
             Mode::Job(_) => "job",
             Mode::Config(_) => "config",
             Mode::Columns(_) => "columns",
-            Mode::Rename(_) => "rename",
+            Mode::Rename(_) | Mode::SessionAction(_) => "rename",
             Mode::Guide(..) => "guide",
             Mode::Pick(_) => "pick",
             Mode::Move(_) => "move",
@@ -11230,6 +11267,14 @@ impl App {
         let row = self.selected()?;
         if self.viewer_of(&row.kind).is_some() {
             return None;
+        }
+        if let Some((key, path)) = row_key(&row.kind).and_then(|k| Some((k, self.answers.get(k)?)))
+        {
+            return Some(transcript::Target {
+                key: format!("btw:{key}"),
+                harness: "claude".into(),
+                source: transcript::Source::Conversation(path.clone()),
+            });
         }
         match &row.kind {
             Kind::History(key) if self.history.visible => {
@@ -15103,7 +15148,7 @@ impl App {
             self.close_for(i, "native_exit");
             self.invalidate();
         }
-        dirty | self.poll_rename()
+        dirty | self.poll_session_actions() | self.poll_rename()
     }
 
     fn focused(&mut self) -> Option<&mut Open> {
@@ -16383,6 +16428,200 @@ impl App {
         self.rebuild();
     }
 
+    fn can_send(&self) -> bool {
+        self.selected_session().is_some_and(|s| {
+            harness::by_name(&s.harness).is_some_and(|spec| spec.operations.message.is_some())
+        })
+    }
+
+    fn can_btw(&self) -> bool {
+        self.fork_source()
+            .and_then(|e| harness::by_name(&e.key.harness))
+            .is_some_and(|spec| spec.operations.btw.is_some())
+    }
+
+    fn can_compact(&self) -> bool {
+        self.selected_session().is_some_and(|s| {
+            harness::by_name(&s.harness).is_some_and(|spec| spec.operations.compact)
+        })
+    }
+
+    fn open_session_actions(&mut self) {
+        let rows = [
+            (self.can_send(), "send a note…", "send"),
+            (self.can_btw(), "ask a side question…", "btw"),
+            (self.can_compact(), "compact the conversation", "compact"),
+        ];
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|(available, _, _)| *available)
+            .map(|(_, label, text)| PickRow {
+                label: label.into(),
+                text: text.into(),
+            })
+            .collect();
+        if rows.is_empty() {
+            self.status = "select a live session or conversation with controls here".into();
+            return;
+        }
+        self.mode = Mode::Pick(Pick {
+            title: "session actions",
+            rows,
+            at: 0,
+            fork: None,
+            place: None,
+            input: Input::default(),
+            checked: Vec::new(),
+            dropped: BTreeSet::new(),
+        });
+    }
+
+    fn session_action_input(&mut self, action: &str) {
+        let action = match action {
+            "send" => SessionAction::Send,
+            "btw" => SessionAction::Btw,
+            _ => SessionAction::Compact,
+        };
+        if matches!(action, SessionAction::Compact) {
+            self.submit_session_action(action, String::new());
+        } else {
+            self.mode = Mode::SessionAction(SessionActionInput {
+                action,
+                input: Input::default(),
+            });
+        }
+    }
+
+    fn submit_session_action(&mut self, action: SessionAction, text: String) {
+        let session = self.selected_session().cloned();
+        let key = self
+            .selected()
+            .and_then(|r| row_key(&r.kind))
+            .map(str::to_owned);
+        let entry = self.fork_source();
+        let policy = self.session_policy();
+        let (state, claude) = (self.state.clone(), self.claude.clone());
+        self.mode = Mode::Normal;
+        let label = match action {
+            SessionAction::Send => "sending note",
+            SessionAction::Btw => "asking a read-only side question",
+            SessionAction::Compact => "compacting the conversation",
+        };
+        self.status = label.into();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<ActionResult> {
+                match action {
+                    SessionAction::Send => {
+                        let session = session.context("the session left the list")?;
+                        // The owner's own words, as typed into the session itself.
+                        harness::message(
+                            &session,
+                            &harness::home_of(&session, &claude),
+                            &state,
+                            &text,
+                            None,
+                        )?;
+                        Ok(ActionResult {
+                            message: format!("sent to {}", session.session_id),
+                            answer: None,
+                        })
+                    }
+                    SessionAction::Btw => {
+                        let entry = entry.context("the conversation left the list")?;
+                        let key = key.context("the conversation left the list")?;
+                        let answer = harness::btw(&entry, &policy, &text, None, None)?
+                            .context("the side question timed out")?;
+                        Ok(ActionResult {
+                            message:
+                                "answered from a read-only fork; the conversation was not changed"
+                                    .into(),
+                            answer: Some((key, text, answer)),
+                        })
+                    }
+                    SessionAction::Compact => {
+                        let session = session.context("the session left the list")?;
+                        harness::compact(&session, &harness::home_of(&session, &claude), &state)?;
+                        Ok(ActionResult {
+                            message: format!("compacted {}", session.session_id),
+                            answer: None,
+                        })
+                    }
+                }
+            })();
+            let _ = tx.send(result);
+        });
+        self.session_actions.push((label.into(), rx));
+    }
+
+    fn poll_session_actions(&mut self) -> bool {
+        let mut changed = false;
+        let actions = std::mem::take(&mut self.session_actions);
+        for (label, rx) in actions {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => self.session_actions.push((label, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = warning(format!("{label} failed: its worker disconnected"));
+                    changed = true;
+                }
+                Ok(result) => {
+                    self.status = match result {
+                        Ok(result) => {
+                            match result
+                                .answer
+                                .map(|(key, q, a)| self.keep_answer(&key, &q, &a))
+                            {
+                                Some(Err(e)) => {
+                                    warning(format!("the answer could not be shown: {e:#}"))
+                                }
+                                _ => result.message,
+                            }
+                        }
+                        Err(e) => warning(format!("{label} failed: {e:#}")),
+                    };
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.invalidate();
+        }
+        changed
+    }
+
+    /// Keep a side answer for the row it was asked from and preview it there.
+    fn keep_answer(&mut self, key: &str, question: &str, answer: &str) -> Result<()> {
+        if self.answers_dir.is_none() {
+            self.answers_dir = Some(
+                tempfile::Builder::new()
+                    .prefix("cones-answers-")
+                    .tempdir()?,
+            );
+        }
+        let dir = self
+            .answers_dir
+            .as_ref()
+            .map(|d| d.path().to_owned())
+            .unwrap_or_default();
+        let path = dir.join(format!("{}.jsonl", self.answers.len()));
+        let path = self.answers.get(key).cloned().unwrap_or(path);
+        let lines = [
+            json!({"type": "user", "uuid": "cones-btw-question",
+                "message": {"role": "user", "content": question}}),
+            json!({"type": "assistant", "uuid": "cones-btw-answer",
+                "message": {"id": "cones-btw", "role": "assistant",
+                    "content": [{"type": "text", "text": answer}]}}),
+        ];
+        std::fs::write(&path, lines.map(|l| l.to_string() + "\n").concat())?;
+        self.answers.insert(key.to_owned(), path);
+        // The same file again is the same target: reload it.
+        self.transcript.select(None);
+        if self.selected().and_then(|r| row_key(&r.kind)) == Some(key) {
+            self.focus_transcript();
+        }
+        Ok(())
+    }
+
     fn can_fork(&self) -> bool {
         self.fork_source()
             .and_then(|e| harness::by_name(&e.key.harness))
@@ -17568,6 +17807,17 @@ impl App {
                 ("esc", "cancel"),
             ]),
             Mode::Pick(_) => hints(&[("↑ ↓", "choose"), ("enter", "use"), ("esc", "close")]),
+            Mode::SessionAction(form) => hints(&[
+                (
+                    "enter",
+                    match form.action {
+                        SessionAction::Send => "send note",
+                        SessionAction::Btw => "ask read-only",
+                        SessionAction::Compact => "compact",
+                    },
+                ),
+                ("esc", "cancel"),
+            ]),
             Mode::Move(_) => hints(&[("↑ ↓", "move"), ("enter", "keep"), ("esc", "put back")]),
             Mode::Normal if self.history_selected() => {
                 let mut keys = vec![];
@@ -17747,9 +17997,15 @@ impl App {
                             pid: if verb == "forget" { None } else { s.pid },
                             ..s.clone()
                         });
+                    let native = self
+                        .data
+                        .sessions
+                        .iter()
+                        .find(|s| s.session_id == id)
+                        .cloned();
                     let (state, claude) = (self.state.clone(), self.claude.clone());
                     self.queue_stop(id, "stop", move || {
-                        terminal_host::stop(&host)?;
+                        crate::stop::stop_host(&state, &host, native.as_ref())?;
                         if let Some(session) = forget {
                             crate::stop::remove_session(&state, &claude, &session)?;
                         }
@@ -18035,7 +18291,7 @@ impl App {
             match &self.mode {
                 Mode::Pick(_) | Mode::Move(_) => BindingState::Pick,
                 Mode::Filter => BindingState::Filter,
-                Mode::Rename(_) => BindingState::Rename,
+                Mode::Rename(_) | Mode::SessionAction(_) => BindingState::Rename,
                 _ if self.on_button() => BindingState::Menu,
                 _ if self.history_selected() => BindingState::History,
                 _ if self.on_suggestion().is_some() => BindingState::FolderSuggestion,
@@ -18125,6 +18381,10 @@ impl App {
                     let text = pick.rows.get(pick.at).map(|r| r.text.clone());
                     let fork = pick.fork.take();
                     self.close_pick();
+                    if matches!(text.as_deref(), Some("send" | "btw" | "compact")) {
+                        self.session_action_input(text.as_deref().unwrap_or(""));
+                        return Ok(false);
+                    }
                     if let (Some(entry), Some(name)) = (fork, &text) {
                         if name == TAKE_OVER {
                             self.take_over(*entry);
@@ -18173,6 +18433,7 @@ impl App {
                 }
                 KeyAction::Copy => self.open_copy_menu(),
                 KeyAction::Fork => self.open_fork_menu(),
+                KeyAction::Actions => self.open_session_actions(),
                 KeyAction::Expand => {
                     self.transcript.expanded = !self.transcript.expanded;
                     self.transcript.width = 0;
@@ -18274,6 +18535,22 @@ impl App {
                 }
                 _ => {
                     input.key(code, mods);
+                }
+            },
+            Mode::SessionAction(form) => match action {
+                KeyAction::Cancel => self.mode = Mode::Normal,
+                KeyAction::Enter => {
+                    let text = form.input.text.trim().to_owned();
+                    let action = form.action;
+                    if text.is_empty() {
+                        self.status = "a note or question is needed".into();
+                    } else {
+                        self.mode = Mode::Normal;
+                        self.submit_session_action(action, text);
+                    }
+                }
+                _ => {
+                    form.input.key(code, mods);
                 }
             },
             Mode::Pick(_) | Mode::Move(_) => {}
@@ -18642,6 +18919,7 @@ impl App {
                     KeyAction::Mouse => self.toggle_mouse(),
                     KeyAction::Rename => self.rename_selected(),
                     KeyAction::Fork => self.open_fork_menu(),
+                    KeyAction::Actions => self.open_session_actions(),
                     KeyAction::Coordinate => self.coordinate_selected(),
                     KeyAction::Refresh => {
                         if self.history.visible {
@@ -18935,6 +19213,10 @@ impl App {
                 }
                 (title, subtitle)
             }
+            _ if target.key.starts_with("btw:") => (
+                "side answer · read-only fork, not kept · ctrl+q asks again".into(),
+                String::new(),
+            ),
             // A live row's conversation is still being written: say live, not history.
             Some(Kind::Session(..)) => (
                 format!(
@@ -19137,6 +19419,19 @@ impl App {
             Mode::Rename(input) => {
                 let mut spans = vec![Span::styled("rename › ", Style::default().fg(ORANGE))];
                 spans.extend(input.spans("a name, or enter for native rename"));
+                Line::from(spans)
+            }
+            Mode::SessionAction(form) => {
+                let (label, placeholder) = match form.action {
+                    SessionAction::Send => ("note › ", "a note for the owner to send"),
+                    SessionAction::Btw => (
+                        "btw › ",
+                        "a question answered read-only, without changing this session",
+                    ),
+                    SessionAction::Compact => ("compact › ", "enter to compact the conversation"),
+                };
+                let mut spans = vec![Span::styled(label, Style::default().fg(ORANGE))];
+                spans.extend(form.input.spans(placeholder));
                 Line::from(spans)
             }
             Mode::Pick(_) | Mode::Move(_) => self.composer(),

@@ -393,7 +393,7 @@ it with `cones wait ID`, or pass `--force` to interrupt the turn. Four targets a
 | --- | --- |
 | Claude background | Native `claude stop <short id>` in its recorded home. Repeated stop succeeds; job record and transcript remain. |
 | Codex daemon thread | The daemon interrupts its running turn and closes its background terminals, with or without a client attached. A note queued behind the interrupted turn, such as one `cones comms send` delivered just before, then starts, because the daemon starts its queue only when a turn completes. A quiet thread succeeds with nothing to stop. |
-| Owned persistent terminal | Host stop, acknowledged after the client exits. Saved host ids and current discovered ids resolve by harness and live client PID. |
+| Owned persistent terminal | Host stop, acknowledged after the client exits. Saved host ids and current discovered ids resolve by harness and live client PID. An OpenCode client's turn is interrupted first through its reporter, OpenCode 2's `session.interrupt` or 1.x's `session.abort`, since an OpenCode 2 server can outlive its client. A refused interrupt fails the stop and leaves the client running; a client whose reporter never answers is closed after five seconds. `cones rm` and the dashboard's `ctrl+x` do the same. |
 | Headless run | A client with no terminal, such as `codex exec` or `claude -p` under a dispatcher: its process is checked to be that harness's, sent `SIGTERM` and seen to exit. Its conversation remains. |
 
 Ambiguous or unknown ids, unrelated external terminals and unsupported harness operations fail.
@@ -487,7 +487,7 @@ is refused; [`cones wait`](#waiting-on-a-session) says when it ends.
 | --- | --- |
 | Claude background | `/compact` typed into a client attached only for it, as [rename](#renaming-a-session) types `/rename`. Done when the transcript records Claude Code's `compact_boundary`. |
 | Codex thread | The daemon's `thread/compact/start`, which Codex's `/compact` calls, after `thread/resume` loads a thread the daemon is not holding. Done when the compaction's turn is listed completed. |
-| pi or OpenCode client cones owns | The reporter calls pi's `compact` or OpenCode's `session.summarize` on the model of the session's last reply, which their own `/compact` calls, and answers when it returns. |
+| pi or OpenCode client cones owns | The reporter calls pi's `compact` or OpenCode 1.x's `session.summarize` on the model of the session's last reply, which their own `/compact` calls, and answers when it returns. OpenCode 2's `session.compact` only queues the compaction, so its answer waits for `session.compaction.ended`, and `session.compaction.failed` is the error. |
 
 A Claude session in a terminal cones cannot join, a pi or OpenCode client cones does not own,
 the harnesses with no compaction of their own (Gemini, Cursor Agent, Copilot, Amp, Droid,

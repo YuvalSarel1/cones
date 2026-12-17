@@ -16,6 +16,44 @@ export default {
       const route = context.ui.router.current();
       return route.type === "session" ? route.sessionID : undefined;
     };
+    const checked = (result) => {
+      if (result?.error) throw Error(JSON.stringify(result.error));
+      return result;
+    };
+    const stop = () => { try { rmSync(path, { force: true }); } catch {} };
+    let compact;
+    const subscriptions = [];
+    const compactionFor = (id, file, done) => {
+      const complete = (error) => {
+        if (complete.finished) return;
+        complete.finished = true;
+        clearTimeout(complete.timer);
+        for (const unsubscribe of complete.subscriptions) unsubscribe();
+        compact = undefined;
+        const answer = error === undefined ? {} : { error };
+        try {
+          writeFileSync(`${done}.tmp`, JSON.stringify(answer), { mode: 0o600 });
+          renameSync(`${done}.tmp`, done);
+        } catch {}
+      };
+      complete.finished = false;
+      complete.subscriptions = [
+        data.on("session.compaction.ended", (event) => {
+          const payload = event?.data ?? event ?? {};
+          const other = payload.sessionID ?? payload.sessionId ?? payload.session?.id ?? payload.info?.sessionID;
+          if (!other || other === id) complete(undefined);
+        }),
+        data.on("session.compaction.failed", (event) => {
+          const payload = event?.data ?? event ?? {};
+          const other = payload.sessionID ?? payload.sessionId ?? payload.session?.id ?? payload.info?.sessionID;
+          if (!other || other === id) complete(JSON.stringify(payload.error ?? payload));
+        }),
+      ];
+      subscriptions.push(...complete.subscriptions);
+      complete.timer = setTimeout(() => complete("OpenCode did not finish compaction within ten minutes"), 600000);
+      compact = complete;
+      return complete;
+    };
     let synced;
     const sync = (id) => {
       if (!id || id === synced) return;
@@ -23,7 +61,7 @@ export default {
       for (const collection of [data.session, data.session.message, data.session.permission, data.session.form])
         collection.sync(id).catch(() => {});
     };
-    const invalidate = () => { try { rmSync(path, { force: true }); } catch {} };
+    const invalidate = stop;
     const publish = () => {
       try {
         const id = shown();
@@ -71,7 +109,30 @@ export default {
         try {
           const note = JSON.parse(text), id = shown();
           if (!id) answer = { error: "this OpenCode shows no session" };
-          else if (note.compact) await api.session.compact({ sessionID: id });
+          else if (note.compact) {
+            const pending = compactionFor(id, file, done);
+            try {
+              checked(await api.session.compact({ sessionID: id }));
+            } catch (error) {
+              pending.finished = true;
+              clearTimeout(pending.timer);
+              for (const unsubscribe of pending.subscriptions) unsubscribe();
+              compact = undefined;
+              throw error;
+            }
+            continue;
+          }
+          else if (note.interrupt) {
+            const result = checked(await api.session.interrupt({ sessionID: id }));
+            const interrupted = result?.data ?? result;
+            if (interrupted?.interrupted === false && data.session.status(id) === "running")
+              throw Error("OpenCode still reports a running turn");
+            const started = Date.now();
+            while (data.session.status(id) === "running") {
+              if (Date.now() - started > 10000) throw Error("OpenCode did not settle the interrupted turn");
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+          }
           else if (note.name !== undefined) await api.session.update({ sessionID: id, title: note.name });
           else await api.session.prompt({ sessionID: id, text: note.text });
         } catch (error) { answer = { error: String(error?.message ?? error) }; }
@@ -83,7 +144,15 @@ export default {
     };
     const timer = setInterval(() => { deliver(); publish(); }, 250);
     publish();
-    return () => { clearInterval(timer); invalidate(); };
+    return () => {
+      clearInterval(timer);
+      if (compact && !compact.finished) {
+        clearTimeout(compact.timer);
+        for (const unsubscribe of compact.subscriptions) unsubscribe();
+      }
+      compact = undefined;
+      invalidate();
+    };
   },
   async tui(api, options) {
     let previous;
@@ -147,7 +216,7 @@ export default {
         invalidate();
       }
     };
-    // Each `<name>.json` is {text}, {name} for the session title, or {compact}, and is answered by
+    // Each `<name>.json` is {text}, {name} for the session title, {compact} or {interrupt}, and is answered by
     // `<name>.done`, so the sender learns whether OpenCode took the note. A note that cannot be
     // removed was withdrawn by its sender, or taken by an earlier pass still awaiting
     // OpenCode, and is not delivered.
@@ -179,6 +248,10 @@ export default {
               const result = await api.client.session.summarize({ sessionID: id, ...last });
               if (result?.error) answer = { error: JSON.stringify(result.error) };
             }
+          } else if (note.interrupt) {
+            // What OpenCode's own interrupt key calls; it returns once the turn has stopped.
+            const result = await api.client.session.abort({ sessionID: id });
+            if (result?.error) answer = { error: JSON.stringify(result.error) };
           } else if (note.name !== undefined) {
             // What OpenCode's own rename dialog calls.
             const result = await api.client.session.update({ sessionID: id, title: note.name });

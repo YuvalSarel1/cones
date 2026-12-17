@@ -41,8 +41,11 @@ def native_columns_shown(snapshot):
     for line in lines:
         cells = {name: line[start:end].strip()
                  for name, start, end in zip(names, starts, starts[1:] + [110])}
-        if (cells["title"] == REPLY and cells["state"] == "idle"
-                and cells["model"] == "fixture/fixture"
+        # OpenCode titles the session from the fixture's reply, and cones names a
+        # provider-path model by its last part.
+        if (cells["title"] == REPLY
+                and cells["state"] == "idle"
+                and cells["model"] == "fixture"
                 and re.fullmatch(r"\d+[smhd]", cells["last active"])
                 and cells["cost"] == "$0.0000"):
             return True

@@ -15,6 +15,7 @@ mod dashboard_config;
 mod dashboard_grok;
 mod dashboard_history;
 mod dashboard_jobs;
+mod dashboard_opencode;
 mod dashboard_pane;
 mod dashboard_pi;
 mod dashboard_tags;

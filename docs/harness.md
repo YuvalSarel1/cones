@@ -149,7 +149,10 @@ and remain available while detached. On 1.x a temporary TUI config preserves exi
 settings; explicit `OPENCODE_TUI_CONFIG` copies stay beside their source to preserve relative
 paths. On 2 the plugin is added through `OPENCODE_CLI_CONFIG_CONTENT`, which replaces the plugin
 list of `cli.json`, so that list is carried over. The reporter changes no tools, input handlers or permissions. Existing clients must be
-reopened to load it.
+reopened to load it. The same reporter takes notes, renames, compaction and the interrupt a
+[stop](cli.md#stopping-a-session) sends before closing the client: OpenCode 2's
+`session.prompt`, `session.update`, `session.compact` and `session.interrupt`, and 1.x's
+`session.prompt_async`, `session.update`, `session.summarize` and `session.abort`.
 
 SQLite history reads `session`, `message` and `part` in `opencode.db` and `opencode-*.db`,
 and `session_v2` and `session_message`, where OpenCode 2 writes, beside them.

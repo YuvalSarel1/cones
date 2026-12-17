@@ -1108,6 +1108,36 @@ pub fn compact(session: &crate::fleet::Session, home: &Path, state: &Path) -> Re
     }
 }
 
+/// Interrupt an OpenCode session's turn through its own client, leaving its conversation
+/// intact, and say whether the client took it. A client whose cones reporter never answers,
+/// one started with its plugins disabled, has no turn cones can interrupt: `false`, and
+/// closing it is all that is left. A reporter that answers with OpenCode's refusal is an error.
+pub fn interrupt_opencode(session: &crate::fleet::Session, state: &Path) -> Result<bool> {
+    ensure!(session.harness == "opencode", "not an OpenCode session");
+    match reporter_send(
+        session,
+        state,
+        serde_json::json!({"interrupt": true}),
+        std::time::Duration::from_secs(10),
+    ) {
+        Ok(()) => Ok(true),
+        Err(e) if e.is::<Unanswered>() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// A note no cones reporter took: the client has none, or never loaded it.
+#[derive(Debug)]
+struct Unanswered(String);
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
 /// Ask the conversation `entry` names one question in a fork of it, and return the answer, or
 /// `None` when `timeout` passed first. The original conversation is never written to.
 ///
@@ -1376,9 +1406,16 @@ fn reporter_send(
         .notes
         .as_ref()
         .filter(|p| p.is_dir())
-        .with_context(|| {
-            format!("the cones terminal running {id} was started without a note inbox; restart it")
+        .ok_or_else(|| {
+            Unanswered(format!(
+                "the cones terminal running {id} was started without a note inbox; restart it"
+            ))
         })?;
+    let what = if body["interrupt"] == true {
+        "the interrupt"
+    } else {
+        "the note"
+    };
     let note = inbox.join(format!("{}.json", uuid::Uuid::new_v4()));
     let (pending, reply) = (note.with_extension("tmp"), note.with_extension("done"));
     std::fs::write(&pending, body.to_string())?;
@@ -1395,9 +1432,10 @@ fn reporter_send(
         if started.elapsed() >= pickup && note.exists() {
             // Withdrawn, so a reporter that wakes later cannot deliver a note reported as lost.
             if std::fs::remove_file(&note).is_ok() {
-                bail!(
+                return Err(Unanswered(format!(
                     "the cones reporter in {name} session {id} is not answering, so the note was withdrawn"
-                );
+                ))
+                .into());
             }
         }
         if started.elapsed() >= pickup + answer_within {
@@ -1410,7 +1448,7 @@ fn reporter_send(
         std::thread::sleep(Duration::from_millis(50));
     };
     if let Some(error) = answer["error"].as_str() {
-        bail!("{name} refused the note: {error}");
+        bail!("{name} refused {what}: {error}");
     }
     Ok(())
 }

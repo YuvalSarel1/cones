@@ -17,6 +17,9 @@ states:
           description: Rename a session; submit empty for native naming.
         - action: fork
           description: Fork the selected conversation.
+        - action: actions
+          description: Send, ask or compact.
+          more: true
         - action: place
           description: Place a session; ctrl+t pins it.
         - action: reorder
@@ -109,6 +112,9 @@ states:
       - keys: ["ctrl+b"]
         action: reorder
         description: "Pick up the selected session; up and down move it inside its group, enter keeps the order, esc puts it back."
+      - keys: ["ctrl+q"]
+        action: actions
+        description: "Send a note, ask a read-only side question, or compact the selected session."
       - keys: ["ctrl+y"]
         action: fork
         description: "Fork the selected conversation natively, or into a new session of another harness."
@@ -160,8 +166,6 @@ states:
       bindings:
         - action: enter
           description: Resume; shift+enter opens fullscreen.
-        - action: fork
-          description: Fork a past conversation.
     bindings:
       - keys: ["shift+tab"]
         action: cycle
@@ -172,6 +176,9 @@ states:
       - keys: ["esc"]
         action: cancel
         description: "Clear the search, then close history."
+      - keys: ["ctrl+q"]
+        action: actions
+        description: "Send a note, ask a read-only side question, or compact the selected session."
       - keys: ["ctrl+y"]
         action: fork
         description: "Fork the selected past conversation natively, or into a new session of another harness."
@@ -289,6 +296,9 @@ states:
       - keys: ["c"]
         action: copy
         description: "Copy the last response, a code block or row details."
+      - keys: ["ctrl+q"]
+        action: actions
+        description: "Send a note, ask a read-only side question, or compact the selected session."
       - keys: ["ctrl+y"]
         action: fork
         description: "Take over a session in its own terminal, or fork the conversation."

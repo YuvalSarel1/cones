@@ -207,6 +207,7 @@ terminal as the only way in. A warning wider than the composer's rule ends in `�
 | `ctrl+n` | Rename a Claude, Codex, pi or OpenCode session, as [`cones rename`](cli.md#renaming-a-session) does. |
 | `ctrl+p` | Toggle a session highlight, kept in `state/tags.json` across restarts. |
 | `ctrl+y` | [Fork a conversation](#fork-a-conversation). |
+| `ctrl+q` | [Session actions](#session-actions): send a note, ask a side question or compact. |
 | `ctrl+l` | Choose the [place](#places) a session sits in. |
 | `ctrl+t` | Pin a session above every group, or unpin it. |
 | `ctrl+b` | [Reorder a row](#places) inside its group. |
@@ -311,6 +312,18 @@ until `ctrl+x` closes it or the directory is deleted. Every folder a session is 
 opens this way; a launch listed beneath its launcher is not listed in its folder, so that
 folder stays closed. Open folders are kept in the state directory, not the configuration, so they
 survive a restart without becoming pins. Closing a pinned folder offers it again.
+
+### Session actions
+
+`ctrl+q` lists what the selected row's harness supports: `send a note…` as
+[`cones send`](cli.md#comms) sends it, `ask a side question…` as [`cones btw`](cli.md#asking-a-side-question)
+asks it, and `compact the conversation` as [`cones compact`](cli.md#compacting-a-session) runs it.
+A history row offers only the side question. A note is the owner's own words, sent with no
+sender label. Each runs in the background and the status line reports its result or the
+harness's error. A side answer replaces the row's preview and stays on that row until the
+dashboard quits or the next question on it; the conversation is not changed. A live pi or
+OpenCode client known only by its pid, because no viewer has opened it yet, has no
+conversation to fork and is offered no side question.
 
 ### Fork a conversation
 

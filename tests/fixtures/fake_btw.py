@@ -20,7 +20,8 @@ import pathlib
 import sys
 import time
 
-name = pathlib.Path(sys.argv[0]).name
+# A client fixture that hands its headless commands here names itself.
+name = os.environ.get("FAKE_BTW_NAME") or pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 mode = os.environ.get("FAKE_BTW", "ok")
 home = pathlib.Path(os.environ["HOME"])

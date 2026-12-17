@@ -192,6 +192,8 @@ fn a_note_reaches_an_owned_pi_and_opencode_as_a_native_user_message() {
         let pid = f.launch("ok", harness);
         let id = f.id(pid);
         assert_eq!(id, format!("{harness}-{pid}"));
+        let direct = f.cones("ok", &["send", &id, "first direct message"]);
+        assert!(direct.status.success(), "{harness}: {}", stderr(&direct));
         let out = f.send(&id, "rebase onto main");
         assert!(out.status.success(), "{harness}: {}", stderr(&out));
         assert_eq!(
@@ -199,19 +201,19 @@ fn a_note_reaches_an_owned_pi_and_opencode_as_a_native_user_message() {
             format!("sent to {id} ({harness})\n")
         );
         let log = f.log(pid);
-        assert_eq!(log.len(), 2, "{harness} was handed {log:?}");
+        assert_eq!(log.len(), 3, "{harness} was handed {log:?}");
         let text = match harness {
             // Queued behind the assistant turn when one is running.
             "pi" => {
-                assert_eq!(log[1]["options"]["deliverAs"], "steer");
-                &log[1]["text"]
+                assert_eq!(log[2]["options"]["deliverAs"], "steer");
+                &log[2]["text"]
             }
             _ => {
                 // The conversation the client shows, which its own first line names.
-                assert_eq!(log[1]["sessionID"], log[0]["session"]);
-                assert_eq!(log[1]["parts"][0]["type"], "text");
-                assert_eq!(log[1]["parts"].as_array().unwrap().len(), 1);
-                &log[1]["parts"][0]["text"]
+                assert_eq!(log[2]["sessionID"], log[0]["session"]);
+                assert_eq!(log[2]["parts"][0]["type"], "text");
+                assert_eq!(log[2]["parts"].as_array().unwrap().len(), 1);
+                &log[2]["parts"][0]["text"]
             }
         };
         let text = text.as_str().unwrap();
@@ -225,6 +227,62 @@ fn a_note_reaches_an_owned_pi_and_opencode_as_a_native_user_message() {
         );
     }
     assert_eq!(f.inbox_leftovers(), Vec::<PathBuf>::new());
+}
+
+/// OpenCode 2's native setup client sends `{text}`, compacts through `session.compact`, and
+/// reports an interrupt only after a running turn settles. The native calls are logged by the
+/// same detached-client fixture that proves OpenCode 1 delivery remains unchanged.
+#[test]
+fn opencode_2_controls_use_the_native_inbox_and_interrupt() {
+    let f = Fixture::new();
+    let pid = f.launch("opencode2", "opencode");
+    let id = f.id(pid);
+    for (command, text) in [("send", "direct"), ("comms", "peer")] {
+        let out = match command {
+            "send" => f.cones("opencode2", &["send", &id, text]),
+            _ => f.send(&id, text),
+        };
+        assert!(out.status.success(), "{command}: {}", stderr(&out));
+    }
+    let out = f.cones("opencode2", &["compact", &id]);
+    eprintln!("fixture log after compact: {:?}", f.log(pid));
+    assert!(out.status.success(), "compact: {}", stderr(&out));
+    let log = f.log(pid);
+    let prompts: Vec<_> = log
+        .iter()
+        .filter(|v| v.get("sessionID").is_some() && v.get("text").is_some())
+        .collect();
+    assert_eq!(prompts.len(), 2, "{log:?}");
+    assert!(prompts[0]["text"].as_str().unwrap().ends_with(" direct"));
+    assert!(prompts[1]["text"].as_str().unwrap().contains("peer"));
+    assert_eq!(log[3]["compact"]["sessionID"], log[0]["session"]);
+    assert_eq!(
+        log[4]["compaction"], "ended",
+        "the command waited for native completion: {log:?}"
+    );
+    let out = f.cones("opencode2", &["stop", "--force", &id]);
+    assert!(out.status.success(), "stop: {}", stderr(&out));
+    wait_until("the native interrupt and host stop", || {
+        f.log(pid).len() == 6
+    });
+    let log = f.log(pid);
+    assert_eq!(log[5]["interrupt"]["sessionID"], log[0]["session"]);
+    assert_eq!(f.inbox_leftovers(), Vec::<PathBuf>::new());
+}
+
+/// OpenCode 2.5 answers compaction acceptance before the queued compaction has completed.
+/// `cones compact` waits for its native `session.compaction.ended` event, including an error.
+#[test]
+fn opencode_2_compaction_waits_for_the_native_compaction_event() {
+    let f = Fixture::new();
+    let pid = f.launch("opencode2slow", "opencode");
+    let id = f.id(pid);
+    let out = f.cones("opencode2slow", &["compact", &id]);
+    eprintln!("fixture log after compact: {:?}", f.log(pid));
+    assert!(out.status.success(), "compact: {}", stderr(&out));
+    let log = f.log(pid);
+    assert_eq!(log[1]["compact"]["sessionID"], log[0]["session"]);
+    assert_eq!(log[2]["compaction"], "ended", "{log:?}");
 }
 
 /// A client that never loaded the reporter cannot take a note. The send fails and withdraws

@@ -61,9 +61,7 @@ pub fn session(state: &Path, claude: &Path, id: &str) -> Result<String> {
     }
     let (host, session) = host(state, claude, id)?;
     if let Some(record) = &host {
-        // The host answers only once the native process it owns has exited, so this reply is the
-        // verification and not an intention.
-        crate::terminal_host::stop(record)
+        stop_host(state, record, session.as_ref())
             .with_context(|| format!("stopping the cones terminal for {id}"))?;
         return Ok(format!(
             "stopped the cones terminal running {} for {id}\n",
@@ -199,6 +197,24 @@ fn host(
     Ok((hosts.pop(), session))
 }
 
+/// Stop a cones terminal, what `cones stop`, `cones rm` and the dashboard's `ctrl+x` share.
+/// Closing an OpenCode client and interrupting its turn are different operations, and an
+/// OpenCode 2 server can outlive its client, so the turn is interrupted natively first. A
+/// refused interrupt leaves the client running rather than reporting it stopped.
+///
+/// The host answers only once the native process it owns has exited, so its reply is the
+/// verification and not an intention.
+pub(crate) fn stop_host(
+    state: &Path,
+    record: &crate::terminal_host::Record,
+    session: Option<&crate::fleet::Session>,
+) -> Result<()> {
+    if record.session.harness == "opencode" {
+        harness::interrupt_opencode(session.unwrap_or(&record.session), state)?;
+    }
+    Ok(crate::terminal_host::stop(record)?)
+}
+
 /// `cones rm ID` for a session: what the dashboard's confirmed `ctrl+x` does to its row. A cones
 /// terminal is stopped; any other session goes through [`remove_session`]. Runs belong to the
 /// jobs client, `runner::remove`. Conversations and output stay.
@@ -208,8 +224,8 @@ pub fn remove(
     rows: &[crate::fleet::Session],
     id: &str,
 ) -> Result<String> {
-    if let (Some(record), _) = host(state, claude, id)? {
-        crate::terminal_host::stop(&record)
+    if let (Some(record), session) = host(state, claude, id)? {
+        stop_host(state, &record, session.as_ref())
             .with_context(|| format!("stopping the cones terminal for {id}"))?;
         // A Codex daemon keeps the thread after its terminal goes; forget it as a client row is.
         if let Some(session) = rows.iter().find(|s| {

@@ -172,17 +172,82 @@ test("Pi submits a note through sendUserMessage and answers every note", async (
   }
 });
 
-test("OpenCode submits a note to the shown session through prompt_async and reports a refusal", async (t) => {
+test("OpenCode 2 waits for native compaction and interrupts without hanging later deliveries", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "cones-opencode2-test-"));
+  const path = join(directory, "session.json");
+  process.env.CONES_OPENCODE_REPORT = path;
+  let tick, compact, interrupted = false;
+  const onCompaction = (handler) => { compact = handler; };
+  const sent = [];
+  t.mock.method(globalThis, "setInterval", (fn) => { tick = async () => { await fn(); }; return 123; });
+  t.mock.method(globalThis, "clearInterval", () => {});
+  const data = {
+    session: {
+      get: () => ({ id: "ses_test", location: { directory }, title: "Task", cost: 0, time: {} }),
+      message: { list: () => [], sync: async () => {} },
+      permission: { list: () => [] },
+      form: { list: () => [] },
+      cost: () => 0,
+      status: () => interrupted ? "idle" : "running",
+    },
+    on: (event, handler) => {
+      if (event === "session.compaction.ended") onCompaction(handler);
+      return () => {};
+    },
+  };
+  const api = {
+    data,
+    ui: { router: { current: () => ({ type: "session", sessionID: "ses_test" }) } },
+    client: { session: {
+      prompt: async (input) => { sent.push(input); },
+      update: async () => {},
+      compact: async (input) => { sent.push(input); return { data: { sessionID: "ses_test" } }; },
+      interrupt: async (input) => { sent.push(input); interrupted = true; },
+    } },
+  };
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  try {
+    const dispose = await plugin.setup({ data, ...api });
+    assert.ok(dispose, "reporter setup completed");
+    note(directory, "a", { text: "direct" });
+    note(directory, "b", { compact: true });
+    tick();
+    await tick();
+    await tick();
+    await settled();
+    assert.deepEqual(sent[0], { sessionID: "ses_test", text: "direct" });
+    assert.deepEqual(sent[1], { sessionID: "ses_test" });
+    assert.deepEqual(answer(directory, "a"), {});
+    assert.equal(existsSync(join(directory, "notes", "b.done")), false,
+      "queue acceptance is not compaction completion");
+    compact({ data: { sessionID: "ses_test" } });
+    await settled();
+    assert.deepEqual(answer(directory, "b"), {});
+    note(directory, "c", { interrupt: true });
+    tick();
+    await settled();
+    assert.deepEqual(sent[2], { sessionID: "ses_test" });
+    assert.deepEqual(answer(directory, "c"), {});
+    dispose();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("OpenCode submits a note to the shown session through prompt_async, interrupts through abort, and reports a refusal", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "cones-opencode-notes-test-"));
   let tick, rejection;
-  const sent = [];
+  const sent = [], aborted = [];
   t.mock.method(globalThis, "setInterval", (fn) => { tick = fn; return 123; });
   t.mock.method(globalThis, "clearInterval", () => {});
   const api = {
     state: { ready: false },
     route: { current: { name: "session", params: { sessionID: "ses_here" } } },
     lifecycle: { onDispose: () => {} },
-    client: { session: { promptAsync: async (input) => { sent.push(input); return rejection ? { error: rejection } : {}; } } },
+    client: { session: {
+      promptAsync: async (input) => { sent.push(input); return rejection ? { error: rejection } : {}; },
+      abort: async (input) => { aborted.push(input); return rejection ? { error: rejection } : {}; },
+    } },
   };
   const settled = () => new Promise((resolve) => setImmediate(resolve));
   try {
@@ -197,6 +262,11 @@ test("OpenCode submits a note to the shown session through prompt_async and repo
     ], "overlapping passes deliver each note once");
     assert.deepEqual(answer(directory, "a"), {});
     assert.deepEqual(answer(directory, "b"), {});
+    note(directory, "i", { interrupt: true });
+    tick();
+    await settled();
+    assert.deepEqual(aborted, [{ sessionID: "ses_here" }], "an interrupt is never a prompt");
+    assert.deepEqual(answer(directory, "i"), {});
     rejection = { name: "NotFoundError" };
     note(directory, "c", { text: "refused" });
     tick();
