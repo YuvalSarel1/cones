@@ -428,6 +428,58 @@ enum Action {
     },
     /// Serve history search and the control commands over MCP stdio until stdin closes.
     Mcp,
+    /// The agents folder, `~/agents`: plain files for every live agent and the commands that
+    /// write to them; see docs/folder.md.
+    Folder {
+        #[command(subcommand)]
+        task: FolderTask,
+    },
+}
+
+#[derive(Subcommand)]
+enum FolderTask {
+    /// Write `~/agents` and the LaunchAgent that keeps it current.
+    Install,
+    /// Take `~/agents` and its LaunchAgent away, keeping any unread inbox.
+    Uninstall,
+    /// What the LaunchAgent runs: publish the folder and drain inboxes until stopped.
+    Serve,
+    /// One note to each agent named, `ID[,ID...]` or `all`; returns once it is delivered.
+    Send { to: String, text: String },
+    /// The answer to each named agent's last note, or with no ID those the caller started.
+    Wait {
+        #[arg(short = 't', value_parser = seconds)]
+        timeout: Option<std::time::Duration>,
+        ids: Vec<String>,
+    },
+    /// Start an agent in DIR and print its number.
+    Start {
+        #[arg(short = 't')]
+        tool: Option<String>,
+        #[arg(short = 'm')]
+        model: Option<String>,
+        #[arg(short = 'n')]
+        name: Option<String>,
+        #[arg(short = 'l')]
+        limits: Vec<String>,
+        #[arg(short = 'a')]
+        allow: Vec<String>,
+        dir: PathBuf,
+        text: Option<String>,
+    },
+    Stop {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Ask a copy of the agent; the agent itself is not interrupted.
+    Ask { id: String, text: String },
+    /// Copy an agent, optionally with a first note, and print the copy's number.
+    Fork {
+        #[arg(short = 'n')]
+        name: Option<String>,
+        id: String,
+        text: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -596,6 +648,46 @@ fn execute(cli: Cli) -> Result<i32> {
     };
     match command {
         Action::TerminalHost => unreachable!(),
+        Action::Folder { task } => {
+            use cones::folder::command;
+            let env = command::Env {
+                state: &state,
+                claude: &claude,
+                jobs: &jobs_path,
+            };
+            match task {
+                FolderTask::Install => command::install(&env),
+                FolderTask::Uninstall => command::uninstall(&env),
+                FolderTask::Serve => command::serve(&env),
+                FolderTask::Send { to, text } => command::send(&env, &to, &text),
+                FolderTask::Wait { timeout, ids } => command::wait(&env, &ids, timeout),
+                FolderTask::Start {
+                    tool,
+                    model,
+                    name,
+                    limits,
+                    allow,
+                    dir,
+                    text,
+                } => command::start(
+                    &env,
+                    command::Start {
+                        tool: tool.as_deref(),
+                        model: model.as_deref(),
+                        name: name.as_deref(),
+                        limits: &limits,
+                        allow: &allow,
+                        dir: &cones::expand_path(&dir, &cwd)?,
+                        text: text.as_deref(),
+                    },
+                ),
+                FolderTask::Stop { ids } => command::stop(&env, &ids),
+                FolderTask::Ask { id, text } => command::ask(&env, &id, &text),
+                FolderTask::Fork { name, id, text } => {
+                    command::fork(&env, name.as_deref(), &id, text.as_deref())
+                }
+            }
+        }
         Action::Install { dry_run } => {
             launchd::install(
                 &config::read_jobs(&jobs_path)?,

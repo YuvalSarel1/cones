@@ -23,6 +23,11 @@ reporting, as Claude's fullscreen renderer does, so wheel reports reach it. `rm`
 daemon does: registry entry and job record removed, stand-in killed. With
 `$CLAUDE_CONFIG_DIR/rm-worktree-<short>` naming a worktree, `rm` refuses the way Claude does for
 unpushed commits until it is given `--discard-unpushed`.
+
+With `$HOME/fake-peer` present, `--bg` instead starts agentsfs' order-following model (see `peer`
+below): a session process that serves Claude's cross-session inbox and logs every message it
+receives, prompt included, to `$HOME/claude-received.jsonl` as `{session, via, text}` with the
+exact text. `stop ID` ends it, and `-p` answers the way `--output-format json` reports.
 """
 import json
 import os
@@ -49,6 +54,231 @@ def stand_in(home):
     return daemon
 
 CLAUDE = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
+
+
+# agentsfs' tests/fake-claude, ported: a model that does exactly what it is told, one order per
+# line of each message it takes:
+#     say X        answer X            wait N      work for N seconds
+#     run CMD      run it in bash and answer with its output, as a tool call
+#     recall       answer with every order it was ever given
+#     count        answer with how many orders it was ever given
+#     long N       answer with N lines of 100 characters
+#     question X   stop and ask X      crash       die without a word
+#     interrupt    end the turn as Escape does, with no answer
+# A file `slow` in `$HOME` makes starting and `-p` take that many seconds, `halves` makes it stop
+# for that long in the middle of writing a user line, and `rest` before it takes the next note.
+# `CLAUDE_CONFIG_DIR/sessions/PID.was` names the conversation a process had, also after it died.
+
+def peer_transcript(cwd, sid):
+    key = "".join(c if c.isascii() and c.isalnum() else "-" for c in cwd)
+    folder = CLAUDE / "projects" / key
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{sid}.jsonl"
+
+
+def peer_orders(path):
+    for line in open(path):
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if m.get("type") == "user" and isinstance(m["message"]["content"], str):
+            yield m["message"]["content"]
+
+
+def peer_records():
+    for f in (CLAUDE / "sessions").glob("*.json"):
+        try:
+            yield json.loads(f.read_text())
+        except (FileNotFoundError, ValueError):
+            pass  # it left meanwhile
+
+
+def peer_slow():
+    if (HOME / "slow").exists():
+        time.sleep(float((HOME / "slow").read_text()))
+
+
+def peer_received(sid, via, text):
+    with open(HOME / "claude-received.jsonl", "a") as log:
+        log.write(json.dumps({"session": sid, "via": via, "text": text}) + "\n")
+
+
+class PeerSession:
+    def __init__(self, sid, name, prompt):
+        import hashlib, secrets, socket, threading
+        self.sid, self.name, self.cwd = sid, name, os.getcwd()
+        self.file = peer_transcript(self.cwd, sid)
+        self.file.touch()
+        self.inbox, self.wake = [prompt] if prompt else [], threading.Condition()
+        if prompt:
+            peer_received(sid, "prompt", prompt)
+        # Short: macOS bounds a socket path at 104 bytes.
+        self.sock = f"/tmp/cones-fake-{os.getpid()}.sock"
+        self.token = secrets.token_hex(16)
+        registry = CLAUDE / "sessions"
+        registry.mkdir(parents=True, exist_ok=True)
+        (registry / f"{os.getpid()}.was").write_text(sid)
+        self.record = registry / f"{os.getpid()}.json"
+        self.key = registry / f"{os.getpid()}.{hashlib.sha256(self.sock.encode()).hexdigest()}.key"
+        self.key.write_text(json.dumps({"peerToken": self.token}))
+        pathlib.Path(self.sock).unlink(missing_ok=True)
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(self.sock)
+        self.server.listen(128)
+        signal.signal(signal.SIGTERM, lambda *_: self.leave(0))
+        with open(HOME / "fixture-daemons", "a") as daemons:
+            daemons.write(f"{os.getpid()}\n")
+        self.status("busy" if prompt else "idle")
+
+    def leave(self, code):
+        for f in (self.record, self.key, pathlib.Path(self.sock)):
+            f.unlink(missing_ok=True)
+        time.sleep(0.05)  # whoever is already connected gets to finish
+        for text in self.inbox:
+            self.put("user", text)  # it was taken, so it is in the conversation
+        os._exit(code)
+
+    def status(self, word):
+        now = int(time.time() * 1000)
+        tmp = self.record.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "pid": os.getpid(), "sessionId": self.sid, "cwd": self.cwd, "startedAt": now,
+            "version": "2.1.353", "peerProtocol": 1, "kind": "bg", "entrypoint": "cli",
+            "messagingSocketPath": self.sock, "name": self.name, "jobId": self.sid[:8],
+            "status": word, "updatedAt": now, "statusUpdatedAt": now}))
+        tmp.rename(self.record)
+
+    def put(self, kind, content, stop=None):
+        m = {"role": kind, "content": content}
+        if kind == "assistant":
+            m.update(id="msg_" + uuid.uuid4().hex, type="message", stop_reason=stop, model="fake")
+        line = json.dumps({"type": kind, "uuid": str(uuid.uuid4()), "sessionId": self.sid,
+                           "cwd": self.cwd, "isSidechain": False, "userType": "external",
+                           "message": m,
+                           "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}) + "\n"
+        with open(self.file, "a") as f:
+            if kind == "user" and (HOME / "halves").exists():
+                f.write(line[:-20])
+                f.flush()
+                time.sleep(float((HOME / "halves").read_text()))
+                line = line[-20:]
+            f.write(line)
+
+    def listen(self):
+        while True:
+            c, _ = self.server.accept()
+            with c:
+                lines = c.makefile(newline="\n").read().split("\n")
+            try:
+                assert json.loads(lines[0])["token"] == self.token
+                got = [json.loads(line) for line in lines[1:] if line]
+            except (ValueError, KeyError, AssertionError):
+                continue  # cut off, or not for us
+            texts = [m["message"]["content"] for m in got if m.get("type") == "user"]
+            for text in texts:
+                peer_received(self.sid, "socket", text)
+            with self.wake:
+                self.inbox += texts
+                self.wake.notify()
+
+    def watch(self):
+        """Ends with the fixture's home, or ten minutes on, so a lost test leaves nothing."""
+        ends = time.monotonic() + 600
+        while HOME.is_dir() and time.monotonic() < ends:
+            time.sleep(0.5)
+        self.leave(0)
+
+    def serve(self):
+        import threading
+        threading.Thread(target=self.listen, daemon=True).start()
+        threading.Thread(target=self.watch, daemon=True).start()
+        while True:
+            with self.wake:
+                while not self.inbox:
+                    self.wake.wait()
+                if (HOME / "rest").exists():
+                    time.sleep(float((HOME / "rest").read_text()))
+                text = self.inbox.pop(0)
+            self.status("busy")
+            self.put("user", text)
+            said, cut = [], False
+            body = (text.split(">\n", 1)[1].rsplit("\n</", 1)[0]
+                    if text.startswith("<cross-session") else text)
+            for line in body.splitlines():
+                word, _, rest = line.partition(" ")
+                if word == "say":
+                    said.append(rest)
+                elif word == "wait":
+                    time.sleep(float(rest))
+                elif word == "recall":
+                    said.append(" | ".join(peer_orders(self.file)))
+                elif word == "count":
+                    said.append(str(len(list(peer_orders(self.file)))))
+                elif word == "long":
+                    said.append("\n".join(f"{i:07} " + "x" * 91 for i in range(int(rest))))
+                elif word == "run":
+                    tid = "toolu_" + uuid.uuid4().hex
+                    self.put("assistant", [{"type": "tool_use", "id": tid, "name": "Bash",
+                                            "input": {"command": rest}}], "tool_use")
+                    r = subprocess.run(["bash", "-c", rest], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    out = r.stdout.strip()
+                    self.put("user", [{"type": "tool_result", "tool_use_id": tid, "content": out}])
+                    said.append(out)
+                elif word == "question":
+                    self.put("assistant", [{"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex,
+                                            "name": "AskUserQuestion",
+                                            "input": {"questions": [{"question": rest}]}}], "tool_use")
+                    self.status("waiting")
+                    threading.Event().wait()
+                elif word == "interrupt":
+                    self.put("user", [{"type": "text", "text": "[Request interrupted by user]"}])
+                    cut = True
+                elif word == "crash":
+                    os._exit(1)
+            if not cut:
+                self.put("assistant", [{"type": "text", "text": "\n".join(said) or "ok"}], "end_turn")
+            self.status("idle")
+
+
+def peer(args):
+    def value(*names):
+        for name in names:
+            if name in args and args.index(name) + 1 < len(args):
+                return args[args.index(name) + 1]
+        return None
+    if args[:1] == ["stop"] and len(args) == 2:
+        for r in peer_records():
+            if r["sessionId"].startswith(args[1]) or r.get("jobId") == args[1]:
+                os.kill(r["pid"], signal.SIGTERM)
+                return print("stopped")
+        sys.exit("no such session")
+    source = value("--resume", "-r")
+    prompt = args[args.index("--") + 1] if "--" in args else None
+    peer_slow()
+    if "-p" in args or "--print" in args:
+        path = next(CLAUDE.glob(f"projects/*/{source}.jsonl"))
+        answer = f"asked {prompt}: " + " | ".join(peer_orders(path))
+        return print(json.dumps({"type": "result", "is_error": False, "result": answer}))
+    sid = source if source and "--fork-session" not in args else str(uuid.uuid4())
+    if source and sid != source:
+        old = next(CLAUDE.glob(f"projects/*/{source}.jsonl"))
+        peer_transcript(os.getcwd(), sid).write_text(old.read_text().replace(source, sid))
+    child = os.fork()
+    if child:
+        for _ in range(500):
+            if (CLAUDE / "sessions" / f"{child}.json").exists():
+                return print(f"backgrounded · {sid[:8]} (busy)")
+            time.sleep(0.02)
+        sys.exit("did not start")
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    name = value("--name", "-n") or (prompt or "untitled").splitlines()[0][:30]
+    PeerSession(sid, name, prompt).serve()
+
 args = sys.argv[1:]
 
 with open(HOME / "claude-calls.jsonl", "a") as log:
@@ -58,6 +288,10 @@ with open(HOME / "claude-env.jsonl", "a") as log:
 
 if "--help" in args and args[:1] != ["stop"]:
     print("--bg  start a background session\nattach  join one\n--fork-session  fork one")
+    sys.exit(0)
+
+if (HOME / "fake-peer").exists() and args[:1] != ["rm"] and "--help" not in args:
+    peer(args)
     sys.exit(0)
 
 if args[:1] == ["stop"]:
