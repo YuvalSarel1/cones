@@ -10,6 +10,10 @@
 //! answers a request the daemon sends, and only a compaction loads a thread the daemon is not
 //! holding, as a client joining it would.
 use super::runtime::{connect, remaining, send};
+use crate::folder::{
+    Delivery::{self, NotSent, Unclear},
+    Sender,
+};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -243,6 +247,10 @@ pub fn stop(home: &Path, thread: &str) -> io::Result<Stopped> {
 /// sender believed it delivered. An idle thread's queue is started here; a running turn takes
 /// the note when it ends. A daemon without the queue methods is trusted as before.
 pub fn deliver(home: &Path, thread: &str) -> io::Result<()> {
+    start_queue(&mut loaded_client(home, thread)?, thread, false)
+}
+
+fn loaded_client(home: &Path, thread: &str) -> io::Result<Client> {
     let mut client = client(home, "cones_send")?;
     let loaded = client.call("thread/loaded/list", json!({}))?;
     if !loaded["data"]
@@ -254,23 +262,149 @@ pub fn deliver(home: &Path, thread: &str) -> io::Result<()> {
              `cones resume` reopens it",
         ));
     }
-    let waiting = |client: &mut Client| {
-        client
-            .call("thread/queue/list", json!({"threadId": thread, "limit": 1}))
-            .ok()
-            .is_some_and(|queue| queue["data"].as_array().is_some_and(|q| !q.is_empty()))
+    Ok(client)
+}
+
+/// A folder note carries its sender separately from the exact text. Once queue/add
+/// starts, a lost reply or a stalled queue must never cause a second submission.
+pub(crate) fn queue(home: &Path, thread: &str, text: &str, from: &Sender) -> Result<(), Delivery> {
+    let mut client = loaded_client(home, thread).map_err(|e| NotSent(e.into()))?;
+    let sender = match from {
+        Sender::User => "user".into(),
+        Sender::Other(name) => name.clone(),
+        Sender::Agent {
+            number,
+            harness,
+            session_id,
+        } => format!("{harness}/{number}/{session_id}"),
     };
-    if client.running(thread)?.is_some() || !waiting(&mut client) {
+    let result = client
+        .call(
+            "thread/queue/add",
+            json!({
+                "threadId": thread,
+                "clientUserMessageId": format!("cones-{}", uuid::Uuid::new_v4()),
+                "input": [{"type": "text", "text": text}],
+                "responsesapiClientMetadata": {"cones_sender": sender},
+            }),
+        )
+        .map_err(|e| Unclear(e.into()))?;
+    if !result.is_object() {
+        return Err(Unclear(anyhow::anyhow!("no result from thread/queue/add")));
+    }
+    start_queue(&mut client, thread, true).map_err(|e| Unclear(e.into()))
+}
+
+fn start_queue(client: &mut Client, thread: &str, strict: bool) -> io::Result<()> {
+    let waiting = |client: &mut Client| {
+        match client.call("thread/queue/list", json!({"threadId": thread, "limit": 1})) {
+            Ok(queue) => queue["data"]
+                .as_array()
+                .map(|q| !q.is_empty())
+                .ok_or_else(|| io::Error::other("missing Codex queue")),
+            // Only plain send supports older daemons without queue RPCs.
+            Err(_) if !strict => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    if client.running(thread)?.is_some() || !waiting(client)? {
         return Ok(());
     }
     // A note the daemon started on its own between the two reads makes the start fail; the
     // second look tells that apart from a note left waiting.
     let started = client.call("thread/queue/start", json!({"threadId": thread}));
-    if started.is_ok() || client.running(thread)?.is_some() || !waiting(&mut client) {
+    if started.is_ok() || client.running(thread)?.is_some() || !waiting(client)? {
         return Ok(());
     }
     Err(io::Error::other(format!(
         "the note is queued but the thread is idle and its queue would not start: {}",
         started.err().map(|e| e.to_string()).unwrap_or_default()
     )))
+}
+
+/// Which loaded thread owns this direct child of the daemon? A new shell may run
+/// cones before its terminal is registered. Never trust an id exported to a shell.
+pub(crate) fn owner(home: &Path, pid: u32) -> Option<String> {
+    let mut client = client(home, "cones_caller").ok()?;
+    let command = shell_command(pid);
+    let cwd = crate::process_info::cwd(pid);
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let threads = client.call("thread/loaded/list", json!({})).ok()?;
+        if !threads["nextCursor"].is_null() {
+            return None;
+        }
+        let mut found = None;
+        let mut ambiguous = false;
+        for id in threads["data"].as_array()? {
+            let id = id.as_str()?;
+            let list = client
+                .call("thread/backgroundTerminals/list", json!({"threadId": id}))
+                .ok()?;
+            if !list["nextCursor"].is_null() {
+                return None;
+            }
+            for terminal in list["data"].as_array()? {
+                if terminal["osPid"] == pid {
+                    return Some(id.to_owned());
+                }
+                // Some daemons omit the pid. Require both the actual -c argument
+                // and the kernel's working directory, unique across the daemon.
+                if terminal["osPid"].is_null()
+                    && command.is_some()
+                    && terminal["command"].as_str() == command.as_deref()
+                    && cwd.is_some()
+                    && terminal["cwd"]
+                        .as_str()
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        == cwd
+                {
+                    ambiguous |= found.replace(id.to_owned()).is_some();
+                }
+            }
+        }
+        if ambiguous || found.is_some() {
+            return found.filter(|_| !ambiguous);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn shell_command(pid: u32) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+    let mut bytes = vec![0u8; 1024 * 1024];
+    let mut n = bytes.len();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut n,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || n < 4 {
+        return None;
+    }
+    // argc, executable, padding, argv, environment. Stop before the environment.
+    let argc = u32::from_ne_bytes(bytes[..4].try_into().ok()?) as usize;
+    let mut args = bytes[4..n]
+        .split(|&b| b == 0)
+        .skip(1)
+        .skip_while(|s| s.is_empty())
+        .take(argc);
+    args.find(|s| matches!(*s, b"-c" | b"-lc"))?;
+    String::from_utf8(args.next()?.to_vec()).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn shell_command(pid: u32) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut args = bytes.split(|&b| b == 0);
+    args.find(|s| matches!(*s, b"-c" | b"-lc"))?;
+    String::from_utf8(args.next()?.to_vec()).ok()
 }
