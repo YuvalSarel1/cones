@@ -78,7 +78,10 @@ pub enum Outcome {
     Gone,
     NeedsYou(String),
     Failed(String),
+    /// The transcript was cut or replaced after the note's offset: compaction, say.
     Unclear,
+    /// The timeout passed first.
+    RanOut,
 }
 
 /// A delivery that failed: `NotSent` left no byte with the harness and is safe to retry;
