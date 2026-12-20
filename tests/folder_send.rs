@@ -165,11 +165,11 @@ fn send_to_each_once() {
     let f = Folder::serving();
     let (a, first) = ready(&f, "", "alpha");
     let (b, second) = ready(&f, "", "beta");
-    wait_until("the name", || f.agents().join("alpha").is_symlink());
+    // Names given with `start -n` are covered in folder_files::names.
     recipients(
         &f,
         "",
-        &format!("alpha,{first},{second}"),
+        &format!("{first},{first},{second}"),
         &[&first, &second],
     );
     for id in [a, b] {

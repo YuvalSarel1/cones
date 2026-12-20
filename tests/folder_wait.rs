@@ -224,10 +224,19 @@ fn wait_for_one_that_died() {
     let work = f.work.display();
     send(&f, &lead, &format!("run {cones} start {work} 'say fine'"));
     let good = answered(&f, &lead);
-    send(&f, &lead, &format!("run {cones} start {work} crash"));
+    send(&f, &lead, &format!("run {cones} start {work} 'say up'"));
     let bad = answered(&f, &lead);
+    // Crashing at once would end it before cones' launch sees it in the roster.
+    send(&f, &lead, &format!("run {cones} send {bad} crash"));
+    answered(&f, &lead);
     wait_until("the crashed one to end", || {
-        (unsafe { libc::kill(bad.parse().unwrap(), 0) }) != 0
+        (unsafe {
+            libc::kill(
+                bad.parse()
+                    .unwrap_or_else(|_| panic!("not a number: {bad}")),
+                0,
+            )
+        }) != 0
     });
     send(&f, &lead, &format!("run {cones} wait; echo \"exit $?\""));
     let out = answered(&f, &lead);
