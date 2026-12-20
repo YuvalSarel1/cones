@@ -39,7 +39,7 @@ const MOST: usize = 30;
 /// `ps` is written at least this often, so its last line says whether anybody still writes it.
 const PS_EVERY: Duration = Duration::from_secs(60);
 /// In the root of a folder that is ours. `claim` refuses a non-empty folder without it.
-const MARKER: &str = ".cones-folder";
+pub const MARKER: &str = ".cones-folder";
 /// Names at the top that are ours: no agent or draft can have them.
 const OURS: [&str; 10] = [
     "help", "ps", "send", "wait", "start", "stop", "ask", "fork", "done", "all",
