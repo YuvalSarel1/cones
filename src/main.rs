@@ -445,7 +445,12 @@ enum FolderTask {
     /// What the LaunchAgent runs: publish the folder and drain inboxes until stopped.
     Serve,
     /// One note to each agent named, `ID[,ID...]` or `all`; returns once it is delivered.
-    Send { to: String, text: String },
+    /// TEXT is the remaining words joined with spaces, or stdin when there are none.
+    Send {
+        to: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
     /// The answer to each named agent's last note, or with no ID those the caller started.
     Wait {
         #[arg(short = 't', value_parser = seconds)]
@@ -465,20 +470,27 @@ enum FolderTask {
         #[arg(short = 'a')]
         allow: Vec<String>,
         dir: PathBuf,
-        text: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
     },
+    /// End each agent named; its conversation stays.
     Stop {
         #[arg(required = true)]
         ids: Vec<String>,
     },
     /// Ask a copy of the agent; the agent itself is not interrupted.
-    Ask { id: String, text: String },
+    Ask {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
     /// Copy an agent, optionally with a first note, and print the copy's number.
     Fork {
         #[arg(short = 'n')]
         name: Option<String>,
         id: String,
-        text: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
     },
 }
 
@@ -492,6 +504,25 @@ enum IndexTask {
 }
 
 /// A positive, finite number of seconds, which may be fractional.
+/// A folder command's TEXT: its words joined with spaces, or stdin when there are none and
+/// stdin is no terminal. Never changed otherwise; empty is none.
+fn folder_text(words: Vec<String>) -> Result<Option<String>> {
+    use std::io::IsTerminal;
+    let text = if words.is_empty() && !std::io::stdin().is_terminal() {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        text
+    } else {
+        words.join(" ")
+    };
+    Ok(Some(text).filter(|t| !t.is_empty()))
+}
+
+fn folder_usage(why: &str) -> Result<i32> {
+    eprintln!("cones: {why}");
+    Ok(2)
+}
+
 fn seconds(value: &str) -> Result<std::time::Duration, String> {
     match value.parse::<f64>() {
         Ok(s) if s.is_finite() && s > 0.0 => Ok(std::time::Duration::from_secs_f64(s)),
@@ -659,7 +690,10 @@ fn execute(cli: Cli) -> Result<i32> {
                 FolderTask::Install => command::install(&env),
                 FolderTask::Uninstall => command::uninstall(&env),
                 FolderTask::Serve => command::serve(&env),
-                FolderTask::Send { to, text } => command::send(&env, &to, &text),
+                FolderTask::Send { to, text } => match folder_text(text)? {
+                    Some(text) => command::send(&env, &to, &text),
+                    None => folder_usage("send needs a TEXT, as words or on stdin"),
+                },
                 FolderTask::Wait { timeout, ids } => command::wait(&env, &ids, timeout),
                 FolderTask::Start {
                     tool,
@@ -678,13 +712,16 @@ fn execute(cli: Cli) -> Result<i32> {
                         limits: &limits,
                         allow: &allow,
                         dir: &cones::expand_path(&dir, &cwd)?,
-                        text: text.as_deref(),
+                        text: folder_text(text)?.as_deref(),
                     },
                 ),
                 FolderTask::Stop { ids } => command::stop(&env, &ids),
-                FolderTask::Ask { id, text } => command::ask(&env, &id, &text),
+                FolderTask::Ask { id, text } => match folder_text(text)? {
+                    Some(text) => command::ask(&env, &id, &text),
+                    None => folder_usage("ask needs a TEXT, as words or on stdin"),
+                },
                 FolderTask::Fork { name, id, text } => {
-                    command::fork(&env, name.as_deref(), &id, text.as_deref())
+                    command::fork(&env, name.as_deref(), &id, folder_text(text)?.as_deref())
                 }
             }
         }
