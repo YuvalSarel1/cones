@@ -427,6 +427,102 @@ fn ctrl_x_twice_stops_the_pi_and_its_process_exits() {
     d.quit();
 }
 
+/// A folder only `cones launch` started sessions in leaves the list with its last session, across
+/// a dashboard restart too, so a script leaves no empty folders. Launches made at once are all
+/// remembered. A folder already open stays, and so does one the owner starts a session in.
+#[test]
+fn a_scripted_launch_leaves_no_empty_folder() {
+    let mut d = pi_dashboard("pi_scripted_folders");
+    let project = d.project().canonicalize().unwrap();
+    let folder = |name: &str| {
+        fs::create_dir_all(d.path(name)).unwrap();
+        d.path(name).canonicalize().unwrap()
+    };
+    let dirs = [
+        project.clone(),
+        folder("scripted-a"),
+        folder("scripted-b"),
+        folder("scripted-c"),
+    ];
+    let ids: Vec<String> = std::thread::scope(|s| {
+        let runs: Vec<_> = dirs
+            .iter()
+            .map(|dir| {
+                let d = &d;
+                s.spawn(move || {
+                    let prompt = format!("test {}", dir.file_name().unwrap().to_str().unwrap());
+                    let dir = dir.to_str().unwrap();
+                    let out = d.cli(&["launch", "--dir", dir, "--harness", "pi", &prompt], &[]);
+                    assert!(out.status.success(), "{out:?}");
+                    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    let shown = |dir: &Path| dir.display().to_string();
+    let open = |d: &Dashboard| -> Vec<std::path::PathBuf> {
+        serde_json::from_slice(&fs::read(d.path("state/open-folders.json")).unwrap()).unwrap()
+    };
+    let all_listed = |s: &str| {
+        dirs.iter().all(|dir| s.contains(&shown(dir)))
+            && s.contains("test scripted-a")
+            && s.contains("test scripted-b")
+            && s.contains("test scripted-c")
+    };
+    d.start();
+    d.wait_for("every launch in its own folder", all_listed);
+    d.quit();
+    d.start();
+    d.wait_for("every launch after a restart", all_listed);
+    d.capture("launched");
+
+    // The owner starts a session of their own beside the last launch.
+    for _ in 0..12 {
+        if selected(&d.screen()).contains("test scripted-c") {
+            break;
+        }
+        d.press("down", b"\x1b[B");
+    }
+    assert!(
+        selected(&d.screen()).contains("test scripted-c"),
+        "{}",
+        d.screen()
+    );
+    let prompt = "owner was here";
+    d.typed(prompt);
+    d.wait_text(&format!("π pi › {prompt}"));
+    d.press("enter", b"\r");
+    d.wait_text(&format!("│ pi fixture ready: {prompt}"));
+    d.press("ctrl+z", b"\x1a");
+    d.wait_text(LIST_FOOTER);
+    wait_until("the owner's folder to open", || open(&d).contains(&dirs[3]));
+
+    let listed = String::from_utf8(d.cli(&["ls", "--json"], &[]).stdout).unwrap();
+    let mine = listed
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["kind"] == "session")
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .find(|id| !ids.contains(id))
+        .unwrap();
+    let mut args = vec!["rm"];
+    args.extend(ids.iter().map(String::as_str));
+    args.push(&mine);
+    let out = d.cli(&args, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let screen = d.wait_for("only the owner's folders, empty", |s| {
+        s.matches("no sessions here").count() == 2
+            && !s.contains(&shown(&dirs[1]))
+            && !s.contains(&shown(&dirs[2]))
+    });
+    d.capture("removed");
+    assert!(screen.contains(&shown(&dirs[0])), "{screen}");
+    assert!(screen.contains(&shown(&dirs[3])), "{screen}");
+    d.quit();
+    assert_eq!(open(&d), [dirs[0].clone(), dirs[3].clone()]);
+}
+
 /// A session an agent starts with `cones launch` is listed beneath that agent, though it works
 /// in another folder, badged ⚙, and names that folder after its title since the heading no
 /// longer does. Its folder does not open, so it leaves no empty folder behind when it ends, and

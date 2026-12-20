@@ -28,9 +28,12 @@ use crate::{
     viewer::Colors,
 };
 use anyhow::{Context, Result, bail, ensure};
+use fs2::FileExt;
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    collections::BTreeSet,
+    io::Write,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -112,6 +115,12 @@ pub fn detached(
             "cwd": dir.to_string_lossy(), "prompt": recorded,
         }),
     );
+    // Before the start, so a dashboard never lists the session without knowing its folder.
+    if let Err(error) = edit_folders(state, dir, true) {
+        eprintln!(
+            "cones: could not record the launch's folder; the dashboard may keep it open: {error:#}"
+        );
+    }
     let result = match (handler, start) {
         (Some(LaunchHandler::ClaudeBackground), harness::Start::Background(command)) => {
             background(state, claude, policy, kind, dir, command)
@@ -151,6 +160,40 @@ pub fn detached(
         }),
     );
     result
+}
+
+/// Folders `cones launch` started sessions in and the owner has not started one in since. The
+/// dashboard does not keep these open, so a script's folders leave with its sessions.
+const FOLDERS: &str = "launch-folders.json";
+
+pub fn folders(state: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read(state.join(FOLDERS))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Record that a launch started in `dir`, or with `launched` false that the owner did.
+pub fn edit_folders(state: &Path, dir: &Path, launched: bool) -> Result<()> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    crate::private_dir(state)?;
+    // Parallel launches write here at once, and a dashboard beside them.
+    let lock = crate::private_file(&state.join("launch-folders.lock"))?;
+    lock.lock_exclusive()?;
+    let mut all = folders(state);
+    let changed = if launched {
+        all.insert(dir)
+    } else {
+        all.remove(&dir)
+    };
+    if !changed {
+        return Ok(());
+    }
+    all.retain(|dir| dir.is_dir());
+    let mut file = tempfile::NamedTempFile::new_in(state)?;
+    file.write_all(&serde_json::to_vec(&all)?)?;
+    file.persist(state.join(FOLDERS))?;
+    Ok(())
 }
 
 /// Reopen the conversation `entry` names in a detached terminal host: the command the

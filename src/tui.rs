@@ -9220,13 +9220,15 @@ const OPEN_FOLDERS: &str = "open-folders.json";
 /// `opened` remembers which session opened which folder, so a launch placed under its launcher
 /// only after it was first listed closes the folder again. `launched` remembers every session
 /// ever listed under a launcher, so a helper that stops, loses its launcher and is listed anew
-/// does not open its folder either. Returns whether the set changed.
+/// does not open its folder either. Nor does a session in one of `scripted`, the folders
+/// `cones launch` started sessions in. Returns whether the set changed.
 fn open_folders(
     open: &mut BTreeSet<PathBuf>,
     data: &mut Data,
     known: &HashSet<String>,
     opened: &mut HashMap<String, PathBuf>,
     launched: &mut HashSet<String>,
+    scripted: &BTreeSet<PathBuf>,
 ) -> bool {
     let before = open.clone();
     let dir_of = |s: &Session| data.repo_of(&s.cwd).unwrap_or(&s.cwd).clone();
@@ -9241,6 +9243,7 @@ fn open_folders(
             && s.launched_by.is_none()
             && !launched.contains(&s.session_id)
             && !launched.contains(s.native())
+            && !scripted.contains(&s.cwd)
     }) {
         let dir = dir_of(s);
         if !dir.as_os_str().is_empty() && open.insert(dir.clone()) {
@@ -10569,6 +10572,7 @@ impl App {
             &HashSet::new(),
             &mut opened,
             &mut launched,
+            &crate::launch::folders(state),
         ) {
             // ponytail: a failed write only loses the change on restart; the next one retries.
             let _ = write_open_folders(state, &open);
@@ -17130,6 +17134,14 @@ impl App {
         dir: &Path,
         prompt: &str,
     ) -> PathBuf {
+        // The owner started this one, so its folder stays open though a script used it before.
+        if let Err(e) = crate::launch::edit_folders(&self.state, dir, false) {
+            self.event(
+                "error",
+                "folders.failed",
+                || json!({"operation_id": id, "error": format!("{e:#}")}),
+            );
+        }
         let recovery = self.state.join("launches.jsonl");
         if let Err(error) = debug_line(
             &recovery,
@@ -17260,6 +17272,7 @@ impl App {
             &known,
             &mut self.opened,
             &mut self.launched,
+            &crate::launch::folders(&self.state),
         ) {
             self.save_open_folders();
         }
@@ -24968,7 +24981,14 @@ states:
         let mut pass = |sessions: Vec<Session>, open: &mut BTreeSet<PathBuf>| {
             let mut data = Data::load(&app.jobs_path, &app.state, &app.claude).unwrap();
             data.sessions = sessions;
-            open_folders(open, &mut data, &HashSet::new(), &mut opened, &mut launched);
+            open_folders(
+                open,
+                &mut data,
+                &HashSet::new(),
+                &mut opened,
+                &mut launched,
+                &BTreeSet::new(),
+            );
         };
         let at = |id: &str, cwd: &Path, by: Option<&str>| Session {
             cwd: cwd.to_path_buf(),
