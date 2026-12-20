@@ -51,6 +51,14 @@ pub struct UnixSocket {
     pub peer: u64,
 }
 
+/// Every process of this user but this one that holds file `(device, inode)` open for writing.
+/// A process that ended meanwhile, a zombie among them, holds nothing; one this user may not
+/// inspect is passed over rather than failing the look at all the others. Uncounted: the folder
+/// asks only while a taken note waits for its writers.
+pub fn writers(device: u64, inode: u64) -> io::Result<Vec<u32>> {
+    imp::writers(device, inode)
+}
+
 pub fn unix_sockets(pid: u32) -> io::Result<Vec<UnixSocket>> {
     crate::observe::read(
         crate::observe::op::OPEN_FILES,
@@ -236,6 +244,66 @@ mod imp {
         Ok(sockets)
     }
 
+    /// sys/proc_info.h's vnode_fdinfo: the vnode without its path, which is all `writers` needs.
+    #[repr(C)]
+    struct VnodeFd {
+        file: ProcFileInfo,
+        vnode: libc::vnode_info,
+    }
+    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+    const FWRITE: u32 = 2;
+    const PROC_UID_ONLY: u32 = 4;
+
+    pub fn writers(device: u64, inode: u64) -> io::Result<Vec<u32>> {
+        let uid = unsafe { libc::geteuid() };
+        let size = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+        if size <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut pids = vec![0i32; size as usize / 4 + 64];
+        let bytes = (pids.len() * 4) as i32;
+        let got =
+            unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), bytes) };
+        if got <= 0 || got >= bytes {
+            return Err(io::Error::other("incomplete process list"));
+        }
+        pids.truncate(got as usize / 4);
+        let me = std::process::id();
+        let mut found = Vec::new();
+        for pid in pids.into_iter().filter_map(|p| u32::try_from(p).ok()) {
+            if pid == me || pid <= 1 {
+                continue;
+            }
+            // Ended since the list, a zombie (ESRCH: it has no files) or not ours to look at.
+            let Ok((pid, fds)) = fds(pid) else { continue };
+            let writes = fds.iter().any(|fd| {
+                if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                    return false;
+                }
+                let mut info: VnodeFd = unsafe { std::mem::zeroed() };
+                let size = size_of::<VnodeFd>() as libc::c_int;
+                let read = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid,
+                        fd.proc_fd,
+                        PROC_PIDFDVNODEINFO,
+                        (&mut info as *mut VnodeFd).cast(),
+                        size,
+                    )
+                };
+                let stat = &info.vnode.vi_stat;
+                read == size
+                    && info.file.open_flags & FWRITE != 0
+                    && stat.vst_ino == inode
+                    && u64::from(stat.vst_dev) == device
+            });
+            if writes {
+                found.push(pid as u32);
+            }
+        }
+        Ok(found)
+    }
+
     /// The process's descriptors, with the pid as libproc takes it.
     fn fds(pid: u32) -> io::Result<(i32, Vec<libc::proc_fdinfo>)> {
         let pid = i32::try_from(pid)
@@ -339,6 +407,11 @@ mod imp {
                 })
             })
             .collect())
+    }
+
+    /// The agents folder is macOS only (docs/folder.md), so nothing here asks.
+    pub fn writers(_device: u64, _inode: u64) -> io::Result<Vec<u32>> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub fn unix_sockets_of(pid: u32) -> io::Result<Vec<UnixSocket>> {
