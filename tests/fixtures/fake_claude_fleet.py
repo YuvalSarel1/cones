@@ -27,7 +27,8 @@ unpushed commits until it is given `--discard-unpushed`.
 With `$HOME/fake-peer` present, `--bg` instead starts agentsfs' order-following model (see `peer`
 below): a session process that serves Claude's cross-session inbox and logs every message it
 receives, prompt included, to `$HOME/claude-received.jsonl` as `{session, via, text}` with the
-exact text. `stop ID` ends it, and `-p` answers the way `--output-format json` reports.
+exact text. `stop ID` ends it, `attach ID` stays while it lives, and `-p` answers the way
+`--output-format json` reports.
 """
 import json
 import os
@@ -105,9 +106,9 @@ def peer_received(sid, via, text):
 
 
 class PeerSession:
-    def __init__(self, sid, name, prompt):
+    def __init__(self, sid, name, prompt, kind="bg"):
         import hashlib, secrets, socket, threading
-        self.sid, self.name, self.cwd = sid, name, os.getcwd()
+        self.sid, self.name, self.cwd, self.kind = sid, name, os.getcwd(), kind
         self.file = peer_transcript(self.cwd, sid)
         self.file.touch()
         self.inbox, self.wake = [prompt] if prompt else [], threading.Condition()
@@ -144,7 +145,7 @@ class PeerSession:
         tmp = self.record.with_suffix(".tmp")
         tmp.write_text(json.dumps({
             "pid": os.getpid(), "sessionId": self.sid, "cwd": self.cwd, "startedAt": now,
-            "version": "2.1.353", "peerProtocol": 1, "kind": "bg", "entrypoint": "cli",
+            "version": "2.1.353", "peerProtocol": 1, "kind": self.kind, "entrypoint": "cli",
             "messagingSocketPath": self.sock, "name": self.name, "jobId": self.sid[:8],
             "status": word, "updatedAt": now, "statusUpdatedAt": now}))
         tmp.rename(self.record)
@@ -254,6 +255,11 @@ def peer(args):
                 os.kill(r["pid"], signal.SIGTERM)
                 return print("stopped")
         sys.exit("no such session")
+    if args[:1] == ["attach"] and len(args) == 2:
+        # A viewer: it stays for as long as the session it joined does.
+        while any(r.get("jobId") == args[1] for r in peer_records()):
+            time.sleep(0.1)
+        return
     source = value("--resume", "-r")
     prompt = args[args.index("--") + 1] if "--" in args else None
     peer_slow()
@@ -265,6 +271,10 @@ def peer(args):
     if source and sid != source:
         old = next(CLAUDE.glob(f"projects/*/{source}.jsonl"))
         peer_transcript(os.getcwd(), sid).write_text(old.read_text().replace(source, sid))
+    if "--bg" not in args:
+        # In a terminal, as an interactive fork runs: it stays in the foreground.
+        name = value("--name", "-n") or (prompt or "untitled").splitlines()[0][:30]
+        return PeerSession(sid, name, prompt, "interactive").serve()
     child = os.fork()
     if child:
         for _ in range(500):
@@ -287,7 +297,8 @@ with open(HOME / "claude-env.jsonl", "a") as log:
     log.write(json.dumps(dict(os.environ)) + "\n")
 
 if "--help" in args and args[:1] != ["stop"]:
-    print("--bg  start a background session\nattach  join one\n--fork-session  fork one")
+    print("--bg  start a background session\nattach  join one\n--fork-session  fork one\n"
+          "--no-session-persistence  keep nothing\n--permission-mode  plan")
     sys.exit(0)
 
 if (HOME / "fake-peer").exists() and args[:1] != ["rm"] and "--help" not in args:

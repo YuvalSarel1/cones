@@ -122,6 +122,10 @@ impl Folder {
                 .spawn()
                 .unwrap(),
         );
+        // Ready once it has published: until then the commands say it is not installed.
+        wait_until("the folder's first pass", || {
+            self.agents().join("help").is_file()
+        });
     }
 
     /// Kill the service the way launchd does on a crash: no chance to tidy up.

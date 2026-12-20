@@ -381,12 +381,17 @@ pub fn render_catchup(exe: &Path, jobs_path: &Path, state: &Path) -> Result<Vec<
 fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
+/// launchd's own tool. Tests name a stand-in, since launchctl addresses the real user domain,
+/// which no HOME redirection contains.
+fn launchctl_program() -> PathBuf {
+    std::env::var_os("CONES_TEST_LAUNCHCTL").map_or_else(|| "/bin/launchctl".into(), PathBuf::from)
+}
 fn loaded(label: &str) -> Result<bool> {
     Ok(service_running(label)?.is_some())
 }
 /// `None` when launchd has no such service, otherwise whether it has a process alive.
 fn service_running(label: &str) -> Result<Option<bool>> {
-    let out = Command::new("/bin/launchctl")
+    let out = Command::new(launchctl_program())
         .args(["print", &format!("{}/{}", domain(), label)])
         .output()?;
     if !out.status.success() {
@@ -397,7 +402,7 @@ fn service_running(label: &str) -> Result<Option<bool>> {
     ))
 }
 fn launchctl(args: &[&str]) -> Result<()> {
-    let output = Command::new("/bin/launchctl").args(args).output()?;
+    let output = Command::new(launchctl_program()).args(args).output()?;
     ensure!(
         output.status.success(),
         "launchctl {}: {}",
@@ -490,12 +495,17 @@ pub fn install(
 /// Write one agent and load it, replacing a stale copy. Idempotent: an unchanged plist that is
 /// already loaded is left alone, so `install` never restarts an agent it did not change.
 fn install_agent(agents: &Path, state: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let path = agents.join(format!("{}.plist", label(name)));
+    let logs = ["out", "err"].map(|suffix| state.join("logs").join(format!("{name}.{suffix}.log")));
+    load_agent(agents, &label(name), &logs, bytes)
+}
+
+fn load_agent(agents: &Path, label: &str, logs: &[PathBuf], bytes: &[u8]) -> Result<()> {
+    let path = agents.join(format!("{label}.plist"));
     let same = fs::read(&path).is_ok_and(|existing| existing == bytes);
-    let is_loaded = loaded(&label(name))?;
+    let is_loaded = loaded(label)?;
     if !same {
         if is_loaded {
-            launchctl(&["bootout", &format!("{}/{}", domain(), label(name))])?;
+            launchctl(&["bootout", &format!("{}/{}", domain(), label)])?;
         }
         let tmp = agents.join(format!(".cones-{}.tmp", uuid::Uuid::new_v4()));
         let mut file = private_file(&tmp)?;
@@ -503,13 +513,109 @@ fn install_agent(agents: &Path, state: &Path, name: &str, bytes: &[u8]) -> Resul
         file.sync_all()?;
         fs::rename(tmp, &path)?;
     }
-    for suffix in ["out", "err"] {
-        private_file(&state.join("logs").join(format!("{name}.{suffix}.log")))?;
+    for log in logs {
+        private_file(log)?;
     }
     if !same || !is_loaded {
         launchctl(&["bootstrap", &domain(), &path.to_string_lossy()])?;
     }
     Ok(())
+}
+
+/// The agents folder's service. Not under `local.cones.`, which is the jobs' namespace: no
+/// job name can take it, and installing or removing schedules never touches it.
+pub const FOLDER: &str = "local.cones-folder";
+
+/// `cones folder serve`, kept alive. Its process group is abandoned, so an agent it reopened
+/// for a note outlives a restart of the service.
+pub fn render_folder(exe: &Path, jobs_path: &Path, state: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        exe.is_absolute() && jobs_path.is_absolute() && state.is_absolute(),
+        "launchd paths must be absolute"
+    );
+    let mut d = Dictionary::new();
+    d.insert("Label".into(), FOLDER.into());
+    d.insert(
+        "ProgramArguments".into(),
+        Value::Array(
+            [
+                exe.to_string_lossy().into_owned(),
+                "--jobs".into(),
+                jobs_path.to_string_lossy().into_owned(),
+                "--state-dir".into(),
+                state.to_string_lossy().into_owned(),
+                "folder".into(),
+                "serve".into(),
+            ]
+            .into_iter()
+            .map(Value::String)
+            .collect(),
+        ),
+    );
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        let mut vars = Dictionary::new();
+        vars.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            dir.to_string_lossy().to_string().into(),
+        );
+        d.insert("EnvironmentVariables".into(), Value::Dictionary(vars));
+    }
+    d.insert(
+        "WorkingDirectory".into(),
+        state.to_string_lossy().to_string().into(),
+    );
+    d.insert("RunAtLoad".into(), Value::Boolean(true));
+    d.insert("KeepAlive".into(), Value::Boolean(true));
+    d.insert("AbandonProcessGroup".into(), Value::Boolean(true));
+    for (key, log) in [("StandardOutPath", "out"), ("StandardErrorPath", "err")] {
+        d.insert(
+            key.into(),
+            folder_log(state, log).to_string_lossy().to_string().into(),
+        );
+    }
+    let mut out = Vec::new();
+    Value::Dictionary(d).to_writer_xml(&mut out)?;
+    Ok(out)
+}
+
+fn folder_log(state: &Path, suffix: &str) -> PathBuf {
+    state.join("folder").join(format!("serve.{suffix}.log"))
+}
+
+/// A test that forgot its launchd stand-in would load a real agent in the owner's domain.
+fn real_launchd_in_a_test() -> Result<()> {
+    ensure!(
+        std::env::var_os("CONES_TEST_FAST").is_none()
+            || std::env::var_os("CONES_TEST_LAUNCHCTL").is_some(),
+        "a test reached the real launchd; name a stand-in in CONES_TEST_LAUNCHCTL"
+    );
+    Ok(())
+}
+
+pub fn install_folder(exe: &Path, jobs_path: &Path, state: &Path) -> Result<()> {
+    real_launchd_in_a_test()?;
+    let bytes = render_folder(exe, jobs_path, state)?;
+    crate::private_dir(&state.join("folder"))?;
+    let agents = agents_dir()?;
+    fs::create_dir_all(&agents)?;
+    load_agent(
+        &agents,
+        FOLDER,
+        &["out", "err"].map(|s| folder_log(state, s)),
+        &bytes,
+    )
+}
+
+/// Boot the folder's service out and remove its plist; nothing when it is not installed.
+pub fn uninstall_folder() -> Result<()> {
+    real_launchd_in_a_test()?;
+    if loaded(FOLDER)? {
+        launchctl(&["bootout", &format!("{}/{FOLDER}", domain())])?;
+    }
+    match fs::remove_file(agents_dir()?.join(format!("{FOLDER}.plist"))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// What a relearn has to do to one agent, from what launchd says about it.

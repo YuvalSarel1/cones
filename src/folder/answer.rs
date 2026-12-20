@@ -198,7 +198,7 @@ impl Walk {
 }
 
 /// The note inside Claude's cross-session envelope, wherever the session put it.
-fn unwrap(text: &str) -> &str {
+pub(super) fn unwrap(text: &str) -> &str {
     const OPEN: &str = "<cross-session-message";
     const CLOSE: &str = "\n</cross-session-message>";
     let Some(at) = text.find(OPEN) else {
