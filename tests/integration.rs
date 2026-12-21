@@ -24,6 +24,8 @@ mod dashboard_update;
 mod folder_cli;
 mod folder_common;
 mod folder_files;
+#[cfg(target_os = "macos")]
+mod folder_ids;
 mod folder_notes;
 mod folder_send;
 mod folder_wait;

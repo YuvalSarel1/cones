@@ -108,6 +108,7 @@ export default {
         try { text = readFileSync(file, "utf8"); rmSync(file); } catch { continue; }
         try {
           const note = JSON.parse(text), id = shown();
+          if (note.session !== undefined && note.session !== id) throw Error("OpenCode conversation changed");
           if (!id) answer = { error: "this OpenCode shows no session" };
           else if (note.compact) {
             const pending = compactionFor(id, file, done);
@@ -233,6 +234,7 @@ export default {
           const note = JSON.parse(text);
           const route = api.route.current;
           const id = route.name === "session" ? route.params?.sessionID : undefined;
+          if (note.session !== undefined && note.session !== id) throw Error("OpenCode conversation changed");
           if (!id) {
             answer = { error: "this OpenCode shows no session" };
           } else if (note.compact) {

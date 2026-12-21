@@ -46,9 +46,7 @@ pub fn answer(env: &Env, note: &Note, timeout: Option<Duration>) -> Result<Outco
         if Instant::now() >= look {
             look = Instant::now() + crate::coordinator::beat();
             // A registry mid-rewrite is read again at the next look.
-            if let Ok(rows) =
-                crate::tui::sessions(env.claude, env.state, &crate::config::defaults(env.jobs))
-            {
+            if let Ok(rows) = env.rows() {
                 match rows
                     .into_iter()
                     .find(|s| s.session_id == note.to || s.native_id.as_deref() == Some(&note.to))

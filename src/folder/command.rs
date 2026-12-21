@@ -5,12 +5,13 @@ use super::{Caller, Note, Outcome, Phase, Sender, files, files::MARKER, inbox, n
 use crate::{config, fleet::Session, harness, launch, relations, tui};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -28,8 +29,18 @@ pub struct Env<'a> {
 }
 
 impl Env<'_> {
-    fn rows(&self) -> Result<Vec<Session>> {
-        tui::sessions(self.claude, self.state, &config::defaults(self.jobs))
+    pub(super) fn rows(&self) -> Result<Vec<Session>> {
+        let mut rows = tui::sessions(self.claude, self.state, &config::defaults(self.jobs))?;
+        // The dashboard follows a client through /new and /resume. The folder, its
+        // held inboxes and its ledger follow the conversation instead.
+        for row in &mut rows {
+            if let Some(id) = &row.native_id {
+                let home = harness::home_of(row, self.claude);
+                let key = Sha256::digest(serde_json::to_vec(&(&home, id))?);
+                row.session_id = format!("{}-{key:x}", row.harness);
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -221,64 +232,78 @@ pub fn serve(env: &Env) -> Result<i32> {
     }
     let root = root()?;
     scripts(env, &root)?;
-    // ponytail: one pass at a time, so inbox notes to one agent keep their order; a note that
-    // wakes or starts an agent holds the files up for that long. A deliverer per agent if that
-    // shows.
-    loop {
-        match env.rows() {
-            Ok(rows) => {
-                // Settles notes whose sender or recipient went away meanwhile.
-                if let Err(e) = notes::recover(env.state, &rows) {
-                    eprintln!("cones: notes: {e:#}");
-                }
-                if let Err(e) = files::publish(&root, env.state, &rows) {
-                    eprintln!("cones: publishing: {e:#}");
-                }
-                match inbox::taken(&root, env.state) {
-                    Ok(taken) => pickups(env, &root, &rows, taken),
-                    Err(e) => eprintln!("cones: inboxes: {e:#}"),
+    let mut busy = HashSet::new();
+    let (tx, rx) = mpsc::channel::<(inbox::Pickup, Result<()>)>();
+    thread::scope(|scope| {
+        loop {
+            // Only this thread moves taken files. Never dispatch an in-flight range twice.
+            for (p, result) in rx.try_iter() {
+                busy.remove(&p.session_id);
+                match result.and_then(|()| inbox::handed(env.state, &p.key)) {
+                    Ok(()) if p.session_id.starts_with('=') => {
+                        let _ = fs::remove_file(starting(env, &p.key));
+                    }
+                    Ok(()) => {}
+                    Err(e) => eprintln!("cones: a note to {}: {e:#}", p.session_id),
                 }
             }
-            Err(e) => eprintln!("cones: listing agents: {e:#}"),
+            match env.rows() {
+                Ok(rows) => {
+                    // Settles notes whose sender or recipient went away meanwhile.
+                    if let Err(e) = notes::recover(env.state, &rows) {
+                        eprintln!("cones: notes: {e:#}");
+                    }
+                    if let Err(e) = files::publish(&root, env.state, &rows) {
+                        eprintln!("cones: publishing: {e:#}");
+                    }
+                    match inbox::taken(&root, env.state) {
+                        Ok(taken) => {
+                            let rows = Arc::new(rows);
+                            for p in taken {
+                                if !busy.insert(p.session_id.clone()) {
+                                    continue;
+                                }
+                                let (tx, root, rows) = (tx.clone(), &root, rows.clone());
+                                scope.spawn(move || {
+                                    let result = pickup(env, root, &rows, &p);
+                                    let _ = tx.send((p, result));
+                                });
+                            }
+                        }
+                        Err(e) => eprintln!("cones: inboxes: {e:#}"),
+                    }
+                }
+                Err(e) => eprintln!("cones: listing agents: {e:#}"),
+            }
+            thread::sleep(TICK);
         }
-        thread::sleep(TICK);
-    }
+    })
 }
 
-/// Inbox notes, in order. An agent's first failure leaves its later notes taken for the next
-/// pass, so they never overtake it.
-fn pickups(env: &Env, root: &Path, rows: &[Session], taken: Vec<inbox::Pickup>) {
-    let mut failed = HashSet::new();
-    for p in taken {
-        if failed.contains(&p.session_id) {
-            continue;
-        }
-        let done = match p.session_id.strip_prefix('=') {
-            // A draft starts with its first note as the prompt.
-            Some(name) => from_draft(env, root, name, &p.text),
-            None => awake(env, rows, &p.session_id).and_then(|row| {
-                notes::submit_taken(env.state, env.claude, &row, inboxed(), &p.text, &p.key)
-                    .map(drop)
-            }),
-        }
-        .and_then(|()| inbox::handed(env.state, &p.key));
-        if let Err(e) = done {
-            eprintln!("cones: a note to {}: {e:#}", p.session_id);
-            failed.insert(p.session_id);
-        }
-    }
+fn starting(env: &Env, key: &str) -> PathBuf {
+    env.state.join("folder").join(format!("starting.{key}"))
 }
 
-fn from_draft(env: &Env, root: &Path, name: &str, text: &str) -> Result<()> {
+fn pickup(env: &Env, root: &Path, rows: &[Session], p: &inbox::Pickup) -> Result<()> {
+    let Some(name) = p.session_id.strip_prefix('=') else {
+        let row = awake(env, rows, &p.session_id)?;
+        return notes::submit_taken(env.state, env.claude, &row, inboxed(), &p.text, &p.key)
+            .map(drop);
+    };
+    ensure!(
+        !starting(env, &p.key).exists(),
+        "draft {} may already have started",
+        p.key
+    );
     let draft = files::draft(root, name).map_err(anyhow::Error::msg)?;
     begin(
         env,
         Some(&draft.tool),
         draft.model.as_deref(),
         Some(name),
-        true,
+        Some(&p.key),
         &draft.folder,
-        text,
+        &p.text,
     )
     .map(drop)
 }
@@ -286,6 +311,10 @@ fn from_draft(env: &Env, root: &Path, name: &str, text: &str) -> Result<()> {
 /// A note written into an inbox: a file does not say who wrote it.
 fn inboxed() -> Sender {
     Sender::Other("unknown".into())
+}
+
+fn identified(rows: &[Session]) -> Result<Caller<'_>> {
+    super::caller::identified(rows).context("cannot identify the Codex thread running this command")
 }
 
 fn sender(state: &Path, caller: &Caller) -> Result<Sender> {
@@ -310,31 +339,102 @@ fn resolve(env: &Env, rows: &[Session], id: &str) -> Result<String> {
     if let Some((session, _)) = files::load(env.state)?.find(id) {
         return Ok(session.to_owned());
     }
-    // A number is its pid: a session just started may not be in agents.json yet.
-    if let Some(row) = rows
-        .iter()
-        .find(|s| s.session_id == id || s.pid.is_some_and(|p| p.to_string() == id))
-    {
-        return Ok(row.session_id.clone());
+    // A just-discovered PID can only be used once it is actually reserved.
+    if let Ok(n) = id.parse::<u32>() {
+        if let Some(row) = rows.iter().find(|s| s.pid == Some(n))
+            && number(env.state, row)? == n
+        {
+            return Ok(row.session_id.clone());
+        }
+    } else {
+        let mut matches = rows
+            .iter()
+            .filter(|s| s.session_id == id || s.native() == id);
+        if let Some(row) = matches.next() {
+            ensure!(matches.next().is_none(), "more than one agent matches {id}");
+            number(env.state, row)?;
+            return Ok(row.session_id.clone());
+        }
     }
     bail!("no agent {id}; ~/agents/ps lists them")
 }
 
-/// The live row of `session`, reopening a finished conversation first: a note wakes it.
-fn awake(env: &Env, rows: &[Session], session: &str) -> Result<Session> {
-    if let Some(row) = rows.iter().find(|s| s.session_id == session && live(s)) {
-        return Ok(row.clone());
+fn entry(env: &Env, session: &str) -> Result<crate::history::Entry> {
+    let agents = files::load(env.state)?;
+    let Some(agent) = agents.agents.get(session) else {
+        bail!("no saved agent {session}");
+    };
+    if let Some((home, native)) = &agent.conversation {
+        let source = crate::history::Source {
+            harness: harness::by_name(&agent.harness)
+                .context("unknown harness")?
+                .kind,
+            home: home.clone(),
+        };
+        return crate::history::all(&[source])?
+            .into_iter()
+            .find(|e| e.key.session_id == *native)
+            .with_context(|| {
+                format!(
+                    "no {} conversation {native} in {}",
+                    agent.harness,
+                    home.display()
+                )
+            });
     }
-    let entry = crate::show::entry(env.claude, session)?;
-    let started = launch::resume(env.state, &config::defaults(env.jobs), &entry, rows)?;
-    appeared(env, &started.id)
+    crate::show::entry(env.claude, session)
 }
 
-/// The roster's row for a launch, once it has one.
-fn appeared(env: &Env, session: &str) -> Result<Session> {
+fn daemon_thread(row: &Session) -> bool {
+    row.harness == "codex" && row.kind.as_deref() == Some("daemon")
+}
+
+/// The live row of `session`, reopening a finished conversation for an explicit note.
+fn awake(env: &Env, rows: &[Session], session: &str) -> Result<Session> {
+    if let Some(row) = rows.iter().find(|s| s.session_id == session) {
+        if daemon_thread(row) {
+            let home = harness::home_of(row, env.claude);
+            let wake = || crate::codex::control::held(&home, session, true);
+            if let Err(e) = wake() {
+                // A stopped daemon can leave its socket behind. Only a failed
+                // connection permits starting it and trying again.
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) {
+                    return Err(e.into());
+                }
+                let path = harness::executable("codex", &harness::launch_path())
+                    .context("codex not found")?;
+                harness::codex_remote(&path, &home)?;
+                wake()?;
+            }
+            return Ok(row.clone());
+        }
+        if live(row) {
+            return Ok(row.clone());
+        }
+    }
+    let entry = entry(env, session)?;
+    launch::resume(env.state, &config::defaults(env.jobs), &entry, rows)?;
+    appeared(env, session, None)
+}
+
+/// A client launch can report its process key before the reporter names the conversation.
+fn appeared(env: &Env, session: &str, process: Option<u32>) -> Result<Session> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if let Some(row) = env.rows()?.into_iter().find(|s| s.session_id == session) {
+        if let Some(row) = env.rows()?.into_iter().find(|s| {
+            if matches!(s.harness.as_str(), "pi" | "opencode") && s.native_id.is_none() {
+                return false;
+            }
+            s.session_id == session
+                || process.is_some_and(|pid| {
+                    s.pid == Some(pid)
+                        && s.native_id.is_some()
+                        && session == format!("{}-{pid}", s.harness)
+                })
+        }) {
             return Ok(row);
         }
         ensure!(
@@ -345,12 +445,11 @@ fn appeared(env: &Env, session: &str) -> Result<Session> {
     }
 }
 
-/// The folder's number for `row`: given by `publish`, its pid until then.
 fn number(state: &Path, row: &Session) -> Result<u32> {
-    Ok(files::load(state)?
-        .number(&row.session_id)
-        .or(row.pid)
-        .unwrap_or_default())
+    match files::load(state)?.number(&row.session_id) {
+        Some(n) => Ok(n),
+        None => files::register(state, row, None),
+    }
 }
 
 fn label(env: &Env, row: &Session) -> String {
@@ -366,7 +465,7 @@ pub fn send(env: &Env, to: &str, text: &str) -> Result<i32> {
         return Ok(code);
     }
     let rows = env.rows()?;
-    let caller = super::caller(&rows);
+    let caller = identified(&rows)?;
     let me = match &caller {
         Caller::Agent(row) => Some(row.session_id.clone()),
         _ => None,
@@ -376,7 +475,19 @@ pub fn send(env: &Env, to: &str, text: &str) -> Result<i32> {
         let here = std::env::current_dir()?;
         targets.extend(
             rows.iter()
-                .filter(|s| live(s) && s.dir().starts_with(&here))
+                .filter(|s| s.dir().starts_with(&here))
+                .filter(|s| {
+                    if daemon_thread(s) {
+                        crate::codex::control::held(
+                            &harness::home_of(s, env.claude),
+                            &s.session_id,
+                            false,
+                        )
+                        .unwrap_or(false)
+                    } else {
+                        live(s)
+                    }
+                })
                 .filter(|s| me.as_deref() != Some(s.session_id.as_str()))
                 .map(|s| s.session_id.clone()),
         );
@@ -394,7 +505,16 @@ pub fn send(env: &Env, to: &str, text: &str) -> Result<i32> {
         for session in &targets {
             let (tx, rows, from) = (tx.clone(), &rows, from.clone());
             scope.spawn(move || {
-                let sent = awake(env, rows, session).and_then(|row| {
+                let target = if to == "all" {
+                    Ok(rows
+                        .iter()
+                        .find(|s| &s.session_id == session)
+                        .unwrap()
+                        .clone())
+                } else {
+                    awake(env, rows, session)
+                };
+                let sent = target.and_then(|row| {
                     notes::submit(env.state, env.claude, &row, from, text)?;
                     Ok(label(env, &row))
                 });
@@ -476,7 +596,7 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
         return Ok(code);
     }
     let rows = env.rows()?;
-    let caller = super::caller(&rows);
+    let caller = identified(&rows)?;
     let shown = |session: &str, or: String| {
         rows.iter()
             .find(|s| s.session_id == session)
@@ -484,6 +604,7 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
     };
     // Each session with the number it is shown by.
     let mut targets = Vec::new();
+    let mut gone = Vec::new();
     for id in ids {
         let session = resolve(env, &rows, id)?;
         targets.push((shown(&session, id.clone()), session));
@@ -492,24 +613,41 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
         let Caller::Agent(me) = &caller else {
             bail!("you started no agent to wait for; name one");
         };
+        let agents = files::load(env.state)?;
         for link in relations::read(env.state)? {
-            if link.kind != relations::Kind::Launch || link.parent != me.native() {
+            if link.kind != relations::Kind::Launch
+                || link.parent != me.native()
+                || link.parent_harness.as_ref().unwrap_or(&link.harness) != &me.harness
+                || link
+                    .parent_home
+                    .as_ref()
+                    .is_some_and(|home| *home != harness::home_of(me, env.claude))
+            {
                 continue;
             }
-            let row = rows
-                .iter()
-                .find(|s| !link.child.is_empty() && s.native() == link.child)
-                .or_else(|| {
-                    rows.iter()
-                        .find(|s| s.pid.is_some() && s.pid == link.child_pid)
-                });
-            let session = row.map_or(link.child.clone(), |s| s.session_id.clone());
-            let number = link.child_pid.map_or(session.clone(), |p| p.to_string());
-            if !session.is_empty() {
+            // A PID alone says nothing about which process started there.
+            let row = rows.iter().find(|s| {
+                !link.child.is_empty()
+                    && s.native() == link.child
+                    && s.harness == link.harness
+                    && (link.home.as_os_str().is_empty()
+                        || harness::home_of(s, env.claude) == link.home)
+            });
+            let session = row.map_or_else(|| link.child.clone(), |s| s.session_id.clone());
+            let number = agents
+                .number(&session)
+                .or(link.child_pid)
+                .map_or_else(|| session.clone(), |p| p.to_string());
+            if row.is_none() {
+                gone.push(number);
+            } else {
                 targets.push((shown(&session, number), session));
             }
         }
-        ensure!(!targets.is_empty(), "you started no agent to wait for");
+        ensure!(
+            !targets.is_empty() || !gone.is_empty(),
+            "you started no agent to wait for"
+        );
     }
     targets.sort_by(|a, b| a.1.cmp(&b.1));
     targets.dedup_by(|a, b| a.1 == b.1);
@@ -520,8 +658,14 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
         );
     }
     let from = sender(env.state, &caller)?;
-    let several = targets.len() > 1;
-    let mut code = 0;
+    let several = targets.len() + gone.len() > 1;
+    let mut code = i32::from(!gone.is_empty());
+    for number in gone {
+        if several {
+            println!("== {number}");
+        }
+        println!("gone");
+    }
     thread::scope(|scope| -> Result<()> {
         let (tx, rx) = mpsc::channel();
         for (number, session) in &targets {
@@ -586,12 +730,17 @@ pub struct Start<'a> {
 }
 
 /// A name no live agent and no other draft has, that fits beside the folder's own files.
-fn free(env: &Env, name: &str, draft: bool) -> Result<()> {
+fn reserve(env: &Env, name: &str, draft: bool) -> Result<File> {
     ensure!(files::fits(name), "{name} cannot be a name here");
+    // Hold only this name across launch. A failed launch or a dead caller releases it.
+    let names = env.state.join("folder/names");
+    crate::private_dir(&names)?;
+    let lock = crate::private_file(&names.join(name))?;
+    lock.try_lock_exclusive()
+        .with_context(|| format!("the name {name} is taken"))?;
     // Taken while its agent lives: `ended` comes a pass after a stop, the roster at once.
     let agents = files::load(env.state)?;
-    let holder = agents.find(name).filter(|(_, a)| a.ended.is_none());
-    if let Some((session, _)) = holder {
+    if let Some((session, _)) = agents.find(name) {
         ensure!(
             !env.rows()?
                 .iter()
@@ -607,7 +756,7 @@ fn free(env: &Env, name: &str, draft: bool) -> Result<()> {
                 .is_ok_and(|m| m.is_dir()),
         "the name {name} is a draft's"
     );
-    Ok(())
+    Ok(lock)
 }
 
 pub fn start(env: &Env, start: Start) -> Result<i32> {
@@ -620,16 +769,16 @@ pub fn start(env: &Env, start: Start) -> Result<i32> {
     if let Some(code) = installed()? {
         return Ok(code);
     }
-    let row = begin(
+    let number = begin(
         env,
         start.tool,
         start.model,
         start.name,
-        false,
+        None,
         start.dir,
         start.text.unwrap_or_default(),
     )?;
-    println!("{}", label(env, &row));
+    println!("{number}");
     Ok(0)
 }
 
@@ -640,17 +789,21 @@ fn begin(
     tool: Option<&str>,
     model: Option<&str>,
     name: Option<&str>,
-    draft: bool,
+    draft: Option<&str>,
     dir: &Path,
     prompt: &str,
-) -> Result<Session> {
+) -> Result<u32> {
     let dir = dir
         .canonicalize()
         .with_context(|| format!("no folder {}", dir.display()))?;
     ensure!(dir.is_dir(), "{} is not a folder", dir.display());
-    if let Some(name) = name {
-        free(env, name, draft)?;
-    }
+    let _reservation = name.map(|n| reserve(env, n, draft.is_some())).transpose()?;
+    let before = if draft.is_some() {
+        Vec::new()
+    } else {
+        env.rows()?
+    };
+    let caller = identified(&before)?;
     let mut policy = config::defaults(env.jobs);
     let kind = match tool {
         Some(tool) => {
@@ -689,42 +842,31 @@ fn begin(
         .as_ref()
         .is_some_and(|l| l.name.is_some());
     let how = harness::start(kind, &dir, prompt, name.filter(|_| flag), &policy)?;
+    // Past this point even a launcher timeout can mean the session started.
+    // Leave the original range for inspection instead of launching it again.
+    if let Some(key) = draft {
+        File::create_new(starting(env, key))
+            .with_context(|| format!("draft {key} may already have started"))?
+            .sync_all()?;
+    }
     let started = launch::detached(
         env.state, env.claude, kind, &dir, prompt, true, &policy, how,
     )?;
-    if let Some(name) = name {
-        files::named(env.state, &started.id, name)?;
-    }
-    let rows = env.rows()?;
-    if let Caller::Agent(parent) = super::caller(&rows) {
+    let row = appeared(env, &started.id, started.pid)?;
+    let number = files::register(env.state, &row, name)?;
+    if let Caller::Agent(parent) = caller {
         let link = relations::launch(
             env.claude,
-            &rows,
+            std::slice::from_ref(&row),
             parent,
-            &started.harness,
-            &started.id,
-            started.pid,
+            &row.harness,
+            &row.session_id,
+            row.pid,
             started.identity != launch::Identity::Process,
         );
         relations::record(env.state, link)?;
     }
-    let row = appeared(env, &started.id)?;
-    numbered(env, &row)?;
-    Ok(row)
-}
-
-/// Wait for the number `publish` gives an agent with no process of its own.
-fn numbered(env: &Env, row: &Session) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while number(env.state, row)? == 0 {
-        ensure!(
-            Instant::now() < deadline,
-            "{} started but has no number yet; is the folder's service running?",
-            row.session_id
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-    Ok(())
+    Ok(number)
 }
 
 pub fn stop(env: &Env, ids: &[String]) -> Result<i32> {
@@ -735,15 +877,19 @@ pub fn stop(env: &Env, ids: &[String]) -> Result<i32> {
     let mut failed = false;
     for id in ids {
         let stopped = resolve(env, &rows, id).and_then(|session| {
-            let number = rows
+            let row = rows
                 .iter()
                 .find(|s| s.session_id == session)
-                .map_or_else(|| id.clone(), |row| label(env, row));
-            crate::stop::session(env.state, env.claude, &session)?;
-            Ok(number)
+                .with_context(|| format!("{id} is not a live session"))?;
+            let outcome = crate::stop::session(env.state, env.claude, row.native())?;
+            Ok(if daemon_thread(row) {
+                outcome
+            } else {
+                format!("stopped {}\n", label(env, row))
+            })
         });
         match stopped {
-            Ok(number) => println!("stopped {number}"),
+            Ok(line) => print!("{line}"),
             Err(e) => {
                 eprintln!("cones: {id}: {e:#}");
                 failed = true;
@@ -758,7 +904,7 @@ pub fn ask(env: &Env, id: &str, text: &str) -> Result<i32> {
         return Ok(code);
     }
     let session = resolve(env, &env.rows()?, id)?;
-    let entry = crate::show::entry(env.claude, &session)?;
+    let entry = entry(env, &session)?;
     let answer = harness::btw(&entry, &config::defaults(env.jobs), text, None, None)?
         .context("the copy did not answer")?;
     println!("{}", answer.trim_end());
@@ -769,22 +915,17 @@ pub fn fork(env: &Env, name: Option<&str>, id: &str, text: Option<&str>) -> Resu
     if let Some(code) = installed()? {
         return Ok(code);
     }
-    if let Some(name) = name {
-        free(env, name, false)?;
-    }
-    let session = resolve(env, &env.rows()?, id)?;
-    let entry = crate::show::entry(env.claude, &session)?;
+    let _reservation = name.map(|n| reserve(env, n, false)).transpose()?;
+    let rows = env.rows()?;
+    let from = sender(env.state, &identified(&rows)?)?;
+    let session = resolve(env, &rows, id)?;
+    let entry = entry(env, &session)?;
     let started = launch::fork(env.state, env.claude, &config::defaults(env.jobs), &entry)?;
-    if let Some(name) = name {
-        files::named(env.state, &started.id, name)?;
-    }
-    let row = appeared(env, &started.id)?;
-    numbered(env, &row)?;
+    let row = appeared(env, &started.id, started.pid)?;
+    let number = files::register(env.state, &row, name)?;
     if let Some(text) = text {
-        let rows = env.rows()?;
-        let from = sender(env.state, &super::caller(&rows))?;
         notes::submit(env.state, env.claude, &row, from, text)?;
     }
-    println!("{}", label(env, &row));
+    println!("{number}");
     Ok(0)
 }

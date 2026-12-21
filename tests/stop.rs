@@ -561,7 +561,7 @@ pub(crate) fn codex_daemon_in(home: &Path, loaded: &[&str]) -> Calls {
     let listener =
         std::os::unix::net::UnixListener::bind(dir.join("app-server-control.sock")).unwrap();
     let seen = Calls::default();
-    let (calls, loaded) = (seen.clone(), json!(loaded));
+    let (calls, mut loaded) = (seen.clone(), json!(loaded));
     let idle = dir.join("idle");
     let home = home.to_owned();
     std::thread::spawn(move || {
@@ -613,7 +613,21 @@ pub(crate) fn codex_daemon_in(home: &Path, loaded: &[&str]) -> Calls {
                         compaction = Some(2);
                         json!({})
                     }
-                    "thread/resume" => json!({"thread": {"id": request["params"]["threadId"]}}),
+                    "thread/resume" => {
+                        loaded
+                            .as_array_mut()
+                            .unwrap()
+                            .push(request["params"]["threadId"].clone());
+                        json!({"thread": {"id": request["params"]["threadId"]}})
+                    }
+                    "thread/queue/add" => {
+                        fs::write(
+                            dir.join("queued"),
+                            request["params"]["input"][0]["text"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        json!({})
+                    }
                     "thread/turns/list" => {
                         let status = if turn == Some(0) {
                             "interrupted"
