@@ -237,6 +237,44 @@ pub fn stop(home: &Path, thread: &str) -> io::Result<Stopped> {
     Ok(stopped)
 }
 
+/// What became of a note offered to the turn a thread is running.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Steer {
+    /// The running turn took the note as input, the way the Codex TUI's Enter does mid-turn.
+    Steered,
+    /// No turn is running, or the daemon does not hold the thread: the note goes to the queue.
+    Idle,
+    /// A turn is running and refused the note, such as on a Codex without `turn/steer`.
+    Refused(String),
+}
+
+/// Add `text` to the turn `thread` is running through `turn/steer`, which takes input into
+/// that turn without interrupting it, pinned to the turn's id so a turn that ended in between
+/// takes nothing. A turn that ended before the steer leaves the note to the queue.
+pub fn steer(home: &Path, thread: &str, text: &str) -> io::Result<Steer> {
+    let mut client = client(home, "cones_send")?;
+    let loaded = client.call("thread/loaded/list", json!({}))?;
+    if !loaded["data"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id == thread))
+    {
+        return Ok(Steer::Idle);
+    }
+    let Some(turn) = client.running(thread)? else {
+        return Ok(Steer::Idle);
+    };
+    let steered = client.call(
+        "turn/steer",
+        json!({"threadId": thread, "expectedTurnId": turn,
+               "input": [{"type": "text", "text": text, "text_elements": []}]}),
+    );
+    match steered {
+        Ok(_) => Ok(Steer::Steered),
+        Err(_) if client.running(thread)?.as_deref() != Some(&turn) => Ok(Steer::Idle),
+        Err(e) => Ok(Steer::Refused(e.to_string())),
+    }
+}
+
 /// Make sure the note just queued on `thread` will run, and fail when nothing will run it.
 /// The daemon starts a queued note when a turn completes but not after an interrupt, so a
 /// thread `cones stop` interrupted would hold the note until the owner's next prompt while the

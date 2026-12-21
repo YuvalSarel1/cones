@@ -227,8 +227,12 @@ on every harness.
 
 A definition's `message` operation supplies native delivery: a command with `{id}`, `{text}`
 and optional `{remote}`, Claude's `peer_inbox`, or the `reporter` in a pi or OpenCode client.
-Codex uses `queue --thread`, verified
-against 0.154.0, on the daemon owning that home. The daemon starts a queued note when a turn
+Codex delivers through the daemon owning that home. A thread with a turn in progress takes the
+note into that turn through the app-server's `turn/steer`, pinned to the turn's id, the way
+the Codex TUI's Enter does mid-turn; verified against 0.179.0. When that turn refuses it, such
+as on a Codex without `turn/steer`, the note is queued and the send says it waits for the
+turn to end. An idle thread gets the note through `queue --thread`, verified against
+0.154.0, which starts a turn. The daemon starts a queued note when a turn
 completes but not on an idle thread whose last turn was interrupted, so after queueing cones
 starts the queue of an idle thread itself, and fails the send when the daemon does not hold the
 thread or the note is still waiting. Claude has no delivery command, so cones
