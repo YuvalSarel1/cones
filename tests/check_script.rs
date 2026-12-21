@@ -192,7 +192,7 @@ fn checkouts_share_one_slot_and_cancellation_or_supervisor_death_cannot_overlap_
 }
 
 #[test]
-fn two_builds_overlap_in_the_background_while_further_builds_and_test_runs_wait() {
+fn two_builds_overlap_while_further_builds_and_test_runs_wait() {
     let cargo = r#"
 case " $* " in
 *" --no-run "*)
@@ -211,8 +211,12 @@ esac
             let priority = |name| fs::read_to_string(fixture.dir.path().join(name)).unwrap();
             assert_eq!(
                 priority("build.priority"),
-                "1\n",
-                "builds run in the background"
+                if cfg!(target_os = "macos") {
+                    "0\n"
+                } else {
+                    "1\n"
+                },
+                "macOS builds can use performance cores, Linux builds stay nice"
             );
             assert_eq!(
                 priority("test.priority"),
@@ -256,7 +260,7 @@ esac
 #[test]
 fn a_cancelled_waiter_never_starts_and_native_overrides_do_not_reach_tests() {
     let fixture = Fixture::new(
-        "touch \"$TMPDIR/ran\"\ntest -z \"${OPENCODE_DB+x}\" && test -z \"${CODEX_HOME+x}\" && test -z \"${PI_CODING_AGENT_DIR+x}\" || exit 92\n",
+        "touch \"$TMPDIR/ran\"\ntest -z \"${OPENCODE_DB+x}\" && test -z \"${CODEX_HOME+x}\" && test -z \"${PI_CODING_AGENT_DIR+x}\" && test -z \"${NO_COLOR+x}\" || exit 92\n",
     );
     let queue = fixture.dir.path().join("queue");
     fs::create_dir(&queue).unwrap();
@@ -287,6 +291,7 @@ fn a_cancelled_waiter_never_starts_and_native_overrides_do_not_reach_tests() {
         .env("OPENCODE_DB", ":memory:")
         .env("CODEX_HOME", "/host/codex")
         .env("PI_CODING_AGENT_DIR", "/host/pi")
+        .env("NO_COLOR", "1")
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -305,6 +310,12 @@ fi
     let read = |name: &str| fs::read_to_string(fixture.dir.path().join(name)).unwrap();
     let output = fixture.run(&["ci"]);
     assert!(output.status.success(), "{output:?}");
+    let usage: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.logs(&output).join("usage.json")).unwrap())
+            .unwrap();
+    assert_eq!(usage["mode"], "ci");
+    assert_eq!(usage["checkout"], env!("CARGO_MANIFEST_DIR"));
+    assert_eq!(usage["test_threads"], "3");
     assert_eq!(read("test.priority"), "1\n", "ci tests in the background");
     assert_eq!(
         read("test.threads"),
@@ -621,6 +632,7 @@ printf '%s|%s|%s|%s\n' "$PWD" "$(git rev-parse --short HEAD)" "${CARGO_TARGET_DI
             .envs(command.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CONES_CHECK_FORCE")
+            .env("CONES_CHECK_BASE", "HEAD")
             .current_dir(dir)
             .output()
             .unwrap();
@@ -671,13 +683,30 @@ printf '%s|%s|%s|%s\n' "$PWD" "$(git rev-parse --short HEAD)" "${CARGO_TARGET_DI
     // Uncommitted work is gated in place, in the slot nobody used yet.
     fs::write(worktree.join("feature"), "three\n").unwrap();
     let (ran, _) = gate(&["test", "--lib"]);
+    let target = queue.join("gate-target.1");
+    let prefix = format!(
+        "{}|{two}|{}|",
+        worktree.canonicalize().unwrap().display(),
+        target.display()
+    );
     assert_eq!(
         ran,
-        format!(
-            "{w}|{two}|{t}|test --no-run --lib\n{w}|{two}|{t}|test --lib\n",
-            w = worktree.canonicalize().unwrap().display(),
-            t = queue.join("gate-target.1").display()
-        )
+        format!("{prefix}test --no-run --lib\n{prefix}test --lib\n")
+    );
+    // The branch gate and loaded repeats must use the focused build, including
+    // the dirty sources that made this diff select the full suite.
+    let (ran, _) = gate(&["changed"]);
+    assert!(
+        ran.contains(&format!("{prefix}clippy --all-targets -- -D warnings\n"))
+            && ran.ends_with(&format!(
+                "{prefix}test --no-run --all-targets\n{prefix}test --all-targets\n"
+            )),
+        "{ran}"
+    );
+    let (ran, _) = gate(&["ci", "--lib"]);
+    assert_eq!(
+        ran,
+        format!("{prefix}test --no-run --lib\n{prefix}test --lib\n")
     );
 }
 

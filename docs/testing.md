@@ -1,28 +1,29 @@
 # Testing and resource use
 
 Use `scripts/check` for validation. It queues work across cones checkouts on the
-same machine by what it costs. Formatting and the JavaScript reporter contract run
-first and take no slot, so a formatting failure returns at once. Compiling (Clippy,
-`cargo test --no-run` and `install`) takes a build slot: two builds may run at
-once, under background QoS (`taskpolicy -b`), which keeps them on the efficiency
-cores, or under `nice -n 10` on Linux. Running the built tests takes the test slot,
-which is exclusive, because wall-clock tests flake under load; it waits for running
-builds, and a waiting test run holds back new builds so they cannot starve it. Tests
-run at normal priority, and on macOS even when the gate itself was started at
-background priority.
+same machine by what it costs. Formatting and the JavaScript reporter contract
+run first without a build or test slot. Up to two builds can run together.
+On macOS, Clippy and `cargo test --no-run` run at normal priority so they can
+use performance cores even when a background agent starts the check. Installs
+stay at background priority. Linux runs builds under `nice -n 10`.
+
+Timing tests flake under load, so tests run exclusively. A waiting test run
+blocks new builds until running builds finish and the tests get their turn.
+Ordinary tests run at normal priority on macOS even in a background agent.
+
 Waiting checks print the holder's PID and checkout. Cancellation stops the gate's
-process group. Each lease is inherited by Cargo, so killing the wrapper cannot
-admit another check while its child still runs. The lock files under `~/.cones`
-stay in place; the kernel releases a lease when its last owner exits. Builds hold
+process group. A separate process holds the lease until Cargo exits, so killing
+the supervisor keeps the slot occupied while Cargo runs. The lock files under
+`~/.cones` stay in place. The kernel releases a lease when its last owner exits. Builds hold
 `check.lock` shared and test runs hold it exclusively, which is how older copies of
 the wrapper, which hold it exclusively for a whole gate, still queue with this one.
 
 `scripts/check ci` runs every test target the way CI's loaded runner does: three
 test threads, on the efficiency cores under background QoS. A quiet local gate
 hides timing assumptions that a GitHub macOS runner breaks; this mode exposes them
-before a push instead of after it. It takes about ten minutes, so run it
-before committing a test that waits, sleeps or measures time, and after CI fails a
-test that passes locally. A test whose timing window a loaded machine can miss
+before a push. Run the full loaded suite before release. During development,
+[select the affected modules](#checks-a-diff-reaches) for a timing change
+or to reproduce a failure seen only in CI. A test whose timing window a loaded machine can miss
 widens it for its own dashboard, as the split wheel report tests do with
 `CONES_TEST_SPLIT_MS`; one that measures cost asserts a median or a count, never
 a mean.
@@ -33,12 +34,15 @@ CPU limit.
 
 Inside a build, `CARGO_BUILD_JOBS` defaults to the number of efficiency cores
 (`hw.perflevel1.logicalcpu`, at least `2`); `RUST_TEST_THREADS` defaults to the number of performance cores (`hw.perflevel0.logicalcpu`), between `2` and `6`.
-Explicit values take precedence. Each checkout retains its own build output;
-sharing a queue does not share build artifacts. A linked worktree with no `target/`
+Explicit values take precedence except for the three test threads in `ci`.
+
+A linked worktree with no `target/`
 of its own, such as a fresh detached worktree cut to gate a commit, takes one of two
-gate slots under `~/.cones` for its whole gate, so dependencies are not compiled
-again. When the worktree has no uncommitted or untracked files, the gate runs at its
-HEAD in the slot's own kept worktree (`gate-worktree.0` or `.1`). That path never
+gate slots under `~/.cones` for its whole gate. The same slots serve `test`,
+`changed`, `ci`, `clippy`, `stress` and the full gate. Run these in sequence
+so each can reuse the previous build. A busy slot can force another build in
+the other slot. When the worktree has no uncommitted or untracked files, the
+gate runs at its HEAD in the slot's kept worktree (`gate-worktree.0` or `.1`). That path never
 changes and Git rewrites only the files that differ, so Cargo's mtime freshness
 holds and rustc's incremental cache survives: a small commit rebuilds in seconds.
 Uncommitted work is gated in place with the slot's target dir; since Cargo judges
@@ -56,12 +60,14 @@ must use a temporary directory to avoid waiting on their outer gate.
 
 Full output stays in the printed log directory. The terminal shows stage results with their durations
 and counts per Rust suite; failures retain their exit status and bounded diagnostics.
-`usage.json` records total queue wait, execution time excluding it, worker limits,
-child CPU time, maximum child RSS and each lease's stage, kind and wait. Maximum child RSS is not the combined memory of the process tree.
+`usage.json` records the requesting checkout, mode, total queue wait, execution
+time excluding it, worker limits, child CPU time, maximum child RSS and each
+lease's stage, kind and wait. Maximum child RSS measures the largest child.
 Tests run without inherited native-home overrides, including `CODEX_HOME`,
 `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `OPENCODE_DB`, `OPENCODE_TUI_CONFIG`
-and `XDG_DATA_HOME`. Tests of custom configuration set it explicitly on their
-fixture subprocesses.
+and `XDG_DATA_HOME`. The wrapper also clears `NO_COLOR` for test builds and
+runs so the parent terminal cannot disable dashboard color assertions.
+Tests of custom configuration set it explicitly on their fixture subprocesses.
 Dashboard unit fixtures keep terminal-only clients only when they belong to the
 test process tree. Archive-backed readers retain their explicit fixture homes.
 A Codex stand-in under another `HOME` that holds a rollout open sets
@@ -81,12 +87,17 @@ anything under `scripts/`. Any other change, a change to `tests/integration.rs`,
 `CONES_CHECK_BASE` names another base branch. The edges are text matches, so a module reached
 some other way waits for the full gate before the merge.
 
-`scripts/check ci` takes the same arguments as `test`, so a timing-sensitive module can be
-checked under CI's load on its own:
+When a new or changed test waits, sleeps or measures time, run the affected
+modules together once under CI load on the final diff. Each filter selects a
+whole module. Use a separate invocation for each test binary.
 
 ```sh
-for i in 1 2 3 4 5; do scripts/check ci --test integration -- runner:: || break; done
+scripts/check ci --test integration -- runner:: stop::
 ```
+
+Inspect the saved failure and reproduce the failing condition before changing
+a test or its deadline. Repeat for relevant edits or an unresolved failure.
+A green retry alone does not explain a failure.
 
 ## Focused checks
 
@@ -125,7 +136,7 @@ scripts/check install
 
 This builds the current commit in a detached worktree under `~/.cones` and installs
 it with `cargo install --root ~/.local`, so the binary carries committed code only.
-It takes a build slot, at background priority like any other build. The
+It takes a build slot at background priority. The
 release artifacts persist in `~/.cones/install-target`, so a later install rebuilds
 the crate rather than its dependencies. `CONES_INSTALL_ROOT` overrides the install
 prefix.
