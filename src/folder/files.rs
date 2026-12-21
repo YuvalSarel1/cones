@@ -184,7 +184,11 @@ fn remember(root: &Path, agents: &mut Agents, row: &Session) -> Result<u32> {
     a.title.clone_from(&row.title);
     a.transcript = row.transcript_path.clone().or(a.transcript.take());
     a.parent = row.launched_by.clone().or(a.parent.take());
-    a.ended = None;
+    if row.harness == "claude" && !super::command::live(row) {
+        a.ended.get_or_insert_with(SystemTime::now);
+    } else {
+        a.ended = None;
+    }
     Ok(number)
 }
 
@@ -313,11 +317,22 @@ fn stat_of(m: &Metadata) -> Stat {
 }
 
 pub fn publish(root: &Path, state: &Path, rows: &[Session]) -> Result<()> {
+    publish_while_serving(root, state, rows, &HashSet::new())
+}
+
+pub(super) fn publish_while_serving(
+    root: &Path,
+    state: &Path,
+    rows: &[Session],
+    in_flight: &HashSet<String>,
+) -> Result<()> {
     claim(root)?;
     let root = root.canonicalize()?;
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(Seen::default);
-    update(state, |agents| pass(&root, state, rows, agents, seen))
+    update(state, |agents| {
+        pass(&root, state, rows, agents, seen, in_flight)
+    })
 }
 
 fn pass(
@@ -326,10 +341,15 @@ fn pass(
     rows: &[Session],
     agents: &mut Agents,
     seen: &mut Seen,
+    in_flight: &HashSet<String>,
 ) -> Result<()> {
     let now = SystemTime::now();
     fs::create_dir_all(root.join("done"))?;
-    let live: HashMap<&str, &Session> = rows.iter().map(|r| (r.session_id.as_str(), r)).collect();
+    let live: HashMap<&str, &Session> = rows
+        .iter()
+        .filter(|r| r.harness != "claude" || super::command::live(r))
+        .map(|r| (r.session_id.as_str(), r))
+        .collect();
     for (sid, a) in agents.agents.iter_mut() {
         if !live.contains_key(sid.as_str()) {
             a.ended.get_or_insert(now);
@@ -425,6 +445,10 @@ fn pass(
                 let _ = remove(&path, false);
             }
         } else if meta.is_dir() && fits(&name) {
+            // A launcher still answering is not an interrupted draft.
+            if who.as_ref().is_some_and(|id| in_flight.contains(id)) {
+                continue;
+            }
             let busy = names.contains_key(&name);
             if let Err(e) = drafts(&path, &name, who.as_deref(), busy, state, seen) {
                 complain(seen, &path, e);
@@ -463,7 +487,10 @@ fn pass(
         "{:<8}{:<11}{:<8}{:<26}{:<9}FOLDER\n",
         "NUMBER", "STATE", "TOOL", "NAME", "PARENT"
     );
-    for row in rows {
+    for row in rows
+        .iter()
+        .filter(|r| live.contains_key(r.session_id.as_str()))
+    {
         let a = &agents.agents[&row.session_id];
         let name: String = first_line(a.name.as_deref().or(a.title.as_deref()).unwrap_or(""))
             .chars()
@@ -848,20 +875,35 @@ fn drafts(
     state: &Path,
     seen: &mut Seen,
 ) -> Result<()> {
-    let me = format!("={name}");
+    let me;
     let allowed = |p: &PathBuf| {
         let n = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         SETTINGS.contains(&n) || ["status", "inbox", UNSENT, ".DS_Store"].contains(&n)
     };
     match who {
-        Some(w) if w == me => {}
+        Some(w) if super::inbox::draft_name(w) == Some(name) => me = w.to_owned(),
         None if !started && list(path).iter().all(|(p, _)| allowed(p)) => {
+            me = format!("={}.{name}", uuid::Uuid::new_v4());
             mark(path, &me)?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
         _ => return Ok(()),
     }
-    if started {
+    if let Some(launch) = super::inbox::launch(state, &me)? {
+        if launch.session.is_none() {
+            let status = format!(
+                "draft\nname    {name}\ntrouble agent may have started, check ps and {UNSENT}\n"
+            );
+            put(
+                seen,
+                &path.join(UNSENT),
+                format!("{}\n", launch.text).as_bytes(),
+                "",
+                0o600,
+            )?;
+            put(seen, &path.join("status"), status.as_bytes(), "", 0o600)?;
+            return Ok(());
+        }
         let empty = path
             .join("inbox")
             .symlink_metadata()
@@ -1070,7 +1112,7 @@ fn mark(path: &Path, owner: &str) -> io::Result<()> {
     attribute(path, text.as_bytes())
 }
 
-/// Whose folder this is: a session id, `=NAME` for a draft, `link` for a name. `None` when we did
+/// Whose folder this is: a session id, `=UUID.NAME` for a draft, `link` for a name. `None` when we did
 /// not make it.
 pub(super) fn owner(path: &Path) -> Option<String> {
     let text = value(path)?;

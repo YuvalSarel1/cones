@@ -175,6 +175,7 @@ fn a_stalled_draft_does_not_hold_up_other_inboxes() {
         f.last_answer(&id).as_deref() == Some("other")
     });
     assert!(!draft.is_symlink());
+    assert!(!draft.join("inbox.unsent").exists());
     fs::write(f.home().join("release"), "").unwrap();
     draft_step(&f, "draft completion", || draft.is_symlink());
     assert_eq!(
@@ -389,7 +390,7 @@ fn a_held_inbox_stays_with_the_original_conversation() {
             fs::write(hosts.join("host.tmp"), record.to_string()).unwrap();
             fs::rename(hosts.join("host.tmp"), hosts.join(format!("{host}.json"))).unwrap();
         };
-        show("original");
+        show("ses_original");
         f.start_serve();
         let dir = f.agents().join(pid.to_string());
         wait_until("original inbox", || dir.join("inbox").exists());
@@ -401,7 +402,7 @@ fn a_held_inbox_stays_with_the_original_conversation() {
         wait_until("taken", || {
             fs::metadata(dir.join("inbox")).is_ok_and(|m| m.len() == 0)
         });
-        show("replacement");
+        show("ses_replacement");
         drop(held);
         wait_until("original moved to done", || {
             f.agents().join(format!("done/{pid}/status")).exists()
@@ -425,7 +426,28 @@ fn a_held_inbox_stays_with_the_original_conversation() {
                 .any(|e| e.file_name().to_string_lossy().contains(".0-"))
         });
         assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
-        show("original");
+        if tool == "opencode" {
+            // The reporter has no transcript path. The receipt comes from OpenCode's database.
+            f.stop_serve();
+            let data = f.home().join(".local/share/opencode");
+            fs::create_dir_all(&data).unwrap();
+            let db = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE session(id, directory);
+                CREATE TABLE message(id, session_id, time_created, data);
+                CREATE TABLE part(id, message_id, session_id, data);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session VALUES('ses_original',?)",
+                [work.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        show("ses_original");
+        if tool == "opencode" {
+            f.start_serve();
+        }
         let pending = || {
             fs::read_dir(&notes)
                 .unwrap()
@@ -438,7 +460,10 @@ fn a_held_inbox_stays_with_the_original_conversation() {
         });
         let request = pending().unwrap();
         let body: serde_json::Value = serde_json::from_slice(&fs::read(&request).unwrap()).unwrap();
-        assert_eq!(body, json!({"session":"original", "text":"original only"}));
+        assert_eq!(
+            body,
+            json!({"session":"ses_original", "text":"original only"})
+        );
         fs::remove_file(&request).unwrap();
         fs::write(request.with_extension("done"), "{}").unwrap();
         wait_until("original range retired", || {

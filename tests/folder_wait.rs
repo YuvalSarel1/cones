@@ -5,6 +5,7 @@ use crate::folder_common::{Folder, stderr, stdout, wait_until};
 use serde_json::Value;
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -150,16 +151,18 @@ fn half_a_line() {
 fn wait_for_several() {
     let f = Folder::serving();
     let (slow, quick) = (ready(&f, "say ready"), ready(&f, "say ready"));
-    send(&f, &slow, "wait 1.5\nsay slow done");
-    send(&f, &quick, "wait 0.5\nsay quick done");
-    let (code, out, err) = wait(&f, &[&slow, &quick]);
-    assert_eq!(code, 0, "{err}");
-    let (q, s) = (
-        out.find("quick done").unwrap(),
-        out.find("slow done").unwrap(),
-    );
-    assert!(q < s, "in finishing order: {out}");
-    assert!(out.contains(&format!("== {quick}")) && out.contains(&format!("== {slow}")));
+    signal(&slow, libc::SIGSTOP);
+    send(&f, &slow, "say slow done");
+    send(&f, &quick, "say quick done");
+    let mut child = waiting(&f, &["-t", "15", &slow, &quick]);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || lines.next().unwrap().unwrap();
+    assert!(next().starts_with(&format!("== {quick} ")));
+    assert_eq!(next(), "quick done");
+    signal(&slow, libc::SIGCONT);
+    assert!(next().starts_with(&format!("== {slow} ")));
+    assert_eq!(next(), "slow done");
+    assert_eq!(ended(child), (0, String::new(), String::new()));
     // One goes wrong: the others are still told.
     let bad = ready(&f, "say ready");
     send(&f, &bad, "wait 0.5\ncrash");
@@ -178,9 +181,11 @@ fn wait_for_several() {
 
 #[test]
 fn wait_runs_out() {
-    let f = Folder::serving();
+    let mut f = Folder::serving();
     let (busy, idle) = (ready(&f, "say ready"), ready(&f, "say ready"));
-    send(&f, &busy, "wait 4\nsay late");
+    f.stop_serve();
+    signal(&busy, libc::SIGSTOP);
+    send(&f, &busy, "say late");
     let began = Instant::now();
     let (code, out, _) = wait(&f, &["-t", "1", &busy]);
     let took = began.elapsed();
@@ -190,13 +195,14 @@ fn wait_runs_out() {
         "{took:?}"
     );
     assert!(!out.contains("late"), "{out}");
-    send(&f, &idle, "say early");
+    assert_eq!(tell(&f, &idle, "say early"), "early");
     let (code, out, _) = wait(&f, &["-t", "1", &idle, &busy]);
     assert_eq!(code, 124);
     assert!(
         out.contains("early"),
         "what did finish is still told: {out}"
     );
+    signal(&busy, libc::SIGCONT);
     assert_eq!(wait(&f, &["-t", "10", &busy]).1, "late");
 }
 
@@ -316,4 +322,166 @@ fn a_rewritten_transcript() {
         format!("{out}{err}").contains("no longer tell"),
         "{out} {err}"
     );
+}
+
+fn transcript(f: &Folder, id: &str) -> std::path::PathBuf {
+    cones::fleet::sessions(&f.claude())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.session_id == id)
+        .unwrap()
+        .transcript_path
+        .unwrap()
+}
+
+#[test]
+fn raw_prompts_with_the_same_offset() {
+    let f = Folder::serving();
+    let n = ready(&f, "count");
+    signal(&n, libc::SIGSTOP);
+    send(&f, &n, "count \t");
+    send(&f, &n, "count     ");
+    signal(&n, libc::SIGCONT);
+    assert_eq!(wait(&f, &["-t", "5", &n]), (0, "3".into(), String::new()));
+}
+
+#[test]
+fn interrupted_launch() {
+    let f = Folder::serving();
+    let id = f.launch("interrupt");
+    let path = transcript(&f, &id);
+    wait_until("the interruption", || {
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("[Request interrupted")
+    });
+    assert_eq!(
+        wait(&f, &["-t", "3", &id]),
+        (1, "interrupted".into(), String::new())
+    );
+}
+
+#[test]
+fn settled_background_job() {
+    let f = Folder::serving();
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    fs::create_dir_all(f.claude().join("sessions")).unwrap();
+    let job = f.claude().join("jobs/aaaaaaaa");
+    fs::create_dir_all(&job).unwrap();
+    for state in ["stopped", "failed"] {
+        fs::write(
+            job.join("state.json"),
+            serde_json::json!({
+                "sessionId":id, "state":state, "cwd":f.work, "detail":"test failure"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (code, out, err) = wait(&f, &["-t", "3", id]);
+        assert_eq!(code, 1, "{state} {out} {err}");
+        assert!(
+            out.starts_with(if state == "stopped" { "gone" } else { "failed" }),
+            "{state} {out} {err}"
+        );
+    }
+}
+
+#[test]
+fn first_prompt_counts_toward_one_deadline() {
+    let mut f = Folder::serving();
+    f.stop_serve();
+    let (a, b) = (f.launch("say first"), f.launch("say second"));
+    wait_until("both answers", || {
+        f.last_answer(&a).is_some() && f.last_answer(&b).is_some()
+    });
+    let path = transcript(&f, &a);
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, "").unwrap();
+    fs::write(transcript(&f, &b), "").unwrap();
+    let began = Instant::now();
+    let (code, out, err) = wait(&f, &["-t", "1", &a, &b]);
+    assert_eq!(code, 124, "{out} {err}");
+    assert!(out.is_empty());
+    assert!(
+        (Duration::from_millis(900)..Duration::from_secs(3)).contains(&began.elapsed()),
+        "{:?}",
+        began.elapsed()
+    );
+    let child = waiting(&f, &["-t", "5", &a]);
+    fs::write(path, bytes).unwrap();
+    assert_eq!(ended(child), (0, "first".into(), String::new()));
+}
+
+#[test]
+fn an_unread_note_never_returns_another_turn() {
+    let mut f = Folder::serving();
+    let id = f.launch("say ready");
+    let n = number(&f, &id);
+    assert_eq!(tell(&f, &n, "say first"), "first");
+    wait_until("idle", || {
+        f.read(&format!("{n}/status"))
+            .is_some_and(|s| s.starts_with("idle"))
+    });
+    f.stop_serve();
+    signal(&n, libc::SIGSTOP);
+    send(&f, &n, "say second");
+    let path = transcript(&f, &id);
+    let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for body in [
+        "say second",
+        "<cross-session-message from=\"cones:other\" from-name=\"unknown\">\nsay second\n</cross-session-message>",
+    ] {
+        writeln!(
+            log,
+            "{}",
+            serde_json::json!({"type":"user","message":{"content": body}})
+        )
+        .unwrap();
+        writeln!(log, "{}", serde_json::json!({"type":"assistant","message":{"content":"another answer","stop_reason":"end_turn"}})).unwrap();
+    }
+    let mut child = waiting(&f, &["-t", "8", &n]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "matched a terminal or foreign turn"
+    );
+    let record = f.state().join("folder/notes").join(&id).join("2.json");
+    let mut note: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    note["at"]["secs_since_epoch"] = 0.into();
+    let tmp = record.with_extension("tmp");
+    fs::write(&tmp, note.to_string()).unwrap();
+    fs::rename(tmp, record).unwrap();
+    f.start_serve();
+    wait_until("only the unread note returned", || {
+        f.read(&format!("{n}/inbox.unsent")).as_deref() == Some("say second\n")
+    });
+    for (code, out, err) in [ended(child), wait(&f, &["-t", "3", &n])] {
+        assert_eq!(code, 1, "{out} {err}");
+        assert!(out.contains("has not read it"), "{out}");
+    }
+    signal(&n, libc::SIGCONT);
+}
+
+#[test]
+fn replacement_and_in_place_rewrite_before_wait() {
+    for replace in [true, false] {
+        let mut f = Folder::serving();
+        let id = f.launch("say before");
+        wait_until("before", || f.last_answer(&id).is_some());
+        f.stop_serve();
+        send(&f, &id, "say after");
+        wait_until("after", || f.last_answer(&id).as_deref() == Some("after"));
+        let path = transcript(&f, &id);
+        let log = fs::read_to_string(&path).unwrap();
+        if replace {
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, &log).unwrap();
+            fs::rename(tmp, &path).unwrap();
+        } else {
+            fs::write(&path, log.replace("before", "change")).unwrap();
+        }
+        let (code, out, err) = wait(&f, &["-t", "3", &id]);
+        assert_eq!(code, 1, "{out} {err}");
+        assert!(out.contains("no longer tell"), "{out}");
+    }
 }

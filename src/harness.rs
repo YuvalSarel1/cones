@@ -1562,7 +1562,7 @@ fn reporter_post(session: &crate::fleet::Session, state: &Path, body: &Value) ->
 /// whoever sent it. Its own envelope names the sender instead, and the session shows that
 /// name: `@codex-01a1621a`, or `@cones` for a sender cones could not place. A body that would
 /// close the envelope early goes unwrapped for plain send. Folder notes require attribution.
-fn envelope(text: &str, sender: Origin) -> Result<String> {
+pub(crate) fn envelope(text: &str, sender: Origin) -> Result<String> {
     const TAG: &str = "cross-session-message";
     if text.contains(&format!("</{TAG}")) {
         ensure!(
