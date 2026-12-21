@@ -284,7 +284,11 @@ fn pass(
 ) -> Result<()> {
     let now = SystemTime::now();
     fs::create_dir_all(root.join("done"))?;
-    let live: HashMap<&str, &Session> = rows.iter().map(|r| (r.session_id.as_str(), r)).collect();
+    let live: HashMap<&str, &Session> = rows
+        .iter()
+        .filter(|r| r.harness != "claude" || super::command::live(r))
+        .map(|r| (r.session_id.as_str(), r))
+        .collect();
     for (sid, a) in agents.agents.iter_mut() {
         if !live.contains_key(sid.as_str()) {
             a.ended.get_or_insert(now);
@@ -297,7 +301,11 @@ fn pass(
         a.title.clone_from(&row.title);
         a.transcript = row.transcript_path.clone().or(a.transcript.take());
         a.parent = row.launched_by.clone().or(a.parent.take());
-        a.ended = None;
+        if live.contains_key(row.session_id.as_str()) {
+            a.ended = None;
+        } else {
+            a.ended.get_or_insert(now);
+        }
     }
     for row in rows {
         if agents.agents[&row.session_id].number.is_none() {
@@ -426,7 +434,10 @@ fn pass(
         "{:<8}{:<11}{:<8}{:<26}{:<9}FOLDER\n",
         "NUMBER", "STATE", "TOOL", "NAME", "PARENT"
     );
-    for row in rows {
+    for row in rows
+        .iter()
+        .filter(|r| live.contains_key(r.session_id.as_str()))
+    {
         let a = &agents.agents[&row.session_id];
         let name: String = first_line(a.name.as_deref().or(a.title.as_deref()).unwrap_or(""))
             .chars()
@@ -805,20 +816,35 @@ fn drafts(
     state: &Path,
     seen: &mut Seen,
 ) -> Result<()> {
-    let me = format!("={name}");
+    let me;
     let allowed = |p: &PathBuf| {
         let n = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         SETTINGS.contains(&n) || ["status", "inbox", UNSENT, ".DS_Store"].contains(&n)
     };
     match who {
-        Some(w) if w == me => {}
+        Some(w) if super::inbox::draft_name(w) == Some(name) => me = w.to_owned(),
         None if !started && list(path).iter().all(|(p, _)| allowed(p)) => {
+            me = format!("={}.{name}", uuid::Uuid::new_v4());
             mark(path, &me)?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
         _ => return Ok(()),
     }
-    if started {
+    if let Some(launch) = super::inbox::launch(state, &me)? {
+        if launch.session.is_none() {
+            let status = format!(
+                "draft\nname    {name}\ntrouble agent may have started, check ps and {UNSENT}\n"
+            );
+            put(
+                seen,
+                &path.join(UNSENT),
+                format!("{}\n", launch.text).as_bytes(),
+                "",
+                0o600,
+            )?;
+            put(seen, &path.join("status"), status.as_bytes(), "", 0o600)?;
+            return Ok(());
+        }
         let empty = path
             .join("inbox")
             .symlink_metadata()
@@ -1056,7 +1082,7 @@ fn mark(path: &Path, owner: &str) -> io::Result<()> {
     attribute(path, text.as_bytes())
 }
 
-/// Whose folder this is: a session id, `=NAME` for a draft, `link` for a name. `None` when we did
+/// Whose folder this is: a session id, `=UUID.NAME` for a draft, `link` for a name. `None` when we did
 /// not make it.
 pub(super) fn owner(path: &Path) -> Option<String> {
     let text = value(path)?;

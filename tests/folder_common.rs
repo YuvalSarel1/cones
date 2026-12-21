@@ -113,12 +113,16 @@ impl Folder {
     }
 
     pub fn start_serve(&mut self) {
+        self.start_service(self.command(&["folder", "serve"]));
+    }
+
+    pub fn start_service(&mut self, mut command: Command) {
         assert!(self.serve.is_none(), "the service is already running");
         self.serve = Some(
-            self.command(&["folder", "serve"])
+            command
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(fs::File::create(self.home().join("serve.err")).unwrap())
                 .spawn()
                 .unwrap(),
         );

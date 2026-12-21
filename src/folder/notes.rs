@@ -12,10 +12,12 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write},
+    os::unix::fs::{FileExt as _, MetadataExt},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, SystemTime},
@@ -24,31 +26,89 @@ use std::{
 // Extra evidence stays in the same atomic replacement as the public Note. The
 // transcript must still be identifiable after the session leaves the roster.
 #[derive(Serialize, Deserialize)]
-struct Record {
+pub(super) struct Record {
     #[serde(flatten)]
-    note: Note,
+    pub note: Note,
     pickup: Option<String>,
-    source: Option<Source>,
+    pub source: Option<Source>,
+    #[serde(default)]
+    pub boundary: Option<Boundary>,
+    // A subsequent Unsent must not uncover an older answer.
+    #[serde(default)]
+    acknowledged: bool,
     read_through: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
-struct Source {
-    harness: String,
-    path: PathBuf,
+pub(super) struct Source {
+    pub harness: String,
+    pub path: PathBuf,
     native: String,
 }
 
-impl Source {
-    fn of(row: &Session) -> Option<Self> {
-        Some(Self {
-            harness: row.harness.clone(),
-            path: row.transcript_path.clone()?,
-            native: row.native().to_owned(),
+/// Validate the same open file we'll read, including an in-place rewrite at the delivery offset.
+#[derive(Serialize, Deserialize, PartialEq)]
+pub(super) struct Boundary {
+    dev: u64,
+    ino: u64,
+    tail: [u8; 32],
+}
+
+impl Boundary {
+    pub fn at(file: &File, offset: u64) -> Result<Self> {
+        let meta = file.metadata()?;
+        let start = offset.saturating_sub(512);
+        let mut tail = vec![0; (offset - start) as usize];
+        file.read_exact_at(&mut tail, start)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            tail: Sha256::digest(tail).into(),
         })
     }
+}
 
-    fn len(&self) -> Result<u64> {
+/// Use precisely the payload sent to the harness. A bare Claude prompt has no sender.
+pub(super) fn payload(harness: &str, note: &Note) -> Result<String> {
+    if harness == "claude" {
+        harness::envelope(&note.text, harness::Origin::Folder(&note.from))
+    } else {
+        Ok(note.text.clone())
+    }
+}
+
+pub(super) fn prompt(harness: &str, event: &serde_json::Value) -> Option<String> {
+    let parts = harness::by_name(harness)?
+        .transcript
+        .messages
+        .user
+        .parts(event, true);
+    (!parts.is_empty() && crate::transcript::turn_end(harness, event).is_none())
+        .then(|| parts.join("\n"))
+}
+
+impl Source {
+    fn of(row: &Session, claude: &Path) -> Result<Option<Self>> {
+        let path = if row.harness == "opencode" {
+            opencode::session_database(
+                &harness::home_of(row, claude),
+                row.native(),
+                &row.cwd,
+                row.transcript_path.as_deref(),
+            )?
+        } else if let Some(path) = &row.transcript_path {
+            path.clone()
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            harness: row.harness.clone(),
+            path,
+            native: row.native().to_owned(),
+        }))
+    }
+
+    fn start(&self) -> Result<(u64, Option<Boundary>)> {
         if self.harness == "opencode" {
             // SQLite conversations have message ordinals instead of byte offsets.
             let mut at = 0;
@@ -56,30 +116,20 @@ impl Source {
                 let count = opencode::conversation_page(&self.path, &self.native, at, 64)?.len();
                 at += count;
                 if count < 64 {
-                    return Ok(at as u64);
+                    return Ok((at as u64, None));
                 }
             }
         }
-        Ok(fs::metadata(&self.path)?.len())
+        let file = output::open_read(&self.path)?;
+        let offset = file.metadata()?.len();
+        Ok((offset, Some(Boundary::at(&file, offset)?)))
     }
 
-    fn receipt(&self, offset: u64, text: &str) -> Result<Option<u64>> {
-        let spec = harness::by_name(&self.harness).context("unknown note harness")?;
-        let matches = |event: &serde_json::Value| {
-            let parts = spec.transcript.messages.user.parts(event, true);
-            if parts.is_empty() {
-                return false;
-            }
-            let body = parts.join("\n");
-            body == text
-                || (self.harness == "claude"
-                    && body.starts_with("<cross-session-message ")
-                    && body
-                        .split_once(">\n")
-                        .and_then(|(_, s)| s.strip_suffix("\n</cross-session-message>"))
-                        == Some(text))
-        };
-        let mut at = offset;
+    fn receipt(&self, offset: u64, start: u64, record: &Record) -> Result<Option<u64>> {
+        let want = payload(&self.harness, &record.note)?;
+        let matches =
+            |event: &serde_json::Value| prompt(&self.harness, event).as_ref() == Some(&want);
+        let mut at = start;
         if self.harness == "opencode" {
             loop {
                 let page = opencode::conversation_page(&self.path, &self.native, at as usize, 64)?;
@@ -95,10 +145,16 @@ impl Source {
             }
         }
         let mut file = BufReader::new(output::open_read(&self.path)?);
+        if let Some(saved) = &record.boundary
+            && (file.get_ref().metadata()?.len() < offset
+                || &Boundary::at(file.get_ref(), offset)? != saved)
+        {
+            return Ok(None);
+        }
         // An offset inside an old record cannot identify that record, even if
         // its suffix happens to parse as JSON.
-        file.seek(SeekFrom::Start(offset.saturating_sub(1)))?;
-        if offset > 0 {
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        if start > 0 {
             at += file.skip_until(b'\n')?.saturating_sub(1) as u64;
         }
         let mut line = Vec::new();
@@ -180,7 +236,7 @@ fn save(dir: &Path, record: &Record) -> Result<()> {
 }
 
 // Exercise the narrow windows between syscalls with real process death.
-fn crash(point: &str) {
+pub(super) fn crash(point: &str) {
     if cfg!(debug_assertions) && std::env::var("CONES_TEST_KILL_NOTE").as_deref() == Ok(point) {
         unsafe { libc::raise(libc::SIGKILL) };
     }
@@ -200,10 +256,14 @@ fn deliver(
     record: &mut Record,
 ) -> Result<()> {
     if record.source.is_none() {
-        record.source = Source::of(row);
+        record.source = Source::of(row, claude)?;
     }
     for attempt in 0..2 {
-        let offset = record.source.as_ref().map_or(Ok(0), Source::len)?;
+        let (offset, boundary) = record
+            .source
+            .as_ref()
+            .map_or(Ok((0, None)), Source::start)?;
+        record.boundary = boundary;
         record.note.phase = Phase::Delivering { offset };
         save(dir, record)?;
         let note = &record.note;
@@ -215,6 +275,7 @@ fn deliver(
             Err(Delivery::NotSent(_)) if attempt == 0 => Phase::Queued,
             Err(Delivery::NotSent(e)) => Phase::Unsent { why: e.to_string() },
         };
+        record.acknowledged = matches!(record.note.phase, Phase::Sent { .. });
         save(dir, record)?;
         if record.note.phase != Phase::Queued {
             break;
@@ -256,8 +317,9 @@ fn settle(
                 if record.read_through.is_none() =>
             {
                 let interrupted = matches!(record.note.phase, Phase::Delivering { .. });
+                record.acknowledged |= !interrupted;
                 if record.source.is_none() {
-                    record.source = row.and_then(Source::of);
+                    record.source = row.and_then(|r| Source::of(r, claude).ok().flatten());
                 }
                 // Two equal notes can have the same offset while the agent is busy.
                 // A user line counts for only one of them.
@@ -265,16 +327,19 @@ fn settle(
                     .iter()
                     .rev()
                     .find_map(|r| {
-                        (r.source == record.source && r.note.text == record.note.text)
-                            .then_some(r.read_through)
-                            .flatten()
+                        (r.source == record.source
+                            && r.note.text == record.note.text
+                            && (r.note.from == record.note.from
+                                || r.source.as_ref().is_none_or(|s| s.harness != "claude")))
+                        .then_some(r.read_through)
+                        .flatten()
                     })
                     .unwrap_or_default()
                     .max(offset);
                 record.read_through = record
                     .source
                     .as_ref()
-                    .and_then(|s| s.receipt(start, &record.note.text).ok().flatten());
+                    .and_then(|s| s.receipt(offset, start, record).ok().flatten());
                 record.note.phase = if record.read_through.is_some() {
                     Phase::Sent { offset }
                 } else if interrupted {
@@ -316,6 +381,30 @@ pub fn submit(
         anyhow::bail!("{why}");
     }
     Ok(note)
+}
+
+/// A durable record owns this range even if the service died before retiring it.
+/// Recovery handles any remaining delivery, without reopening a closed recipient.
+pub(super) fn recorded(state: &Path, session: &str, key: &str) -> Result<bool> {
+    let dir = directory(state, session)?;
+    let _lock = lock(&dir)?;
+    Ok(load(&dir)?.iter().any(|r| r.pickup.as_deref() == Some(key)))
+}
+
+pub(super) fn pending(state: &Path, session: &str, from: &Sender) -> Result<Option<Record>> {
+    Ok(load(&directory(state, session)?)?
+        .into_iter()
+        .rev()
+        .find(|r| {
+            &r.note.from == from && (r.acknowledged || matches!(r.note.phase, Phase::Sent { .. }))
+        }))
+}
+
+pub(super) fn refresh(state: &Path, note: &Note) -> Result<Record> {
+    let path = directory(state, &note.to)?.join(format!("{}.json", note.id));
+    Ok(serde_json::from_reader(BufReader::new(output::open_read(
+        &path,
+    )?))?)
 }
 
 /// A taken file stays linked until this succeeds. The key identifies the file
@@ -366,7 +455,9 @@ fn enqueue(
             phase: Phase::Queued,
         },
         pickup: pickup.map(str::to_owned),
-        source: Source::of(row),
+        source: Source::of(row, claude)?,
+        boundary: None,
+        acknowledged: false,
         read_through: None,
     };
     save(&dir, &record)?;
@@ -394,11 +485,9 @@ pub fn recover(state: &Path, rows: &[Session]) -> Result<Vec<Note>> {
         }
         let _lock = lock(&dir)?;
         let mut records = load(&dir)?;
-        let row = rows.iter().find(|r| {
-            entry.file_name() == r.session_id.as_str()
-                && !r.state.left()
-                && r.state != State::Failed
-        });
+        let row = rows
+            .iter()
+            .find(|r| entry.file_name() == r.session_id.as_str() && super::command::live(r));
         changed.extend(settle(&dir, state, &claude, row, &mut records)?);
         let fin =
             |r: &Record| r.read_through.is_some() || matches!(r.note.phase, Phase::Unsent { .. });

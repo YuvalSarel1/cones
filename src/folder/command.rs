@@ -1,7 +1,7 @@
 //! Piece 5: `cones folder ...`. Each returns the exit code: 0 done, 1 could not be done,
 //! 2 wrong usage, 3 the folder is not installed, 124 `wait` ran out. Errors are one line on
 //! stderr, `cones: ...`, from `main`.
-use super::{Caller, Note, Outcome, Phase, Sender, files, files::MARKER, inbox, notes};
+use super::{Caller, Outcome, Sender, files, files::MARKER, inbox, notes};
 use crate::{config, fleet::Session, harness, launch, relations, tui};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
@@ -27,7 +27,7 @@ pub struct Env<'a> {
 }
 
 impl Env<'_> {
-    fn rows(&self) -> Result<Vec<Session>> {
+    pub(super) fn rows(&self) -> Result<Vec<Session>> {
         tui::sessions(self.claude, self.state, &config::defaults(self.jobs))
     }
 }
@@ -254,10 +254,14 @@ fn pickups(env: &Env, root: &Path, rows: &[Session], taken: Vec<inbox::Pickup>) 
         if failed.contains(&p.session_id) {
             continue;
         }
-        let done = match p.session_id.strip_prefix('=') {
+        let done = match inbox::draft_name(&p.session_id) {
             // A draft starts with its first note as the prompt.
-            Some(name) => from_draft(env, root, name, &p.text),
-            None => awake(env, rows, &p.session_id).and_then(|row| {
+            Some(name) => from_draft(env, root, name, &p),
+            None => notes::recorded(env.state, &p.session_id, &p.key).and_then(|recorded| {
+                if recorded {
+                    return Ok(());
+                }
+                let row = awake(env, rows, &p.session_id)?;
                 notes::submit_taken(env.state, env.claude, &row, inboxed(), &p.text, &p.key)
                     .map(drop)
             }),
@@ -270,16 +274,20 @@ fn pickups(env: &Env, root: &Path, rows: &[Session], taken: Vec<inbox::Pickup>) 
     }
 }
 
-fn from_draft(env: &Env, root: &Path, name: &str, text: &str) -> Result<()> {
+fn from_draft(env: &Env, root: &Path, name: &str, pickup: &inbox::Pickup) -> Result<()> {
+    ensure!(
+        files::owner(&root.canonicalize()?.join(name)).as_ref() == Some(&pickup.session_id),
+        "draft replaced"
+    );
     let draft = files::draft(root, name).map_err(anyhow::Error::msg)?;
     begin(
         env,
         Some(&draft.tool),
         draft.model.as_deref(),
         Some(name),
-        true,
+        Some(pickup),
         &draft.folder,
-        text,
+        &pickup.text,
     )
     .map(drop)
 }
@@ -301,9 +309,10 @@ fn sender(state: &Path, caller: &Caller) -> Result<Sender> {
     })
 }
 
-fn live(row: &Session) -> bool {
-    use crate::fleet::State;
-    !matches!(row.state, State::Done | State::Stopped | State::Failed)
+pub(super) fn live(row: &Session) -> bool {
+    !row.state.left()
+        && row.state != crate::fleet::State::Failed
+        && !(row.harness == "claude" && row.pid.is_none())
 }
 
 /// The session an ID names, live or finished: a number, a name, or a session id.
@@ -418,61 +427,14 @@ pub fn send(env: &Env, to: &str, text: &str) -> Result<i32> {
     Ok(i32::from(failed))
 }
 
-/// What `wait` waits for: the caller's newest delivered note to `session`, or, with none, the
-/// turn the agent is on, as a note at its last user message. With neither, a note `answer`
-/// cannot place, which ends as soon as the agent is gone.
-fn pending(env: &Env, session: &str, from: &Sender) -> Result<Note> {
-    let sent = notes::notes(env.state, session)?
-        .into_iter()
-        .filter(|n| &n.from == from && matches!(n.phase, Phase::Sent { .. }))
-        .max_by_key(|n| n.id);
-    if let Some(note) = sent {
-        return Ok(note);
-    }
-    let mut note = Note {
-        id: 0,
-        to: session.to_owned(),
-        from: from.clone(),
-        text: String::new(),
-        at: SystemTime::now(),
-        phase: Phase::Queued,
-    };
-    // A session just started may not have written its prompt yet.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let rows = env.rows()?;
-        let Some(row) = rows.iter().find(|s| s.session_id == session && live(s)) else {
-            break;
-        };
-        if let Some((offset, text)) = row.transcript_path.as_deref().and_then(|p| asked(p, row)) {
-            (note.text, note.phase) = (text, Phase::Sent { offset });
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Ok(note)
-}
-
-/// The place and text of the last user message in a transcript.
-// ponytail: reads the whole transcript once per wait with no note; read back from the end if
-// that shows in timing.
-fn asked(path: &Path, row: &Session) -> Option<(u64, String)> {
-    let bytes = fs::read(path).ok()?;
-    let (mut at, mut last) = (0, None);
-    for line in bytes.split_inclusive(|b| *b == b'\n') {
-        if line.ends_with(b"\n")
-            && let Ok(v) = serde_json::from_slice(line)
-            && let Some(m) = crate::transcript::record(&row.harness, &v)
-            && m.role == crate::transcript::Role::User
-        {
-            last = Some((at, super::answer::unwrap(&m.text).to_owned()));
-        }
-        at += line.len() as u64;
-    }
-    last
-}
-
 pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32> {
+    let deadline = timeout
+        .map(|t| {
+            Instant::now()
+                .checked_add(t)
+                .context("wait timeout too large")
+        })
+        .transpose()?;
     if let Some(code) = installed()? {
         return Ok(code);
     }
@@ -526,10 +488,15 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
     thread::scope(|scope| -> Result<()> {
         let (tx, rx) = mpsc::channel();
         for (number, session) in &targets {
-            let note = pending(env, session, &from)?;
+            let row = rows.iter().find(|s| s.session_id == *session);
+            let from = &from;
             let tx = tx.clone();
             scope.spawn(move || {
-                let _ = tx.send((number, session, super::answer(env, &note, timeout)));
+                let _ = tx.send((
+                    number,
+                    session,
+                    super::answer(env, session, from, row, deadline),
+                ));
             });
         }
         drop(tx);
@@ -626,7 +593,7 @@ pub fn start(env: &Env, start: Start) -> Result<i32> {
         start.tool,
         start.model,
         start.name,
-        false,
+        None,
         start.dir,
         start.text.unwrap_or_default(),
     )?;
@@ -641,7 +608,7 @@ fn begin(
     tool: Option<&str>,
     model: Option<&str>,
     name: Option<&str>,
-    draft: bool,
+    draft: Option<&inbox::Pickup>,
     dir: &Path,
     prompt: &str,
 ) -> Result<Session> {
@@ -650,7 +617,7 @@ fn begin(
         .with_context(|| format!("no folder {}", dir.display()))?;
     ensure!(dir.is_dir(), "{} is not a folder", dir.display());
     if let Some(name) = name {
-        free(env, name, draft)?;
+        free(env, name, draft.is_some())?;
     }
     let mut policy = config::defaults(env.jobs);
     let kind = match tool {
@@ -690,11 +657,20 @@ fn begin(
         .as_ref()
         .is_some_and(|l| l.name.is_some());
     let how = harness::start(kind, &dir, prompt, name.filter(|_| flag), &policy)?;
+    if let Some(pickup) = draft {
+        inbox::mark_launch(env.state, pickup, None)?;
+    }
     let started = launch::detached(
         env.state, env.claude, kind, &dir, prompt, true, &policy, how,
     )?;
+    if draft.is_some() {
+        notes::crash("draft-started");
+    }
     if let Some(name) = name {
         files::named(env.state, &started.id, name)?;
+    }
+    if let Some(pickup) = draft {
+        inbox::mark_launch(env.state, pickup, Some(&started.id))?;
     }
     let rows = env.rows()?;
     if let Caller::Agent(parent) = super::caller(&rows) {
