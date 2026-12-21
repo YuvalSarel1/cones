@@ -214,10 +214,22 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         self.stop_serve();
-        for pid in self.daemons() {
+        let home = self.home().canonicalize().unwrap();
+        for pid in self.daemons().into_iter().filter(|p| works_in(*p, &home)) {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
+}
+
+/// Whether `pid` works in `home`: a recorded pid the system gave to somebody else since does not.
+fn works_in(pid: i32, home: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = size_of_val(&info) as i32;
+    let at = (&raw mut info).cast();
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, at, size) };
+    let cwd = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
+    got == size && Path::new(std::ffi::OsStr::from_bytes(cwd.to_bytes())).starts_with(home)
 }
 
 pub fn stdout(out: &Output) -> String {
@@ -258,6 +270,15 @@ fn a_launched_fake_claude_logs_its_prompt_and_a_note_and_answers_both() {
 
     let got = f.received();
     assert_eq!(got.len(), 2, "{got:?}");
+    // Its socket goes with the HOME, also when it is killed.
+    let record = fs::read_dir(f.claude().join("sessions"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .and_then(|p| serde_json::from_str::<Value>(&fs::read_to_string(p).ok()?).ok())
+        .unwrap();
+    let socket = record["messagingSocketPath"].as_str().unwrap();
+    assert!(Path::new(socket).starts_with(f.home()), "{socket}");
     assert_eq!(
         got[0],
         Received {

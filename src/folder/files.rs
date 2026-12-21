@@ -2,9 +2,9 @@
 //!
 //! Every file but `log` and `inbox` is written whole beside its place and renamed in, so a reader
 //! never sees half of one. Nothing is written, read or removed through a symlink: the root is
-//! canonical and every call refuses a link anywhere in its path (`*_NOFOLLOW_ANY`). A folder is
-//! ours only while its owner attribute names its own inode, so a planted or copied folder is never
-//! adopted, and anything we did not make is left alone.
+//! canonical and every call refuses a link anywhere in its path (`*_NOFOLLOW_ANY`). A folder or
+//! file is ours only while its owner attribute names its own inode, so a planted or copied one is
+//! never adopted, and anything we did not make is left alone, also in place of one of ours.
 use super::{Note, Phase, Sender};
 use crate::{
     fleet::{Session, State},
@@ -15,14 +15,10 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ffi::{CStr, CString},
     fs::{self, File, Metadata, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -434,6 +430,10 @@ fn pass(
             agents.retired.insert(sid, n);
         }
     }
+    // What was remembered of agents and files that are gone.
+    seen.answers.retain(|s, _| agents.agents.contains_key(s));
+    seen.notes.retain(|s, _| agents.agents.contains_key(s));
+    seen.files.retain(|p, _| p.symlink_metadata().is_ok());
 
     for (path, meta) in list(root) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
@@ -580,7 +580,7 @@ fn place(want: &Path, other: &Path, state: &Path, sid: &str) -> Result<()> {
     }
     if mine(other) {
         // The mark names the inode, which a rename keeps.
-        return Ok(rename(other, want, libc::RENAME_EXCL)?);
+        return Ok(rename(other, want, EXCL)?);
     }
     let new = temporary(want.parent().unwrap());
     fs::DirBuilder::new().create(&new)?;
@@ -590,7 +590,7 @@ fn place(want: &Path, other: &Path, state: &Path, sid: &str) -> Result<()> {
         &new.join("inbox"),
         OpenOptions::new().write(true).create_new(true),
     )?;
-    if let Err(e) = rename(&new, want, libc::RENAME_EXCL) {
+    if let Err(e) = rename(&new, want, EXCL) {
         let _ = remove(&new.join("inbox"), false);
         let _ = remove(&new, true);
         return Err(e.into());
@@ -602,8 +602,10 @@ fn place(want: &Path, other: &Path, state: &Path, sid: &str) -> Result<()> {
 /// even when empty, as somebody may have it open.
 fn evacuate(path: &Path, state: &Path, owner: &str) {
     let _ = super::inbox::take(path, state, owner, false);
-    for name in FILES {
-        let _ = remove(&path.join(name), false);
+    for name in FILES.map(|n| path.join(n)) {
+        if self::owner(&name).as_deref() == Some(FILE) {
+            let _ = remove(&name, false);
+        }
     }
     let _ = remove(path, true);
 }
@@ -651,7 +653,7 @@ fn files(
     let path = at.join(UNSENT);
     match unsent.is_empty() {
         // Rebuilt from the ledger, which keeps every note: nothing is lost by removing it.
-        true if path.symlink_metadata().is_ok() => remove(&path, false)?,
+        true if owner(&path).as_deref() == Some(FILE) => remove(&path, false)?,
         true => {}
         false => drop(put(seen, &path, unsent.as_bytes(), "", 0o600)?),
     }
@@ -785,6 +787,10 @@ fn log(at: &Path, a: &mut Agent) -> Result<()> {
             ),
         );
     }
+    // Somebody else's, put there since: left alone.
+    if !writable(&path) {
+        return Ok(());
+    }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     let mut f = open(&path, &options);
@@ -797,6 +803,7 @@ fn log(at: &Path, a: &mut Agent) -> Result<()> {
         f = open(&path, &options);
     }
     let mut f = f?;
+    mark(&path, FILE)?;
     f.set_len(0)?;
     f.write_all(text.as_bytes())?;
     let m = f.metadata()?;
@@ -944,8 +951,11 @@ fn complain(seen: &mut Seen, path: &Path, e: anyhow::Error) {
 }
 
 /// Write `path` whole when `text` is new or the file is not what we left. `end` alone is no
-/// reason to write. Whether it was written.
+/// reason to write. Whether it was written: never over a file somebody else put there.
 fn put(seen: &mut Seen, path: &Path, text: &[u8], end: &str, mode: u32) -> Result<bool> {
+    if !writable(path) {
+        return Ok(false);
+    }
     let mut h = DefaultHasher::new();
     text.hash(&mut h);
     let hash = h.finish();
@@ -962,7 +972,7 @@ fn put(seen: &mut Seen, path: &Path, text: &[u8], end: &str, mode: u32) -> Resul
 
 /// `put` for a file no pass compares: written when it is not already this.
 fn replace_if(path: &Path, text: &[u8]) -> Result<()> {
-    if read(path, text.len() as u64 + 1).ok().as_deref() != Some(text) {
+    if writable(path) && read(path, text.len() as u64 + 1).ok().as_deref() != Some(text) {
         replace(path, text, 0o600)?;
     }
     Ok(())
@@ -980,13 +990,31 @@ fn temporary(dir: &Path) -> PathBuf {
     ))
 }
 
-/// Write a file whole, beside its place, and move it in. Never through a symlink.
+/// Whose a file is that we made: what `owner` says of it.
+pub(super) const FILE: &str = "file";
+
+/// Whether we may write or remove `path`: nothing is there, the file we made, or a symlink, which
+/// holds nobody's data and is replaced, never followed.
+pub(super) fn writable(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        || path.symlink_metadata().is_ok_and(|m| m.is_symlink())
+        || owner(path).as_deref() == Some(FILE)
+}
+
+/// Write a file whole, beside its place, and move it in. Never through a symlink, and never over
+/// a file we did not make.
+// ponytail: checked, then renamed over: a replacement made in between is lost.
 pub(super) fn replace(path: &Path, text: &[u8], mode: u32) -> Result<Stat> {
+    if !writable(path) {
+        bail!("{} is not a file cones made: left alone", path.display());
+    }
     let new = temporary(path.parent().context("no folder")?);
     let mut file = open(&new, OpenOptions::new().write(true).create_new(true))?;
     let done = file
         .write_all(text)
         .and_then(|_| file.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|_| mark(&new, FILE))
         .and_then(|_| rename(&new, path, 0));
     if let Err(e) = done {
         let _ = remove(&new, false);
@@ -1015,12 +1043,16 @@ pub(super) fn list(dir: &Path) -> Vec<(PathBuf, Metadata)> {
 // The calls below refuse a path with a symlink anywhere in it: somebody may have put one where a
 // folder of ours was, and we would write, or delete, wherever it leads. macOS only, as the folder
 // is; elsewhere they fail.
-const OWNER: &CStr = c"dev.cones.folder.owner";
+#[cfg(target_os = "macos")]
+const OWNER: &std::ffi::CStr = c"dev.cones.folder.owner";
 
-fn c(path: &Path) -> io::Result<CString> {
-    Ok(CString::new(path.as_os_str().as_bytes())?)
+#[cfg(target_os = "macos")]
+fn c(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::CString::new(path.as_os_str().as_bytes())?)
 }
 
+#[cfg(target_os = "macos")]
 fn check(result: i32) -> io::Result<()> {
     match result < 0 {
         true => Err(io::Error::last_os_error()),
@@ -1033,12 +1065,16 @@ mod sys {
     pub const OPEN: i32 = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK;
     pub const RENAME: u32 = 0x10; // RENAME_NOFOLLOW_ANY
     pub const UNLINK: i32 = 0x800; // AT_SYMLINK_NOFOLLOW_ANY
+    pub const EXCL: u32 = libc::RENAME_EXCL;
+    pub const SWAP: u32 = libc::RENAME_SWAP;
 }
 #[cfg(not(target_os = "macos"))]
-#[allow(non_camel_case_types)]
 mod sys {
     pub const OPEN: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    pub const EXCL: u32 = 0;
+    pub const SWAP: u32 = 0;
 }
+pub(super) use sys::{EXCL, SWAP};
 
 pub(super) fn open(path: &Path, options: &OpenOptions) -> io::Result<File> {
     options
