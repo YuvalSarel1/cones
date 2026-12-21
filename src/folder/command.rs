@@ -112,16 +112,20 @@ fn scripts(env: &Env, root: &Path) -> Result<()> {
 
 pub fn install(env: &Env) -> Result<i32> {
     let root = root()?;
+    crate::launchd::folder_installable(env.state)?;
     scripts(env, &root)?;
     crate::launchd::install_folder(&std::env::current_exe()?, env.jobs, env.state)?;
     // Done once the service has published: until then the commands say it is not installed.
     let deadline = Instant::now() + Duration::from_secs(15);
     while !root.join("help").is_file() {
-        ensure!(
-            Instant::now() < deadline,
-            "the folder's service did not start; see {}",
-            env.state.join("folder/serve.err.log").display()
-        );
+        if Instant::now() >= deadline {
+            // Not left loaded and restarting, serving who knows what.
+            let _ = crate::launchd::uninstall_folder(env.state);
+            bail!(
+                "the folder's service did not start; see {}",
+                env.state.join("folder/serve.err.log").display()
+            );
+        }
         thread::sleep(Duration::from_millis(50));
     }
     println!("the agents folder is at {}", root.display());

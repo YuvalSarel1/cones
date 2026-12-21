@@ -552,14 +552,18 @@ pub fn render_folder(exe: &Path, jobs_path: &Path, state: &Path) -> Result<Vec<u
             .collect(),
         ),
     );
+    // launchd starts it with the account's home, which need not be the one installing: the
+    // service must find the same `~/agents` and harness homes as the scripts.
+    let mut vars = Dictionary::new();
+    let home = dirs::home_dir().context("missing home directory")?;
+    vars.insert("HOME".into(), home.to_string_lossy().to_string().into());
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        let mut vars = Dictionary::new();
         vars.insert(
             "CLAUDE_CONFIG_DIR".into(),
             dir.to_string_lossy().to_string().into(),
         );
-        d.insert("EnvironmentVariables".into(), Value::Dictionary(vars));
     }
+    d.insert("EnvironmentVariables".into(), Value::Dictionary(vars));
     d.insert(
         "WorkingDirectory".into(),
         state.to_string_lossy().to_string().into(),
@@ -647,13 +651,18 @@ fn folder_is_ours(plist: &Path, state: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn install_folder(exe: &Path, jobs_path: &Path, state: &Path) -> Result<()> {
+/// Refuse, before anything is written, a folder service that is somebody else's.
+pub fn folder_installable(state: &Path) -> Result<()> {
     real_launchd_in_a_test()?;
+    folder_is_ours(&agents_dir()?.join(format!("{FOLDER}.plist")), state)
+}
+
+pub fn install_folder(exe: &Path, jobs_path: &Path, state: &Path) -> Result<()> {
+    folder_installable(state)?;
     let bytes = render_folder(exe, jobs_path, state)?;
     crate::private_dir(&state.join("folder"))?;
     let agents = agents_dir()?;
     fs::create_dir_all(&agents)?;
-    folder_is_ours(&agents.join(format!("{FOLDER}.plist")), state)?;
     load_agent(
         &agents,
         FOLDER,

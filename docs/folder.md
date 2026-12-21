@@ -147,7 +147,8 @@ a loaded service with no plist is refused.
 included, and every taken inbox file to `STATE_DIR/folder/orphans/`, by rename, so a writer that
 still holds one keeps writing to the moved file and a reinstall delivers or launches none of it. A
 note picked up from a taken file but not yet delivered becomes unsent. A taken file is named
-`taken.SEQ.SENT.OWNER.TIME`: its first SENT bytes were picked up for session OWNER. A draft keeps
+`taken.SEQ.RANGE.OWNER.TIME`. RANGE is SENT when its first SENT bytes were handed to session OWNER,
+or SENT-END while bytes SENT to END were being handed out and may not have arrived. A draft keeps
 its folder and settings. Then it removes only the files and folders the folder made, as each one's
 mark says, never through a symlink. What is not the folder's own stays, and so does `~/agents` when
 anything is left in it. Agents and their conversations are not touched.

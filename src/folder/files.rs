@@ -18,7 +18,7 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -340,7 +340,10 @@ fn pass(
     in_flight: &HashSet<String>,
 ) -> Result<()> {
     let now = SystemTime::now();
-    fs::create_dir_all(root.join("done"))?;
+    match fs::DirBuilder::new().mode(0o700).create(root.join("done")) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+        _ => {}
+    }
     let live: HashMap<&str, &Session> = rows
         .iter()
         .filter(|r| r.harness != "claude" || super::command::live(r))

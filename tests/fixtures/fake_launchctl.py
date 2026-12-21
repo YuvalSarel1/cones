@@ -4,7 +4,8 @@ domain, which no HOME redirection contains. Agents live in `$HOME/launchd/LABEL.
 
     print gui/UID/LABEL      0 with `state = running` while its process lives, and the
                              arguments in `$HOME/launchd/LABEL.args`; 113 when not loaded
-    bootstrap gui/UID PLIST  start ProgramArguments with the plist's environment and log paths
+    bootstrap gui/UID PLIST  start ProgramArguments with the plist's environment and log paths,
+                             and HOME=$HOME/account unless the plist names one
     bootout gui/UID/LABEL    SIGTERM it and wait for it to end
 
 Every process it starts is listed in `$HOME/fixture-daemons`, which the fixture kills on drop.
@@ -57,7 +58,8 @@ if args[:1] == ["print"]:
         pass
 elif args[:1] == ["bootstrap"]:
     job = plistlib.loads(pathlib.Path(args[2]).read_bytes())
-    env = {**os.environ, **job.get("EnvironmentVariables", {})}
+    # launchd gives the account's home, which need not be the one that installed the plist.
+    env = {**os.environ, "HOME": str(HOME / "account"), **job.get("EnvironmentVariables", {})}
     env.pop("CONES_TEST_LAUNCHCTL", None)
     out = open(job.get("StandardOutPath", os.devnull), "a")
     err = open(job.get("StandardErrorPath", os.devnull), "a")

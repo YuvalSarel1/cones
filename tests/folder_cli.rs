@@ -103,7 +103,10 @@ fn install_refuses_a_folder_that_is_not_its_own() {
     assert_eq!(left, [".agentsfs", "ps"]);
     assert_eq!(f.read("ps").as_deref(), Some("theirs"));
     assert!(!f.home().join("Library/LaunchAgents").exists());
-    assert!(!f.home().join("launchd").exists(), "launchd was called");
+    assert!(
+        !f.home().join("launchd/local.cones-folder.pid").exists(),
+        "a service was loaded"
+    );
 }
 
 #[test]
@@ -694,6 +697,37 @@ fn reinstall_launches_nothing_written_to_a_draft_after_uninstall() {
 }
 
 #[test]
+fn the_service_serves_the_home_that_installed_it() {
+    let f = Folder::new();
+    assert!(folder(&f, &["install"]).status.success());
+    assert!(!f.home().join("account/agents").exists());
+    let mode = |p: &str| {
+        fs::metadata(f.agents().join(p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("done"), 0o700);
+}
+
+#[test]
+fn an_install_whose_service_never_starts_is_taken_back() {
+    use fs2::FileExt;
+    let f = Folder::new();
+    fs::create_dir_all(f.state().join("folder")).unwrap();
+    let held = fs::File::create(f.state().join("folder/serve.lock")).unwrap();
+    held.lock_exclusive().unwrap();
+    refused(&folder(&f, &["install"]), 1, "did not start");
+    assert!(
+        !f.home()
+            .join("Library/LaunchAgents/local.cones-folder.plist")
+            .exists()
+    );
+    assert!(!f.home().join("launchd/local.cones-folder.pid").exists());
+}
+
+#[test]
 fn files_put_in_place_of_cones_own_stay() {
     let mut f = up();
     let n = ready(&f, "say ready");
@@ -745,6 +779,7 @@ fn a_service_that_is_not_the_folders() {
             assert_eq!(fs::read_to_string(&plist).unwrap(), theirs, "{task}");
         }
     }
+    assert!(!f.agents().exists(), "a refused install writes nothing");
     assert!(
         !f.home()
             .join("launchd")
