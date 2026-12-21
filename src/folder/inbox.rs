@@ -185,11 +185,14 @@ pub fn taken(root: &Path, state: &Path) -> Result<Vec<Pickup>> {
         if !inbox.is_ok_and(|m| m.is_file() && m.len() > 0) {
             continue;
         }
-        if let Some(name) = draft_name(&who)
-            && launch(&state, &who)?.is_none()
-            && files::draft(&root, name).is_err()
-        {
-            continue;
+        if let Some(name) = draft_name(&who) {
+            match launch(&state, &who)? {
+                // Launching, or may have launched: later text waits in the inbox, visible,
+                // until the launch names its agent.
+                Some(l) if l.session.is_none() => continue,
+                None if files::draft(&root, name).is_err() => continue,
+                _ => {}
+            }
         }
         if let Err(e) = take(&dir, &state, &who, true) {
             eprintln!("{}: {e}", dir.display());

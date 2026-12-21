@@ -391,6 +391,29 @@ pub(super) fn recorded(state: &Path, session: &str, key: &str) -> Result<bool> {
     Ok(load(&dir)?.iter().any(|r| r.pickup.as_deref() == Some(key)))
 }
 
+/// The folder was uninstalled with the inbox file `seq` taken: a pickup from it still queued is
+/// never delivered, also by a later service. Its bytes are in the folder's orphans.
+pub(super) fn orphaned(state: &Path, session: &str, seq: &str) -> Result<()> {
+    let dir = directory(state, session)?;
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let _lock = lock(&dir)?;
+    for mut record in load(&dir)? {
+        let ours = record
+            .pickup
+            .as_deref()
+            .is_some_and(|k| k.split_once('.').is_some_and(|(s, _)| s == seq));
+        if ours && record.note.phase == Phase::Queued {
+            record.note.phase = Phase::Unsent {
+                why: "the folder was uninstalled before delivery".into(),
+            };
+            save(&dir, &record)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn pending(state: &Path, session: &str, from: &Sender) -> Result<Option<Record>> {
     Ok(load(&directory(state, session)?)?
         .into_iter()

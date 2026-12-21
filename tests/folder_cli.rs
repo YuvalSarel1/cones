@@ -666,6 +666,34 @@ fn reinstall_delivers_nothing_written_after_uninstall() {
 }
 
 #[test]
+fn reinstall_launches_nothing_written_to_a_draft_after_uninstall() {
+    let f = Folder::new();
+    assert!(folder(&f, &["install"]).status.success());
+    let dir = f.agents().join("review");
+    fs::create_dir(&dir).unwrap();
+    wait_until("the draft's inbox", || f.read("review/status").is_some());
+    fs::write(dir.join("folder"), f.work.to_str().unwrap()).unwrap();
+    let mut writer = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("inbox"))
+        .unwrap();
+    let out = folder(&f, &["uninstall"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    writer.write_all(b"say late\n").unwrap();
+    drop(writer);
+    assert_eq!(
+        fs::read_to_string(dir.join("folder")).unwrap(),
+        f.work.to_str().unwrap(),
+        "the draft keeps its settings"
+    );
+    assert!(folder(&f, &["install"]).status.success());
+    fs::create_dir(f.agents().join("other")).unwrap();
+    wait_until("a pass after it", || f.read("other/status").is_some());
+    assert!(f.received().is_empty(), "{:?}", f.received());
+    assert!(orphaned(&f).contains("say late"));
+}
+
+#[test]
 fn files_put_in_place_of_cones_own_stay() {
     let mut f = up();
     let n = ready(&f, "say ready");
@@ -705,10 +733,17 @@ fn a_service_that_is_not_the_folders() {
     let theirs = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
         <key>Label</key><string>local.cones-folder</string><key>ProgramArguments</key>\
         <array><string>/bin/echo</string></array></dict></plist>\n";
-    fs::write(&plist, theirs).unwrap();
-    for task in ["install", "uninstall"] {
-        refused(&folder(&f, &[task]), 1, "did not install");
-        assert_eq!(fs::read_to_string(&plist).unwrap(), theirs, "{task}");
+    // Ending in `folder serve` does not make it cones' either.
+    let suffix = theirs.replace(
+        "<string>/bin/echo</string>",
+        "<string>/bin/echo</string><string>folder</string><string>serve</string>",
+    );
+    for theirs in [theirs, &suffix] {
+        fs::write(&plist, theirs).unwrap();
+        for task in ["install", "uninstall"] {
+            refused(&folder(&f, &[task]), 1, "did not install");
+            assert_eq!(fs::read_to_string(&plist).unwrap(), theirs, "{task}");
+        }
     }
     assert!(
         !f.home()
@@ -733,4 +768,16 @@ fn a_service_that_is_not_the_folders() {
     assert!(!plist.exists());
     job.kill().unwrap();
     job.wait().unwrap();
+    fs::remove_file(f.home().join("launchd/local.cones-folder.pid")).unwrap();
+
+    // The folder's own plist, while launchd runs another program under its label.
+    assert!(folder(&f, &["install"]).status.success());
+    let ours = fs::read_to_string(&plist).unwrap();
+    let loaded = f.home().join("launchd/local.cones-folder.args");
+    fs::write(&loaded, r#"["/bin/sleep", "60"]"#).unwrap();
+    for task in ["install", "uninstall"] {
+        refused(&folder(&f, &[task]), 1, "did not install");
+        assert_eq!(fs::read_to_string(&plist).unwrap(), ours, "{task}");
+        assert!(f.home().join("launchd/local.cones-folder.pid").exists());
+    }
 }

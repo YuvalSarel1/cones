@@ -592,10 +592,38 @@ fn real_launchd_in_a_test() -> Result<()> {
     Ok(())
 }
 
-/// Refuse a folder label that is somebody else's: a plist there must be the folder's, and a
-/// loaded service with no plist cannot be told apart from another job's.
-fn folder_is_ours(plist: &Path) -> Result<()> {
-    let ours = match Value::from_file(plist) {
+/// Whether `args` run this cones' `folder serve`: a cones binary on the folder's state directory.
+fn serves_this_folder(args: &[&str], state: &Path) -> bool {
+    let state = state.to_string_lossy();
+    matches!(args, [exe, "--jobs", _, "--state-dir", s, "folder", "serve"]
+        if *s == state && Path::new(exe).file_name().is_some_and(|n| n == "cones"))
+}
+
+/// The program arguments launchd has loaded for `label`, from `launchctl print`.
+fn loaded_arguments(label: &str) -> Result<Option<Vec<String>>> {
+    let out = Command::new(launchctl_program())
+        .args(["print", &format!("{}/{}", domain(), label)])
+        .output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text
+        .lines()
+        .skip_while(|l| l.trim() != "arguments = {")
+        .skip(1);
+    let args = lines
+        .by_ref()
+        .take_while(|l| l.trim() != "}")
+        .map(|l| l.trim_start_matches('\t').to_owned())
+        .collect();
+    Ok(Some(args))
+}
+
+/// Refuse a folder label that is somebody else's: the plist there and the service launchd has
+/// loaded must each run this cones' `folder serve`, or be absent.
+fn folder_is_ours(plist: &Path, state: &Path) -> Result<()> {
+    let installed = match Value::from_file(plist) {
         Ok(job) => job.as_dictionary().is_some_and(|d| {
             let args = d.get("ProgramArguments").and_then(Value::as_array);
             let args: Vec<_> = args
@@ -604,13 +632,15 @@ fn folder_is_ours(plist: &Path) -> Result<()> {
                 .filter_map(Value::as_string)
                 .collect();
             d.get("Label").and_then(Value::as_string) == Some(FOLDER)
-                && args.ends_with(&["folder", "serve"])
+                && serves_this_folder(&args, state)
         }),
-        Err(_) if plist.symlink_metadata().is_err() => !loaded(FOLDER)?,
-        Err(_) => false,
+        Err(_) => plist.symlink_metadata().is_err(),
     };
+    let running = loaded_arguments(FOLDER)?.is_none_or(|args| {
+        serves_this_folder(&args.iter().map(String::as_str).collect::<Vec<_>>(), state)
+    });
     ensure!(
-        ours,
+        installed && running,
         "{FOLDER} is a service cones' folder did not install; see {}",
         plist.display()
     );
@@ -623,7 +653,7 @@ pub fn install_folder(exe: &Path, jobs_path: &Path, state: &Path) -> Result<()> 
     crate::private_dir(&state.join("folder"))?;
     let agents = agents_dir()?;
     fs::create_dir_all(&agents)?;
-    folder_is_ours(&agents.join(format!("{FOLDER}.plist")))?;
+    folder_is_ours(&agents.join(format!("{FOLDER}.plist")), state)?;
     load_agent(
         &agents,
         FOLDER,
@@ -633,10 +663,10 @@ pub fn install_folder(exe: &Path, jobs_path: &Path, state: &Path) -> Result<()> 
 }
 
 /// Boot the folder's service out and remove its plist; nothing when it is not installed.
-pub fn uninstall_folder() -> Result<()> {
+pub fn uninstall_folder(state: &Path) -> Result<()> {
     real_launchd_in_a_test()?;
     let plist = agents_dir()?.join(format!("{FOLDER}.plist"));
-    folder_is_ours(&plist)?;
+    folder_is_ours(&plist, state)?;
     if loaded(FOLDER)? {
         launchctl(&["bootout", &format!("{}/{FOLDER}", domain())])?;
     }

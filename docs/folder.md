@@ -138,13 +138,16 @@ State lives in `STATE_DIR/folder/`: `agents.json` maps numbers to sessions, `not
 notes, `taken/` holds inbox files still held open by a writer, `orphans/` holds inbox notes that
 were unread at uninstall.
 
-Install and uninstall refuse a `local.cones-folder` LaunchAgent that is not the folder's own: a
-plist with another label or program, or a loaded service with no plist.
+Install and uninstall refuse a `local.cones-folder` LaunchAgent that is not the folder's own. Both
+the plist and the service launchd has loaded must run a `cones` binary's `folder serve` on this
+`STATE_DIR`; a plist with another label or program, a loaded service running another program, or
+a loaded service with no plist is refused.
 
-`cones folder uninstall` boots the service out and moves every `inbox`, `inbox.unsent` and taken
-inbox file to `STATE_DIR/folder/orphans/`, by rename, so a writer that still holds one keeps
-writing to the moved file and a reinstall delivers none of it. A taken file is named
-`taken.SEQ.SENT.OWNER.TIME`: its first SENT bytes were picked up for session OWNER. Then it
-removes only the files and folders the folder made, as each one's mark says, never through a
-symlink. What is not the folder's own stays, and so does `~/agents` when anything is left in it.
-Agents and their conversations are not touched.
+`cones folder uninstall` boots the service out and moves every `inbox` and `inbox.unsent`, drafts'
+included, and every taken inbox file to `STATE_DIR/folder/orphans/`, by rename, so a writer that
+still holds one keeps writing to the moved file and a reinstall delivers or launches none of it. A
+note picked up from a taken file but not yet delivered becomes unsent. A taken file is named
+`taken.SEQ.SENT.OWNER.TIME`: its first SENT bytes were picked up for session OWNER. A draft keeps
+its folder and settings. Then it removes only the files and folders the folder made, as each one's
+mark says, never through a symlink. What is not the folder's own stays, and so does `~/agents` when
+anything is left in it. Agents and their conversations are not touched.

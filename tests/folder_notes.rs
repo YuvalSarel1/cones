@@ -453,6 +453,65 @@ fn interrupted_draft_launch_is_not_repeated() {
     });
     assert_eq!(f.received().len(), 1);
     assert_eq!(f.received()[0].text, "say once");
+    // What comes after stays in the inbox, not hidden in a launch nobody can settle.
+    append(&f, "review", "say twice\n");
+    fs::create_dir(f.agents().join("other")).unwrap();
+    wait_until("a pass after it", || f.read("other/status").is_some());
+    assert_eq!(f.read("review/inbox").as_deref(), Some("say twice\n"));
+    assert_eq!(f.read("review/inbox.unsent").as_deref(), Some("say once\n"));
+    assert_eq!(f.received().len(), 1);
+}
+
+#[test]
+fn a_launched_draft_keeps_a_status_put_in_place_of_its_own() {
+    let mut f = Folder::serving();
+    let dir = f.agents().join("review");
+    fs::create_dir(&dir).unwrap();
+    wait_until("draft", || f.read("review/status").is_some());
+    f.stop_serve();
+    fs::remove_file(dir.join("status")).unwrap();
+    fs::write(dir.join("status"), "mine").unwrap();
+    fs::write(dir.join("folder"), f.work.to_str().unwrap()).unwrap();
+    append(&f, "review", "say hi\n");
+    f.start_serve();
+    wait_until("the launch and its settings retired", || {
+        f.received().len() == 1 && !dir.join("folder").exists()
+    });
+    assert_eq!(f.read("review/status").as_deref(), Some("mine"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn uninstall_retires_a_queued_pickup() {
+    let mut f = Folder::serving();
+    let (id, n) = ready(&f);
+    f.stop_serve();
+    append(&f, &n, "say queued\n");
+    kill_at(&f, "queued");
+    assert_eq!(
+        journal(&f, &id).last().map(|n| n.phase.clone()),
+        Some(Phase::Queued)
+    );
+    let launchctl = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake_launchctl.py"
+    );
+    let out = f
+        .command(&["folder", "uninstall"])
+        .env("CONES_TEST_LAUNCHCTL", launchctl)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    f.start_serve();
+    wait_until("its text unsent again", || {
+        f.read(&format!("{n}/inbox.unsent")).as_deref() == Some("say queued\n")
+    });
+    assert!(received(&f, &id).is_empty(), "{:?}", received(&f, &id));
+    let orphans = fs::read_dir(f.state().join("folder/orphans")).unwrap();
+    let kept: String = orphans
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(kept.contains("say queued"), "{kept:?}");
 }
 
 #[test]

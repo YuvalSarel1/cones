@@ -2,13 +2,15 @@
 """launchctl for tests, named by CONES_TEST_LAUNCHCTL: the real one addresses the user's own
 domain, which no HOME redirection contains. Agents live in `$HOME/launchd/LABEL.pid`.
 
-    print gui/UID/LABEL      0 with `state = running` while its process lives; 113 when not loaded
+    print gui/UID/LABEL      0 with `state = running` while its process lives, and the
+                             arguments in `$HOME/launchd/LABEL.args`; 113 when not loaded
     bootstrap gui/UID PLIST  start ProgramArguments with the plist's environment and log paths
     bootout gui/UID/LABEL    SIGTERM it and wait for it to end
 
 Every process it starts is listed in `$HOME/fixture-daemons`, which the fixture kills on drop.
 KeepAlive is not played: a test restarts the service itself.
 """
+import json
 import os
 import pathlib
 import plistlib
@@ -44,7 +46,15 @@ if args[:1] == ["print"]:
     pid = pid_of(args[1].rsplit("/", 1)[1])
     if pid is None:
         sys.exit(113)
-    print(f"state = {'running' if alive(pid) else 'not running'}")
+    print(f"\tstate = {'running' if alive(pid) else 'not running'}")
+    try:
+        argv = json.loads((AGENTS / f"{args[1].rsplit('/', 1)[1]}.args").read_text())
+        print(f"\n\tprogram = {argv[0]}\n\targuments = {{")
+        for a in argv:
+            print(f"\t\t{a}")
+        print("\t}")
+    except FileNotFoundError:
+        pass
 elif args[:1] == ["bootstrap"]:
     job = plistlib.loads(pathlib.Path(args[2]).read_bytes())
     env = {**os.environ, **job.get("EnvironmentVariables", {})}
@@ -54,6 +64,7 @@ elif args[:1] == ["bootstrap"]:
     p = subprocess.Popen(job["ProgramArguments"], env=env, cwd=job.get("WorkingDirectory", "/"),
                          stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
     (AGENTS / f"{job['Label']}.pid").write_text(str(p.pid))
+    (AGENTS / f"{job['Label']}.args").write_text(json.dumps(job["ProgramArguments"]))
     with open(HOME / "fixture-daemons", "a") as daemons:
         daemons.write(f"{p.pid}\n")
 elif args[:1] == ["bootout"]:
@@ -69,6 +80,7 @@ elif args[:1] == ["bootout"]:
     while alive(pid):
         time.sleep(0.02)
     (AGENTS / f"{label}.pid").unlink()
+    (AGENTS / f"{label}.args").unlink(missing_ok=True)
 else:
     print(f"fake launchctl: unknown {args}", file=sys.stderr)
     sys.exit(64)

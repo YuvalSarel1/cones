@@ -916,9 +916,10 @@ fn drafts(
             .symlink_metadata()
             .is_ok_and(|m| m.len() == 0);
         if empty && !super::inbox::taken_for(state, &me) {
-            for file in SETTINGS.iter().chain(&["status"]) {
+            for file in SETTINGS {
                 let _ = remove(&path.join(file), false);
             }
+            // `status` goes only when it is still ours: evacuate checks.
             evacuate(path, state, &me);
         }
         return Ok(());
@@ -1003,11 +1004,12 @@ pub(super) fn writable(path: &Path) -> bool {
 }
 
 /// Write a file whole, beside its place, and move it in. Never through a symlink, and never over
-/// a file we did not make.
-// ponytail: checked, then renamed over: a replacement made in between is lost.
+/// a file we did not make: what was there is swapped out and checked again, so a replacement
+/// made after the first check goes back in place.
 pub(super) fn replace(path: &Path, text: &[u8], mode: u32) -> Result<Stat> {
+    let refused = || anyhow::anyhow!("{} is not a file cones made: left alone", path.display());
     if !writable(path) {
-        bail!("{} is not a file cones made: left alone", path.display());
+        return Err(refused());
     }
     let new = temporary(path.parent().context("no folder")?);
     let mut file = open(&new, OpenOptions::new().write(true).create_new(true))?;
@@ -1015,10 +1017,26 @@ pub(super) fn replace(path: &Path, text: &[u8], mode: u32) -> Result<Stat> {
         .write_all(text)
         .and_then(|_| file.set_permissions(fs::Permissions::from_mode(mode)))
         .and_then(|_| mark(&new, FILE))
-        .and_then(|_| rename(&new, path, 0));
-    if let Err(e) = done {
-        let _ = remove(&new, false);
-        return Err(e).with_context(|| path.display().to_string());
+        .and_then(|_| match rename(&new, path, SWAP) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                rename(&new, path, EXCL).map(|_| false)
+            }
+            other => other.map(|_| true),
+        });
+    let swapped = match done {
+        Ok(swapped) => swapped,
+        Err(e) => {
+            let _ = remove(&new, false);
+            return Err(e).with_context(|| path.display().to_string());
+        }
+    };
+    if swapped {
+        if !writable(&new) {
+            rename(&new, path, SWAP).with_context(|| path.display().to_string())?;
+            let _ = remove(&new, false);
+            return Err(refused());
+        }
+        remove(&new, false).with_context(|| path.display().to_string())?;
     }
     Ok(stat_of(&file.metadata()?))
 }

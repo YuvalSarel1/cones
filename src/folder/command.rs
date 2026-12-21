@@ -136,7 +136,7 @@ fn drop_ours(path: &Path) {
 }
 
 pub fn uninstall(env: &Env) -> Result<i32> {
-    crate::launchd::uninstall_folder()?;
+    crate::launchd::uninstall_folder(env.state)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while served(env.state)? {
         ensure!(
@@ -180,11 +180,22 @@ pub fn uninstall(env: &Env) -> Result<i32> {
             }
             continue;
         }
-        // A draft is the user's folder, and keeps what they wrote in it.
-        if !meta.is_dir() || who.is_none_or(|w| w == "link" || w.starts_with('=')) {
+        if !meta.is_dir() || who.as_deref().is_none_or(|w| w == "link") {
             continue;
         }
         let number = dir.file_name().unwrap_or_default().to_string_lossy();
+        // A draft is the user's folder and keeps their settings, but its inbox moves too: a
+        // writer may hold it open, and a reinstall must not launch what they wrote after.
+        if who.as_deref().is_some_and(|w| w.starts_with('=')) {
+            for name in ["inbox", "inbox.unsent"] {
+                let path = dir.join(name);
+                if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    orphan(&path, format!("{number}.{name}"))?;
+                }
+            }
+            drop_ours(&dir.join("status"));
+            continue;
+        }
         for name in FILES {
             let path = dir.join(name);
             // Every inbox moves, empty too: a writer may still hold it open.
@@ -200,9 +211,16 @@ pub fn uninstall(env: &Env) -> Result<i32> {
     }
     // Notes taken from inboxes and not all handed out yet: a reinstall must not deliver them
     // late. The name keeps how many bytes were.
+    // A pickup the ledger queued but never delivered goes with its bytes.
     for (path, meta) in files::list(&state.join("folder/taken")) {
         if meta.is_file() {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let mut part = name.splitn(3, '.');
+            if let (Some(seq), Some(_), Some(owner)) = (part.next(), part.next(), part.next())
+                && !owner.starts_with('=')
+            {
+                notes::orphaned(&state, owner, seq)?;
+            }
             orphan(&path, format!("taken.{name}"))?;
         }
     }
