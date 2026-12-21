@@ -19,8 +19,11 @@ fn ready(f: &Folder) -> (String, String) {
         .unwrap()
         .trim()
         .to_string();
-    wait_until("the agent's inbox", || {
-        f.read(&format!("{pid}/inbox")).is_some()
+    // A crash test can kill the publisher between creating the inbox and
+    // committing its number. Start at a completed publication.
+    wait_until("the agent's published inbox", || {
+        cones::folder::files::load(&f.state()).unwrap().number(&id) == Some(pid.parse().unwrap())
+            && f.read(&format!("{pid}/inbox")).is_some()
     });
     (id, pid)
 }
@@ -156,9 +159,10 @@ fn notes_through_crashes() {
         }
         f.start_serve();
         let failed = matches!(point, "delivering" | "unsent");
-        wait_until(point, || {
+        let start = Instant::now();
+        loop {
             let notes = journal(&f, &id);
-            notes.len() == 1
+            if notes.len() == 1
                 && if failed {
                     matches!(notes[0].phase, Phase::Unsent { .. })
                         && f.read(&format!("{n}/inbox.unsent")).as_deref() == Some("say again\n")
@@ -166,7 +170,18 @@ fn notes_through_crashes() {
                     matches!(notes[0].phase, Phase::Sent { .. })
                         && f.last_answer(&id).as_deref() == Some("again")
                 }
-        });
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{point}: {notes:?}, unsent {:?}, status {:?}, stderr {:?}",
+                f.read(&format!("{n}/inbox.unsent")),
+                f.read(&format!("{n}/status")),
+                fs::read_to_string(f.home().join("serve.err"))
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
         f.stop_serve();
         append(&f, &n, "say barrier\n");
         f.start_serve();
@@ -388,4 +403,229 @@ fn a_note_that_is_never_read() {
             .all(|r| matches!(r.phase, Phase::Unsent { .. }))
     );
     assert!(!fs::read_to_string(path).unwrap().contains("say unread"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn replay_after_stop_does_not_wake_the_agent() {
+    let mut f = Folder::serving();
+    let (id, n) = ready(&f);
+    f.stop_serve();
+    append(&f, &n, "say once\n");
+    kill_at(&f, "sent");
+    wait_until("the first delivery", || {
+        f.last_answer(&id).as_deref() == Some("once")
+    });
+    assert!(f.cones(&["folder", "stop", &n]).status.success());
+    f.start_serve();
+    wait_until("retirement of the saved pickup", || {
+        fs::read_dir(f.state().join("folder/taken"))
+            .unwrap()
+            .next()
+            .is_none()
+    });
+    assert_eq!(journal(&f, &id).len(), 1);
+    assert_eq!(received(&f, &id), ["say once"]);
+    assert_eq!(
+        fs::read_to_string(f.home().join("fixture-daemons"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(f.read(&format!("done/{n}/inbox")).is_some());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn interrupted_draft_launch_is_not_repeated() {
+    let mut f = Folder::serving();
+    fs::create_dir(f.agents().join("review")).unwrap();
+    wait_until("draft", || f.read("review/inbox").is_some());
+    f.stop_serve();
+    append(&f, "review", "say once\n");
+    kill_at(&f, "draft-started");
+    f.start_serve();
+    wait_until("ambiguous launch", || {
+        f.read("review/status")
+            .is_some_and(|s| s.contains("may have started"))
+            && f.read("review/inbox.unsent").as_deref() == Some("say once\n")
+    });
+    assert_eq!(f.received().len(), 1);
+    assert_eq!(f.received()[0].text, "say once");
+}
+
+#[test]
+fn late_draft_append_stays_with_the_first_session() {
+    let mut f = Folder::serving();
+    let dir = f.agents().join("review");
+    fs::create_dir(&dir).unwrap();
+    wait_until("draft", || f.read("review/inbox").is_some());
+    fs::write(dir.join("folder"), f.work.to_str().unwrap()).unwrap();
+    let mut held = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("inbox"))
+        .unwrap();
+    writeln!(held, "say first").unwrap();
+    let started = Instant::now();
+    while !dir.is_symlink() {
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "draft failed to launch: {:?}, {:?}, {:?}",
+            f.read("review/status"),
+            f.received(),
+            fs::read_to_string(f.home().join("serve.err"))
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let id = f.received()[0].session.clone();
+    let n = fs::read_link(&dir).unwrap();
+    wait_until("the named agent's number", || {
+        cones::folder::files::load(&f.state()).unwrap().number(&id)
+            == Some(n.to_str().unwrap().parse().unwrap())
+    });
+    f.stop_serve();
+    assert!(
+        f.cones(&["folder", "stop", n.to_str().unwrap()])
+            .status
+            .success()
+    );
+    writeln!(held, "say late").unwrap();
+    drop(held);
+    f.start_serve();
+    let started = Instant::now();
+    while f.received().len() < 2 {
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "late append failed: {:?}, {:?}, {:?}, {:?}",
+            journal(&f, &id),
+            f.read("review/status"),
+            fs::read_to_string(f.home().join("serve.err")),
+            fs::read_dir(f.state().join("folder/taken"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(received(&f, &id), ["say late"]);
+    assert_eq!(f.received().len(), 2);
+}
+
+#[test]
+fn opencode_report_without_transcript_uses_the_native_database() {
+    use fs2::FileExt;
+    use serde_json::{Value, json};
+    let mut f = Folder::serving();
+    f.stop_serve();
+    let jobs = f.home().join("jobs.yaml");
+    fs::write(
+        &jobs,
+        fs::read_to_string(&jobs)
+            .unwrap()
+            .replace("opencode_enabled: false", "opencode_enabled: true"),
+    )
+    .unwrap();
+    let hosts = f.state().join("terminals");
+    let inbox = hosts.join("notes");
+    fs::create_dir_all(&inbox).unwrap();
+    let id = uuid::Uuid::new_v4();
+    let lock = fs::File::create(hosts.join(format!("{id}.lock"))).unwrap();
+    lock.lock_exclusive().unwrap();
+    fs::write(hosts.join(format!("{id}.json")), json!({
+        "id":id.to_string(), "socket":hosts.join("unused"), "what":"opencode", "notes":inbox,
+        "session":{"harness":"opencode","session_id":"opencode-99999", "native_id":"ses_test","cwd":f.work,"state":"idle"}
+    }).to_string()).unwrap();
+    let data = f.home().join("data");
+    fs::create_dir_all(data.join("opencode")).unwrap();
+    let db = data.join("opencode/opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE session(id, directory);
+        CREATE TABLE message(id, session_id, time_created, data);
+        CREATE TABLE part(id, message_id, session_id, data);
+        INSERT INTO message VALUES(1,'ses_test',1,'{"role":"user"}');
+        INSERT INTO part VALUES(1,1,'ses_test','{"type":"text","text":"same"}');"#,
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session VALUES('ses_test',?)",
+        [f.work.to_str().unwrap()],
+    )
+    .unwrap();
+    let child = f
+        .command(&["folder", "send", "opencode-99999", "same"])
+        .env("XDG_DATA_HOME", &data)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pending = || {
+        fs::read_dir(&inbox)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|s| s == "json"))
+    };
+    wait_until("reporter pickup", || pending().is_some());
+    let file = pending().unwrap();
+    let body: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(body["text"], "same");
+    fs::remove_file(&file).unwrap();
+    conn.execute_batch(
+        r#"INSERT INTO message VALUES(2,'ses_test',2,'{"role":"user"}');
+        INSERT INTO part VALUES(2,2,'ses_test','{"type":"text","text":"same"}');"#,
+    )
+    .unwrap();
+    fs::write(file.with_extension("tmp"), "{}").unwrap();
+    fs::rename(file.with_extension("tmp"), file.with_extension("done")).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let record = f.state().join("folder/notes/opencode-99999/1.json");
+    let read = || serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(read()["phase"]["Sent"]["offset"], 1);
+    assert_eq!(read()["source"]["path"], json!(db));
+    let mut service = f.command(&["folder", "serve"]);
+    service.env("XDG_DATA_HOME", data);
+    f.start_service(service);
+    wait_until("the second message as receipt", || {
+        read()["read_through"] == 2
+    });
+    assert_eq!(
+        journal(&f, "opencode-99999")[0].phase,
+        Phase::Sent { offset: 1 }
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn incomplete_scan_keeps_a_writer_linked() {
+    let mut f = Folder::serving();
+    let (id, n) = ready(&f);
+    f.stop_serve();
+    let mut held = fs::OpenOptions::new()
+        .append(true)
+        .open(f.agents().join(&n).join("inbox"))
+        .unwrap();
+    writeln!(held, "say held").unwrap();
+    let mut service = f.command(&["folder", "serve"]);
+    service.env(
+        "CONES_TEST_UNREADABLE_WRITER",
+        std::process::id().to_string(),
+    );
+    f.start_service(service);
+    wait_until("first pickup", || {
+        f.last_answer(&id).as_deref() == Some("held")
+    });
+    append(&f, &n, "say barrier\n");
+    wait_until("another pass", || {
+        f.last_answer(&id).as_deref() == Some("barrier")
+    });
+    writeln!(held, "say late").unwrap();
+    drop(held);
+    wait_until("late append", || {
+        f.last_answer(&id).as_deref() == Some("late")
+    });
+    assert_eq!(received(&f, &id), ["say held", "say barrier", "say late"]);
 }

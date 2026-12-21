@@ -52,9 +52,8 @@ pub struct UnixSocket {
 }
 
 /// Every process of this user but this one that holds file `(device, inode)` open for writing.
-/// A process that ended meanwhile, a zombie among them, holds nothing; one this user may not
-/// inspect is passed over rather than failing the look at all the others. Uncounted: the folder
-/// asks only while a taken note waits for its writers.
+/// Exits and closed descriptors are harmless. An incomplete scan can find a writer
+/// but cannot establish that nobody writes anymore.
 pub fn writers(device: u64, inode: u64) -> io::Result<Vec<u32>> {
     imp::writers(device, inode)
 }
@@ -270,12 +269,31 @@ mod imp {
         pids.truncate(got as usize / 4);
         let me = std::process::id();
         let mut found = Vec::new();
+        let mut incomplete = false;
+        let unreadable = if cfg!(debug_assertions) {
+            std::env::var("CONES_TEST_UNREADABLE_WRITER")
+                .ok()
+                .and_then(|p| p.parse::<u32>().ok())
+        } else {
+            None
+        };
         for pid in pids.into_iter().filter_map(|p| u32::try_from(p).ok()) {
             if pid == me || pid <= 1 {
                 continue;
             }
-            // Ended since the list, a zombie (ESRCH: it has no files) or not ours to look at.
-            let Ok((pid, fds)) = fds(pid) else { continue };
+            let list = if Some(pid) == unreadable {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            } else {
+                fds(pid)
+            };
+            let (pid, fds) = match list {
+                Ok(list) => list,
+                Err(e) => {
+                    // ESRCH includes zombies, which have already closed their files.
+                    incomplete |= e.raw_os_error() != Some(libc::ESRCH);
+                    continue;
+                }
+            };
             let writes = fds.iter().any(|fd| {
                 if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
                     return false;
@@ -291,15 +309,25 @@ mod imp {
                         size,
                     )
                 };
+                if read != size {
+                    incomplete |= read > 0
+                        || !matches!(
+                            io::Error::last_os_error().raw_os_error(),
+                            Some(libc::ESRCH | libc::EBADF)
+                        );
+                    return false;
+                }
                 let stat = &info.vnode.vi_stat;
-                read == size
-                    && info.file.open_flags & FWRITE != 0
+                info.file.open_flags & FWRITE != 0
                     && stat.vst_ino == inode
                     && u64::from(stat.vst_dev) == device
             });
             if writes {
                 found.push(pid as u32);
             }
+        }
+        if found.is_empty() && incomplete {
+            return Err(io::Error::other("incomplete writer scan"));
         }
         Ok(found)
     }
@@ -327,6 +355,8 @@ mod imp {
             let bytes = i32::try_from(fds.len() * size_of::<libc::proc_fdinfo>())
                 .map_err(|_| io::Error::other("process fd list is too large"))?;
             let read = unsafe {
+                // libproc returns zero both on error and for an empty list.
+                *libc::__error() = 0;
                 libc::proc_pidinfo(
                     pid,
                     libc::PROC_PIDLISTFDS,
@@ -335,8 +365,11 @@ mod imp {
                     bytes,
                 )
             };
-            if read < 0 {
-                return Err(io::Error::last_os_error());
+            if read <= 0 {
+                let error = io::Error::last_os_error();
+                if read < 0 || error.raw_os_error() != Some(0) {
+                    return Err(error);
+                }
             }
             if read >= bytes {
                 capacity *= 2;
