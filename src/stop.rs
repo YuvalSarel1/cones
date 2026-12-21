@@ -117,6 +117,9 @@ pub fn session(state: &Path, claude: &Path, id: &str) -> Result<String> {
     let program = harness::executable(&spec.name, &harness::launch_path())
         .with_context(|| format!("{} not found on the launch PATH", spec.name))?;
     let home = harness::home_of(&session, claude);
+    // Either conversation id can find a resumed Claude job. Only the
+    // launch id in the registry addresses the job for native control.
+    let id = session.session_id.as_str();
     let short = id.get(..8).context("invalid session id")?;
     let args = harness::spec::args(
         &operation.args,

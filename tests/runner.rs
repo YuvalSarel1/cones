@@ -620,18 +620,22 @@ fn replacement_waiting_for_its_old_lease_does_not_block_another_job() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Each step has its own failure guard; a passing run moves on at the event.
+    let guard = |what: &str, since: Instant| {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "{what} within a minute"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let since = Instant::now();
     loop {
         match admission.try_lock_exclusive() {
             Ok(()) => FileExt::unlock(&admission).unwrap(),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(error) => panic!("{error}"),
         }
-        assert!(
-            Instant::now() < deadline,
-            "replacement never reached admission"
-        );
-        thread::sleep(Duration::from_millis(10));
+        guard("the replacement reached admission", since);
     }
     let mut independent = OwnedChild(
         f.command()
@@ -640,12 +644,20 @@ fn replacement_waiting_for_its_old_lease_does_not_block_another_job() {
             .spawn()
             .unwrap(),
     );
+    // The other job starts while the replacement still waits for the old lease.
+    let since = Instant::now();
+    while !ledger
+        .runs()
+        .unwrap()
+        .iter()
+        .any(|r| r.started.job.as_deref() == Some("other"))
+    {
+        guard("the unrelated job started", since);
+    }
+    assert!(replacement.try_wait().unwrap().is_none());
+    let since = Instant::now();
     while independent.try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "unrelated job blocked behind replacement"
-        );
-        thread::sleep(Duration::from_millis(10));
+        guard("the unrelated job finished", since);
     }
     assert!(independent.wait().unwrap().success());
     assert!(replacement.try_wait().unwrap().is_none());

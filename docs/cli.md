@@ -8,7 +8,7 @@ Plain `cones` opens the dashboard. `launch` starts a session in a folder; `run` 
 
 | Flag | Default | Effect |
 | --- | --- | --- |
-| `--config PATH` | `~/.cones/config.yaml` | Settings file. One per machine, like the state directory; the dashboard reads the same one from any folder. Without the flag, a `~/.cones/jobs.yaml`, the file's older name, is used where it is the only one; with both present cones refuses to start until one is removed. `--jobs` is the older spelling of the flag and still works. |
+| `--config PATH` | `~/.cones/config.yaml` | Settings file. One per machine, like the state directory; the dashboard reads the same one from any folder. Without the flag, a `~/.cones/jobs.yaml`, the file's older name, is used where it is the only one; with both present cones refuses to start until one is removed. `--jobs` is the older spelling of the flag and still works. A missing file means the built-in defaults; a file that is there and does not load refuses every command but the dashboard, so its settings are never silently replaced. |
 | `--state-dir PATH` | `~/.cones` | Relocate cones state, including stored runs and dashboard records. |
 | `--debug` | off | Append [diagnostics](#diagnostics) to the state directory. |
 | `--trace` | off | Enable debug diagnostics plus input text, commands and individual timing samples. |
@@ -43,6 +43,8 @@ Install and authenticate each CLI separately. cones searches `~/.local/bin`, `~/
 | `cones compact ID` | [Compact a session's context](#compacting-a-session) through its harness's own compaction. |
 | `cones stop ID...\|-` | [Stop sessions](#stopping-a-session) and keep their conversations. |
 | `cones rm TARGET...\|-` | Do to runs, sessions, jobs or folders what the dashboard's [`ctrl+x` twice](#removing-a-row) does. |
+| `cones folder install\|uninstall` | Write or remove [the agents folder](folder.md), `~/agents`, and the LaunchAgent that keeps it current. macOS only. |
+| `cones folder send\|wait\|start\|stop\|ask\|fork ...` | The folder's [six commands](folder.md#commands), also installed as `~/agents/send` and so on. |
 | `cones comms [--dir PATH] send\|mail\|wait ...` | [Write to the agents in a folder, read their replies and wait for one](#comms). |
 | `cones config [--check]` | Print the settings file's path, editing notes and the full [configuration reference](config.md), for you or an agent to edit the file directly. `--check` validates the file. |
 | `cones config set KEY VALUE`, `cones config unset KEY` | Set one [setting](config.md) by dotted path, such as `columns`, `highlight` or `defaults.model`, or remove it to restore the built-in. VALUE is YAML, so a list is `'[state, bypass, model]'`. Only that top-level block is rewritten; a value the file would refuse leaves it unchanged. Jobs are not settable here. |
@@ -311,7 +313,7 @@ cones run nightly-triage --prompt "summarize the failures"
 ```
 
 The task uses the current directory and the named job's policy, otherwise the first job's.
-Without a valid readable file or template job, it uses [built-in defaults](config.md#job-fields-and-defaults).
+Without a file or template job, it uses [built-in defaults](config.md#job-fields-and-defaults).
 An unknown explicit job is an error. Each task gets an `adhoc-<8 hex>` name and independent
 overlap admission.
 
@@ -675,6 +677,7 @@ These implementation commands are hidden from help and may change with their cal
 | `__install [--dry-run]` | Install schedules; dry run prints plist XML including imported credentials. |
 | `__list` | Render the session list, then the jobs view, for subprocess callers. |
 | `__worker --run-id ID` | Run the supervised worker. |
+| `folder serve` | What the agents folder's LaunchAgent runs: publish `~/agents` and deliver inbox notes until killed. See [the folder](folder.md#the-service). |
 | `__terminal-host` | Own an interactive PTY through a private local socket. Arguments/environment arrive through an anonymous pipe. |
 
 `STATE_DIR/terminals/` stores owned identities, row metadata and host locks, including detached

@@ -21,6 +21,21 @@ mod dashboard_pi;
 mod dashboard_tags;
 mod dashboard_terminal;
 mod dashboard_update;
+// The agents folder is macOS only.
+#[cfg(target_os = "macos")]
+mod folder_cli;
+#[cfg(target_os = "macos")]
+mod folder_common;
+#[cfg(target_os = "macos")]
+mod folder_files;
+#[cfg(target_os = "macos")]
+mod folder_ids;
+#[cfg(target_os = "macos")]
+mod folder_notes;
+#[cfg(target_os = "macos")]
+mod folder_send;
+#[cfg(target_os = "macos")]
+mod folder_wait;
 mod grok;
 mod history;
 mod history_api;

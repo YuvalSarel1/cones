@@ -356,6 +356,9 @@ pub fn claude_dir() -> Result<PathBuf> {
 /// Live registry sessions, oldest first. Skip malformed entries and mismatched pid/start pairs.
 pub fn sessions(claude: &Path) -> Result<Vec<Session>> {
     let mut out = Vec::new();
+    // Job records first: one read after the registry could have ended a turn of a process
+    // the registry did not list yet, and would list it without that process.
+    let jobs = jobs(claude);
     let Ok(entries) = fs::read_dir(
         claude.join(
             crate::harness::spec(crate::config::HarnessKind::Claude)
@@ -380,8 +383,7 @@ pub fn sessions(claude: &Path) -> Result<Vec<Session>> {
             .filter_map(|v| session(claude, v, &starts, true)),
     );
     let live: HashSet<&str> = out.iter().map(|s| s.session_id.as_str()).collect();
-    let settled = settled(claude, &live, true);
-    out.extend(settled);
+    out.extend(settled_from(claude, jobs, &live, true));
     if out.iter().any(|s| s.plan.as_deref() == Some(ANTHROPIC)) {
         let plan = account_plan(claude);
         for s in out
@@ -949,16 +951,33 @@ fn job_state(dir: &Path, short: Option<&str>) -> Value {
 /// `jobs/<jobId>/state.json` keeps its last report until `claude rm` removes the record;
 /// killed jobs leave no record. See docs/harness.md.
 fn settled(dir: &Path, live: &HashSet<&str>, read_transcript: bool) -> Vec<Session> {
+    settled_from(dir, jobs(dir), live, read_transcript)
+}
+
+/// Every job record, by short id.
+fn jobs(dir: &Path) -> Vec<(String, Value)> {
     let Ok(entries) = fs::read_dir(dir.join("jobs")) else {
         return Vec::new();
     };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let short = e.file_name().into_string().ok()?;
+            let job = job_state(dir, Some(&short));
+            Some((short, job))
+        })
+        .collect()
+}
+
+fn settled_from(
+    dir: &Path,
+    jobs: Vec<(String, Value)>,
+    live: &HashSet<&str>,
+    read_transcript: bool,
+) -> Vec<Session> {
     let mut out = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let short = entry.file_name();
-        let Some(short) = short.to_str() else {
-            continue;
-        };
-        let job = job_state(dir, Some(short));
+    for (short, job) in jobs {
+        let short = short.as_str();
         let Some(id) = job["sessionId"].as_str().filter(|id| valid_id(id)) else {
             continue;
         };

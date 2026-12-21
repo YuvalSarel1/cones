@@ -19,6 +19,12 @@ transcript:
           shape: string_or_blocks
           types: [text]
           labels: {image: "[image]", input_image: "[image]", document: "[document]"}
+        # 2.1.353 records a note from its cross-session inbox as a meta user record from a
+        # peer: the envelope inside Claude's own framing, and the bare note as the body.
+        - when: {/type: user, /origin/kind: peer}
+          unless: [/isSidechain]
+          path: /origin/body
+          shape: string
     assistant:
       id: /message/id
       sources:

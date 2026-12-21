@@ -429,6 +429,70 @@ enum Action {
     },
     /// Serve history search and the control commands over MCP stdio until stdin closes.
     Mcp,
+    /// The agents folder, `~/agents`: plain files for every live agent and the commands that
+    /// write to them; see docs/folder.md.
+    Folder {
+        #[command(subcommand)]
+        task: FolderTask,
+    },
+}
+
+#[derive(Subcommand)]
+enum FolderTask {
+    /// Write `~/agents` and the LaunchAgent that keeps it current.
+    Install,
+    /// Take `~/agents` and its LaunchAgent away, keeping any unread inbox.
+    Uninstall,
+    /// What the LaunchAgent runs: publish the folder and drain inboxes until stopped.
+    Serve,
+    /// One note to each agent named, `ID[,ID...]` or `all`; returns once it is delivered.
+    /// TEXT is the remaining words joined with spaces, or stdin when there are none.
+    Send {
+        to: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    /// The answer to each named agent's last note, or with no ID those the caller started.
+    Wait {
+        #[arg(short = 't', value_parser = seconds)]
+        timeout: Option<std::time::Duration>,
+        ids: Vec<String>,
+    },
+    /// Start an agent in DIR and print its number.
+    Start {
+        #[arg(short = 't')]
+        tool: Option<String>,
+        #[arg(short = 'm')]
+        model: Option<String>,
+        #[arg(short = 'n')]
+        name: Option<String>,
+        #[arg(short = 'l')]
+        limits: Vec<String>,
+        #[arg(short = 'a')]
+        allow: Vec<String>,
+        dir: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    /// End each agent named; its conversation stays.
+    Stop {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Ask a copy of the agent; the agent itself is not interrupted.
+    Ask {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    /// Copy an agent, optionally with a first note, and print the copy's number.
+    Fork {
+        #[arg(short = 'n')]
+        name: Option<String>,
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -441,6 +505,25 @@ enum IndexTask {
 }
 
 /// A positive, finite number of seconds, which may be fractional.
+/// A folder command's TEXT: its words joined with spaces, or stdin when there are none and
+/// stdin is no terminal. Never changed otherwise; empty is none.
+fn folder_text(words: Vec<String>) -> Result<Option<String>> {
+    use std::io::IsTerminal;
+    let text = if words.is_empty() && !std::io::stdin().is_terminal() {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        text
+    } else {
+        words.join(" ")
+    };
+    Ok(Some(text).filter(|t| !t.is_empty()))
+}
+
+fn folder_usage(why: &str) -> Result<i32> {
+    eprintln!("cones: {why}");
+    Ok(2)
+}
+
 fn seconds(value: &str) -> Result<std::time::Duration, String> {
     match value.parse::<f64>() {
         Ok(s) if s.is_finite() && s > 0.0 => Ok(std::time::Duration::from_secs_f64(s)),
@@ -598,8 +681,59 @@ fn execute(cli: Cli) -> Result<i32> {
             cli.trace,
         );
     };
+    // A policy the user wrote is never replaced by the built-in one: a jobs.yaml that is there
+    // and does not load refuses every command. Only a missing file means the defaults.
+    config::policy(&jobs_path)?;
     match command {
         Action::TerminalHost => unreachable!(),
+        Action::Folder { task } => {
+            use cones::folder::command;
+            // Its no-follow file calls and inbox writer check are macOS's own.
+            ensure!(cfg!(target_os = "macos"), "the agents folder needs macOS");
+            let env = command::Env {
+                state: &state,
+                claude: &claude,
+                jobs: &jobs_path,
+            };
+            match task {
+                FolderTask::Install => command::install(&env),
+                FolderTask::Uninstall => command::uninstall(&env),
+                FolderTask::Serve => command::serve(&env),
+                FolderTask::Send { to, text } => match folder_text(text)? {
+                    Some(text) => command::send(&env, &to, &text),
+                    None => folder_usage("send needs a TEXT, as words or on stdin"),
+                },
+                FolderTask::Wait { timeout, ids } => command::wait(&env, &ids, timeout),
+                FolderTask::Start {
+                    tool,
+                    model,
+                    name,
+                    limits,
+                    allow,
+                    dir,
+                    text,
+                } => command::start(
+                    &env,
+                    command::Start {
+                        tool: tool.as_deref(),
+                        model: model.as_deref(),
+                        name: name.as_deref(),
+                        limits: &limits,
+                        allow: &allow,
+                        dir: &cones::expand_path(&dir, &cwd)?,
+                        text: folder_text(text)?.as_deref(),
+                    },
+                ),
+                FolderTask::Stop { ids } => command::stop(&env, &ids),
+                FolderTask::Ask { id, text } => match folder_text(text)? {
+                    Some(text) => command::ask(&env, &id, &text),
+                    None => folder_usage("ask needs a TEXT, as words or on stdin"),
+                },
+                FolderTask::Fork { name, id, text } => {
+                    command::fork(&env, name.as_deref(), &id, folder_text(text)?.as_deref())
+                }
+            }
+        }
         Action::Install { dry_run } => {
             launchd::install(
                 &config::read_jobs(&jobs_path)?,

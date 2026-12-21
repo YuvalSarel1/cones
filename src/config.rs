@@ -1263,6 +1263,23 @@ pub fn defaults(path: &Path) -> Policy {
     parse(path).map(|d| d.defaults).unwrap_or_default()
 }
 
+/// The defaults a launch honors. Only a missing file means the built-in policy; one that is
+/// there and does not load is an error, since its settings would be lost.
+pub fn policy(path: &Path) -> Result<Policy> {
+    if path.try_exists().unwrap_or(true) {
+        Ok(parse(path)
+            .with_context(|| {
+                format!(
+                    "{} cannot be read, so cones would ignore its settings; fix it or move it away",
+                    path.display()
+                )
+            })?
+            .defaults)
+    } else {
+        Ok(Policy::default())
+    }
+}
+
 /// Why the file will not load, for a reader that falls back to the built-in policy.
 pub fn readable(path: &Path) -> Result<()> {
     parse(path).map(drop)

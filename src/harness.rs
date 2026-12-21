@@ -2,6 +2,10 @@ pub mod spec;
 pub use spec::{by_name, known, launchable, spec};
 
 use crate::config::{HarnessKind, Policy, ResolvedJob};
+use crate::folder::{
+    Delivery::{self, NotSent, Unclear},
+    Sender,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -907,8 +911,7 @@ pub fn home_of(session: &crate::fleet::Session, claude: &Path) -> PathBuf {
 /// A harness with no `message` operation cannot be written to from here and says so. Faking it
 /// by typing into the session's terminal would put words in the owner's input line, which is
 /// not a message from a peer and is not cones' to do.
-/// `sender` is the listed session the note comes from, when cones could place it. Returns what
-/// the sender should be told beyond the delivery itself, empty when there is nothing.
+/// `sender` is the listed session the note comes from, when cones could place it.
 pub fn message(
     session: &crate::fleet::Session,
     home: &Path,
@@ -916,58 +919,147 @@ pub fn message(
     text: &str,
     sender: Option<&crate::fleet::Session>,
 ) -> Result<String> {
-    let spec = by_name(&session.harness).context("unknown session harness")?;
-    let operation = spec.operations.message.as_ref().with_context(|| {
-        format!(
-            "{} has no message operation, so a note cannot reach it",
-            spec.name
-        )
-    })?;
-    let template = match operation {
-        spec::Message::PeerInbox { peer_inbox } => {
-            return peer_inbox_send(
-                session,
-                home,
-                &envelope(text, sender),
-                &peer_inbox.protocols,
+    message_from(session, home, state, text, Origin::Plain(sender)).map_err(delivery_error)
+}
+
+pub(crate) enum Origin<'a> {
+    Plain(Option<&'a crate::fleet::Session>),
+    Folder(&'a Sender),
+}
+
+fn delivery_error(error: Delivery) -> anyhow::Error {
+    match error {
+        NotSent(e) | Unclear(e) => e,
+    }
+}
+
+pub(crate) fn message_from(
+    session: &crate::fleet::Session,
+    home: &Path,
+    state: &Path,
+    text: &str,
+    sender: Origin<'_>,
+) -> Result<String, Delivery> {
+    use std::io::Write;
+    let spec = by_name(&session.harness)
+        .context("unknown session harness")
+        .map_err(NotSent)?;
+    let operation = spec
+        .operations
+        .message
+        .as_ref()
+        .with_context(|| {
+            format!(
+                "{} has no message operation, so a note cannot reach it",
+                spec.name
             )
-            .map(|()| String::new());
+        })
+        .map_err(NotSent)?;
+    match operation {
+        spec::Message::PeerInbox { peer_inbox } => {
+            let body = envelope(text, sender).map_err(NotSent)?;
+            let (mut stream, frames) =
+                open_peer_inbox(session, home, &body, &peer_inbox.protocols).map_err(NotSent)?;
+            // A failed write_all can have written a prefix. Only the first write can
+            // establish that no bytes left.
+            let n = stream
+                .write(frames.as_bytes())
+                .context("writing to Claude's inbox")
+                .map_err(NotSent)?;
+            if n == 0 {
+                return Err(NotSent(anyhow::anyhow!(
+                    "Claude's inbox closed before the note"
+                )));
+            }
+            stream
+                .write_all(&frames.as_bytes()[n..])
+                .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
+                .context("finishing the note to Claude")
+                .map_err(Unclear)
+                .map(|()| String::new())
         }
         spec::Message::Reporter { .. } => {
-            return reporter_send(
-                session,
-                state,
-                serde_json::json!({"text": text}),
-                std::time::Duration::ZERO,
-            )
-            .map(|_| String::new());
+            let mut body = serde_json::json!({"text": text});
+            if matches!(sender, Origin::Folder(_)) && session.pid.is_some() {
+                let native = session
+                    .native_id
+                    .as_ref()
+                    .context("the client has not identified a conversation")
+                    .map_err(NotSent)?;
+                body["session"] = serde_json::json!(native);
+            }
+            reporter_send(session, state, body, std::time::Duration::ZERO).map(|()| String::new())
         }
-        spec::Message::Unavailable { unavailable } => {
-            bail!("a note cannot reach {}: {unavailable}", spec.name)
-        }
+        spec::Message::Unavailable { unavailable } => Err(NotSent(anyhow::anyhow!(
+            "a note cannot reach {}: {unavailable}",
+            spec.name
+        ))),
         spec::Message::Command(operation) => {
-            if let Some(probe) = &operation.probe {
-                probe_harness(spec.kind, probe)?;
+            // A busy Codex thread takes the note into its running turn, as its TUI does when the
+            // owner types mid-turn; only an idle thread or a turn that refuses it is queued.
+            let mut notice = String::new();
+            if spec.kind == HarnessKind::Codex {
+                use crate::codex::control::{Steer, steer};
+                // ponytail: an unreachable daemon falls back to the queue, which reports its own failure
+                match steer(home, &session.session_id, text).unwrap_or(Steer::Idle) {
+                    Steer::Steered => return Ok(notice),
+                    Steer::Idle => {}
+                    Steer::Refused(reason) => {
+                        notice = format!(
+                            "queued: the running turn did not take the note ({reason}), \
+                             so it runs when that turn ends\n"
+                        )
+                    }
+                }
             }
-            &operation.args
-        }
-    };
-    // A busy Codex thread takes the note into its running turn, as its TUI does when the owner
-    // types mid-turn; only an idle thread or a turn that refuses it goes through the queue.
-    let mut notice = String::new();
-    if spec.kind == HarnessKind::Codex {
-        use crate::codex::control::{Steer, steer};
-        // ponytail: an unreachable daemon falls back to the queue, which reports its own failure
-        match steer(home, &session.session_id, text).unwrap_or(Steer::Idle) {
-            Steer::Steered => return Ok(notice),
-            Steer::Idle => {}
-            Steer::Refused(reason) => {
-                notice = format!(
-                    "queued: the running turn did not take the note ({reason}), \
-                     so it runs when that turn ends\n"
-                )
+            if let Origin::Folder(from) = sender
+                && spec.kind == HarnessKind::Codex
+            {
+                if session.kind.as_deref() != Some("daemon") {
+                    return Err(NotSent(anyhow::anyhow!(
+                        "a standalone Codex terminal cannot receive notes"
+                    )));
+                }
+                return crate::codex::control::queue(home, &session.session_id, text, from)
+                    .map(|()| notice);
             }
+            let mut command =
+                message_command(session, home, text, spec, operation).map_err(NotSent)?;
+            let child = command
+                .spawn()
+                .with_context(|| format!("delivering to {}", session.session_id))
+                .map_err(NotSent)?;
+            let out = child
+                .wait_with_output()
+                .context("waiting for the delivery command")
+                .map_err(Unclear)?;
+            if !out.status.success() {
+                return Err(Unclear(anyhow::anyhow!(
+                    "{} refused the note: {}",
+                    session.harness,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            if spec.kind == HarnessKind::Codex {
+                crate::codex::control::deliver(home, &session.session_id)
+                    .with_context(|| format!("{} did not take the note", session.session_id))
+                    .map_err(Unclear)?;
+            }
+            Ok(notice)
         }
+    }
+}
+
+fn message_command(
+    session: &crate::fleet::Session,
+    home: &Path,
+    text: &str,
+    spec: &spec::HarnessSpec,
+    operation: &spec::Operation,
+) -> Result<std::process::Command> {
+    use std::process::Stdio;
+    if let Some(probe) = &operation.probe {
+        probe_harness(spec.kind, probe)?;
     }
     let name = spec.kind.to_string();
     let path = executable(&name, &launch_path())
@@ -982,29 +1074,19 @@ pub fn message(
     if !spec.home.env.is_empty() {
         c.env(&spec.home.env, home);
     }
-    let out = c
-        .args(spec::args(
-            template,
-            &[
-                ("remote", remote.as_ref()),
-                ("id", session.session_id.as_ref()),
-                ("text", text.as_ref()),
-            ],
-        )?)
-        .current_dir(&session.cwd)
-        .output()
-        .with_context(|| format!("delivering to {}", session.session_id))?;
-    ensure!(
-        out.status.success(),
-        "{} refused the note: {}",
-        session.harness,
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    if spec.kind == HarnessKind::Codex {
-        crate::codex::control::deliver(home, &session.session_id)
-            .with_context(|| format!("{} did not take the note", session.session_id))?;
-    }
-    Ok(notice)
+    c.args(spec::args(
+        &operation.args,
+        &[
+            ("remote", remote.as_ref()),
+            ("id", session.session_id.as_ref()),
+            ("text", text.as_ref()),
+        ],
+    )?)
+    .current_dir(&session.cwd)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    Ok(c)
 }
 
 /// Name a session the way its harness's own rename does, as the dashboard's ctrl+n does.
@@ -1063,7 +1145,8 @@ pub fn rename(
             state,
             serde_json::json!({"name": name}),
             std::time::Duration::ZERO,
-        ),
+        )
+        .map_err(delivery_error),
     }
 }
 
@@ -1124,6 +1207,7 @@ pub fn compact(session: &crate::fleet::Session, home: &Path, state: &Path) -> Re
             serde_json::json!({"compact": true}),
             COMPACT_WITHIN,
         )
+        .map_err(delivery_error)
         .with_context(|| format!("compacting {id}")),
     }
 }
@@ -1139,7 +1223,9 @@ pub fn interrupt_opencode(session: &crate::fleet::Session, state: &Path) -> Resu
         state,
         serde_json::json!({"interrupt": true}),
         std::time::Duration::from_secs(10),
-    ) {
+    )
+    .map_err(delivery_error)
+    {
         Ok(()) => Ok(true),
         Err(e) if e.is::<Unanswered>() => Ok(false),
         Err(e) => Err(e),
@@ -1409,13 +1495,72 @@ fn reporter_send(
     state: &Path,
     body: Value,
     answer_within: std::time::Duration,
-) -> Result<()> {
+) -> Result<(), Delivery> {
     use std::time::{Duration, Instant};
+    let (name, id) = (&session.harness, &session.session_id);
+    let note = reporter_post(session, state, &body).map_err(NotSent)?;
+    let what = if body["interrupt"] == true {
+        "the interrupt"
+    } else {
+        "the note"
+    };
+    let reply = note.with_extension("done");
+    // The reporter looks four times a second and takes a note by deleting it. It answers once
+    // the harness's call returns, which for a compaction is once the compaction is done.
+    let started = Instant::now();
+    // A debug build takes a shorter pickup from `CONES_TEST_PICKUP_MS`, for a test whose
+    // client never loaded the reporter.
+    let pickup = std::env::var("CONES_TEST_PICKUP_MS")
+        .ok()
+        .filter(|_| cfg!(debug_assertions))
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(5), Duration::from_millis);
+    let answer: Value = loop {
+        if let Ok(bytes) = std::fs::read(&reply) {
+            let _ = std::fs::remove_file(&reply);
+            break serde_json::from_slice(&bytes)
+                .context("reading the reporter reply")
+                .map_err(Unclear)?;
+        }
+        if started.elapsed() >= pickup && note.exists() {
+            // Withdrawn, so a reporter that wakes later cannot deliver a note reported as lost.
+            if std::fs::remove_file(&note).is_ok() {
+                return Err(NotSent(Unanswered(format!(
+                    "the cones reporter in {name} session {id} is not answering, so the note was withdrawn"
+                ))
+                .into()));
+            }
+        }
+        if started.elapsed() >= pickup + answer_within {
+            return Err(Unclear(anyhow::anyhow!(
+                "the cones reporter in {name} session {id} took the note and did not confirm it \
+                 within {}s",
+                (pickup + answer_within).as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(error) = answer["error"].as_str() {
+        return Err(Unclear(anyhow::anyhow!("{name} refused {what}: {error}")));
+    }
+    if !answer.is_object() || !answer["error"].is_null() {
+        return Err(Unclear(anyhow::anyhow!("invalid reply from {name}")));
+    }
+    Ok(())
+}
+
+fn reporter_post(session: &crate::fleet::Session, state: &Path, body: &Value) -> Result<PathBuf> {
     let (name, id) = (&session.harness, &session.session_id);
     let records = crate::terminal_host::records(state);
     let record = records
         .iter()
-        .find(|r| r.matches_session(id, Some(session)))
+        .find(|r| {
+            r.matches_session(id, Some(session))
+                && (body["session"].is_null()
+                    || (r.session.harness == *name
+                        && r.session.native() == session.native()
+                        && r.session.pid == session.pid))
+        })
         .with_context(|| {
             format!(
                 "{name} session {id} runs in a terminal cones does not own, so it has no cones \
@@ -1431,59 +1576,38 @@ fn reporter_send(
                 "the cones terminal running {id} was started without a note inbox; restart it"
             ))
         })?;
-    let what = if body["interrupt"] == true {
-        "the interrupt"
-    } else {
-        "the note"
-    };
     let note = inbox.join(format!("{}.json", uuid::Uuid::new_v4()));
-    let (pending, reply) = (note.with_extension("tmp"), note.with_extension("done"));
+    let pending = note.with_extension("tmp");
     std::fs::write(&pending, body.to_string())?;
     std::fs::rename(&pending, &note)?;
-    // The reporter looks four times a second and takes a note by deleting it. It answers once
-    // the harness's call returns, which for a compaction is once the compaction is done.
-    let started = Instant::now();
-    let pickup = Duration::from_secs(5);
-    let answer: Value = loop {
-        if let Ok(bytes) = std::fs::read(&reply) {
-            let _ = std::fs::remove_file(&reply);
-            break serde_json::from_slice(&bytes)?;
-        }
-        if started.elapsed() >= pickup && note.exists() {
-            // Withdrawn, so a reporter that wakes later cannot deliver a note reported as lost.
-            if std::fs::remove_file(&note).is_ok() {
-                return Err(Unanswered(format!(
-                    "the cones reporter in {name} session {id} is not answering, so the note was withdrawn"
-                ))
-                .into());
-            }
-        }
-        if started.elapsed() >= pickup + answer_within {
-            bail!(
-                "the cones reporter in {name} session {id} took the note and did not confirm it \
-                 within {}s",
-                (pickup + answer_within).as_secs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    if let Some(error) = answer["error"].as_str() {
-        bail!("{name} refused {what}: {error}");
-    }
-    Ok(())
+    Ok(note)
 }
 
 /// Claude Code heads everything its inbox receives "Another Claude session sent a message",
 /// whoever sent it. Its own envelope names the sender instead, and the session shows that
 /// name: `@codex-01a1621a`, or `@cones` for a sender cones could not place. A body that would
-/// close the envelope early goes unwrapped.
-fn envelope(text: &str, sender: Option<&crate::fleet::Session>) -> String {
+/// close the envelope early goes unwrapped for plain send. Folder notes require attribution.
+pub(crate) fn envelope(text: &str, sender: Origin) -> Result<String> {
     const TAG: &str = "cross-session-message";
     if text.contains(&format!("</{TAG}")) {
-        return text.to_owned();
+        ensure!(
+            matches!(sender, Origin::Plain(_)),
+            "message contains Claude's closing envelope tag"
+        );
+        return Ok(text.to_owned());
     }
     let (from, name) = match sender {
-        Some(s) => (
+        Origin::Folder(Sender::User) => ("cones:user".into(), "user".into()),
+        Origin::Folder(Sender::Other(name)) => ("cones:other".into(), name.clone()),
+        Origin::Folder(Sender::Agent {
+            number,
+            harness,
+            session_id,
+        }) => (
+            format!("cones:{harness}/{session_id}"),
+            format!("agent {number}"),
+        ),
+        Origin::Plain(Some(s)) => (
             format!("cones:{}/{}", s.harness, s.session_id),
             format!(
                 "{} {}",
@@ -1491,7 +1615,7 @@ fn envelope(text: &str, sender: Option<&crate::fleet::Session>) -> String {
                 s.session_id.chars().take(8).collect::<String>()
             ),
         ),
-        None => ("cones".to_owned(), "cones".to_owned()),
+        Origin::Plain(None) => ("cones".to_owned(), "cones".to_owned()),
     };
     // Claude reads the attributes back only from these characters.
     let from: String = from
@@ -1502,20 +1626,21 @@ fn envelope(text: &str, sender: Option<&crate::fleet::Session>) -> String {
         })
         .collect();
     let name = name.replace(['"', '<', '>', '\n', '\r'], "");
-    format!("<{TAG} from=\"{from}\" from-name=\"{name}\">\n{text}\n</{TAG}>")
+    Ok(format!(
+        "<{TAG} from=\"{from}\" from-name=\"{name}\">\n{text}\n</{TAG}>"
+    ))
 }
 
-/// Write one note to a Claude Code session's cross-session inbox, framed as its own
+/// Prepare one note for a Claude Code session's cross-session inbox, framed as its own
 /// SendMessage frames it: the auth line with the token the session keeps beside its registry
 /// record, then one user message. The session applies its own inbound policy; a sender that
 /// attests no permission mode is held for approval in a session that bypasses prompts.
-fn peer_inbox_send(
+fn open_peer_inbox(
     session: &crate::fleet::Session,
     home: &Path,
     text: &str,
     protocols: &[u64],
-) -> Result<()> {
-    use std::io::Write;
+) -> Result<(std::os::unix::net::UnixStream, String)> {
     use std::os::unix::fs::FileTypeExt;
     let pid = session.pid.with_context(|| {
         format!(
@@ -1528,6 +1653,11 @@ fn peer_inbox_send(
         &std::fs::read(registry.join(format!("{pid}.json")))
             .with_context(|| format!("this Claude session has no registry record for pid {pid}"))?,
     )?;
+    ensure!(
+        record["sessionId"] == session.native(),
+        "Claude session {} no longer owns pid {pid}",
+        session.session_id
+    );
     let version = record["version"].as_str().unwrap_or("unknown");
     let socket = record["messagingSocketPath"]
         .as_str()
@@ -1568,12 +1698,10 @@ fn peer_inbox_send(
         frames.len() < 1 << 20,
         "the note is over Claude's 1 MiB line limit"
     );
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+    let stream = std::os::unix::net::UnixStream::connect(socket)
         .with_context(|| format!("connecting to {socket}"))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
-    stream.write_all(frames.as_bytes())?;
-    stream.shutdown(std::net::Shutdown::Write)?;
-    Ok(())
+    Ok((stream, frames))
 }
 
 /// Why a session in its own terminal cannot be opened here, and what its harness's definition
@@ -1764,8 +1892,36 @@ pub(crate) fn then_exec(
     c
 }
 
+/// Bound the launcher's reply only. A daemon can inherit its output descriptors,
+/// so use files and wait for the launcher itself, never for EOF from its children.
+pub(crate) fn launch_output(command: &mut std::process::Command) -> Result<std::process::Output> {
+    let stdout = tempfile::NamedTempFile::new()?;
+    let stderr = tempfile::NamedTempFile::new()?;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout.reopen()?)
+        .stderr(stderr.reopen()?)
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(std::process::Output {
+                status,
+                stdout: std::fs::read(stdout.path())?,
+                stderr: std::fs::read(stderr.path())?,
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("launcher did not answer within 30s; the session may have started");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Start the daemon idempotently and read its `socketPath` response.
-fn codex_remote(codex: &Path, home: &Path) -> Result<(PathBuf, String)> {
+pub(crate) fn codex_remote(codex: &Path, home: &Path) -> Result<(PathBuf, String)> {
     // Reuse reported addresses only while their sockets accept connections.
     type Addresses = BTreeMap<(PathBuf, PathBuf), String>;
     static ADDRESSES: std::sync::Mutex<Addresses> = std::sync::Mutex::new(BTreeMap::new());
@@ -1781,11 +1937,12 @@ fn codex_remote(codex: &Path, home: &Path) -> Result<(PathBuf, String)> {
     {
         return Ok((codex.to_owned(), remote));
     }
-    let out = std::process::Command::new(codex)
-        .env(&spec(HarnessKind::Codex).home.env, home)
-        .args(["app-server", "daemon", "start"])
-        .output()
-        .map_err(|e| anyhow::anyhow!("codex app-server daemon start: {e}"))?;
+    let out = launch_output(
+        std::process::Command::new(codex)
+            .env(&spec(HarnessKind::Codex).home.env, home)
+            .args(["app-server", "daemon", "start"]),
+    )
+    .map_err(|e| anyhow::anyhow!("codex app-server daemon start: {e}"))?;
     let sock = socket_path(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
         anyhow::anyhow!(
             "codex app-server daemon start gave no socketPath: {}",

@@ -26,7 +26,14 @@ before a push. Run the full loaded suite before release. During development,
 or to reproduce a failure seen only in CI. A test whose timing window a loaded machine can miss
 widens it for its own dashboard, as the split wheel report tests do with
 `CONES_TEST_SPLIT_MS`; one that measures cost asserts a median or a count, never
-a mean.
+a mean. Anything else waits for the event it tests, a published file, a receipt, a
+pid or a fixture's handshake, under a failure guard of a minute that a passing test
+never reaches. The folder's fake Claude holds a turn with `hold NAME` until the test
+writes `NAME`; `Folder::pass` waits for a whole service pass instead of a sleep; and
+a debug build's `wait` names each target whose note it chose in `CONES_TEST_WAITING`.
+A deadline a test can never meet is shortened for that test alone, as
+`CONES_TEST_INSTALL_MS` does for `folder install` and `CONES_TEST_PICKUP_MS` for a
+client that never loaded the reporter; release builds ignore both.
 
 The slots control calls through this script. Direct Cargo invocations and other
 applications are outside them. There is no FIFO ordering guarantee or hard machine

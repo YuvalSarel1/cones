@@ -83,7 +83,8 @@ if name in ("pi", "kimi", "copilot", "cursor-agent"):
         sys.stdout.write(f"{name} fixture ready: {' '.join(args)}\r\n")
     sys.stdout.flush()
     if mode == "login":
-        time.sleep(0.3)
+        # Up long enough for the launch to read the question, well inside its watch window.
+        time.sleep(1)
         sys.exit(1)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     # An orphan has lost the loader or host that owned it, so it ends with them.

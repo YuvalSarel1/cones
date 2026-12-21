@@ -15,7 +15,7 @@ use std::{
 /// home it was given. Every other subcommand fails, so a stop that reached for `rm` cannot pass
 /// quietly; an `allow-rm` marker in the home lets `cones rm` reach it. A `refuse` marker in the
 /// home turns the next stop into a native failure.
-const FAKE: &str = r#"#!/bin/sh
+pub(crate) const FAKE: &str = r#"#!/bin/sh
 if [ "$1" = stop ] && [ "$2" = --help ]; then
     echo "Usage: claude stop <id>"
     exit 0
@@ -555,13 +555,22 @@ fn codex_daemon(f: &Fixture, loaded: &[&str]) -> Calls {
 
 /// `codex_daemon` on the control socket of the Codex home `home`.
 pub(crate) fn codex_daemon_in(home: &Path, loaded: &[&str]) -> Calls {
+    codex_daemon_with(home, loaded, |_| None)
+}
+
+/// Override selected replies, keeping the daemon's usual handling for other requests.
+pub(crate) fn codex_daemon_with(
+    home: &Path,
+    loaded: &[&str],
+    reply: impl Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + 'static,
+) -> Calls {
     use tungstenite::Message;
     let dir = home.join("app-server-control");
     fs::create_dir_all(&dir).unwrap();
     let listener =
         std::os::unix::net::UnixListener::bind(dir.join("app-server-control.sock")).unwrap();
     let seen = Calls::default();
-    let (calls, loaded) = (seen.clone(), json!(loaded));
+    let (calls, mut loaded) = (seen.clone(), json!(loaded));
     let idle = dir.join("idle");
     let home = home.to_owned();
     std::thread::spawn(move || {
@@ -583,6 +592,16 @@ pub(crate) fn codex_daemon_in(home: &Path, loaded: &[&str]) -> Calls {
                     request["status_read"] = json!(true);
                 }
                 calls.lock().unwrap().push(request.clone());
+                if let Some(mut answer) = reply(&request) {
+                    answer["id"] = request["id"].clone();
+                    if socket
+                        .send(Message::Text(answer.to_string().into()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 let result = match request["method"].as_str().unwrap() {
                     "initialized" => continue,
                     "thread/backgroundTerminals/list" if status => json!({"data": []}),
@@ -613,7 +632,21 @@ pub(crate) fn codex_daemon_in(home: &Path, loaded: &[&str]) -> Calls {
                         compaction = Some(2);
                         json!({})
                     }
-                    "thread/resume" => json!({"thread": {"id": request["params"]["threadId"]}}),
+                    "thread/resume" => {
+                        loaded
+                            .as_array_mut()
+                            .unwrap()
+                            .push(request["params"]["threadId"].clone());
+                        json!({"thread": {"id": request["params"]["threadId"]}})
+                    }
+                    "thread/queue/add" => {
+                        fs::write(
+                            dir.join("queued"),
+                            request["params"]["input"][0]["text"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        json!({})
+                    }
                     "thread/turns/list" => {
                         let status = if turn == Some(0) {
                             "interrupted"

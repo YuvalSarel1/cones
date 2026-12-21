@@ -67,6 +67,7 @@ impl Fixture {
             .args(args)
             .env("HOME", self.root.path())
             .env("FAKE_REPORTER", reporter)
+            .env("CONES_TEST_FAST", "1")
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("CODEX_HOME", self.root.path().join("missing-codex"))
             .env("PI_CODING_AGENT_DIR", self.root.path().join("pi"))
@@ -172,15 +173,16 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_owned()
 }
 
+/// A failure guard for a loaded machine: a passing test returns at the event.
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if ready() {
             return;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("{what} did not happen within 10s");
+    panic!("{what} did not happen within 60s");
 }
 
 /// A note to a pi or OpenCode client cones launched reaches it as one user message through the
@@ -225,26 +227,65 @@ fn a_note_reaches_an_owned_pi_and_opencode_as_a_native_user_message() {
             text.contains(&format!(r#""from":"{harness}:{id}""#)),
             "{text}"
         );
+
+        // `cones rename` goes through the call the harness's own rename makes,
+        // `setSessionName` and `session.update`, through the reporter's inbox.
+        let out = f.cones("ok", &["rename", &id, "Ship it"]);
+        assert!(out.status.success(), "{harness}: {}", stderr(&out));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("renamed {id} ({harness}) to Ship it\n")
+        );
+        let log = f.log(pid);
+        assert_eq!(log.len(), 4, "{harness} was handed {log:?}");
+        let want = match harness {
+            "pi" => serde_json::json!({"name": "Ship it"}),
+            _ => {
+                serde_json::json!({"update": {"sessionID": log[0]["session"], "title": "Ship it"}})
+            }
+        };
+        assert_eq!(log[3], want);
+
+        // `cones compact` goes through the call the harness's own `/compact` makes, pi's
+        // `compact` and OpenCode's `session.summarize` on the model of the session's last
+        // reply, and returns only once the harness reports it done.
+        let out = f.cones("ok", &["compact", &id]);
+        assert!(out.status.success(), "{harness}: {}", stderr(&out));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("compacted {id} ({harness})\n")
+        );
+        let log = f.log(pid);
+        assert_eq!(log.len(), 5, "{harness} was handed {log:?}");
+        let want = match harness {
+            "pi" => serde_json::json!({"compact": true}),
+            _ => serde_json::json!({"summarize": {"sessionID": log[0]["session"],
+                "providerID": "fixture-provider", "modelID": "fixture-model"}}),
+        };
+        assert_eq!(log[4], want);
     }
     assert_eq!(f.inbox_leftovers(), Vec::<PathBuf>::new());
 }
 
 /// OpenCode 2's native setup client sends `{text}`, compacts through `session.compact`, and
-/// reports an interrupt only after a running turn settles. The native calls are logged by the
-/// same detached-client fixture that proves OpenCode 1 delivery remains unchanged.
+/// reports an interrupt only after a running turn settles. OpenCode 2.5 answers compaction
+/// acceptance before the queued compaction has completed, which this client plays by ending
+/// it a second later: `cones compact` returns only after its native `session.compaction.ended`
+/// event. The native calls are logged by the same detached-client fixture that proves
+/// OpenCode 1 delivery remains unchanged.
 #[test]
 fn opencode_2_controls_use_the_native_inbox_and_interrupt() {
     let f = Fixture::new();
-    let pid = f.launch("opencode2", "opencode");
+    let pid = f.launch("opencode2slow", "opencode");
     let id = f.id(pid);
     for (command, text) in [("send", "direct"), ("comms", "peer")] {
         let out = match command {
-            "send" => f.cones("opencode2", &["send", &id, text]),
+            "send" => f.cones("opencode2slow", &["send", &id, text]),
             _ => f.send(&id, text),
         };
         assert!(out.status.success(), "{command}: {}", stderr(&out));
     }
-    let out = f.cones("opencode2", &["compact", &id]);
+    let out = f.cones("opencode2slow", &["compact", &id]);
     eprintln!("fixture log after compact: {:?}", f.log(pid));
     assert!(out.status.success(), "compact: {}", stderr(&out));
     let log = f.log(pid);
@@ -260,7 +301,7 @@ fn opencode_2_controls_use_the_native_inbox_and_interrupt() {
         log[4]["compaction"], "ended",
         "the command waited for native completion: {log:?}"
     );
-    let out = f.cones("opencode2", &["stop", "--force", &id]);
+    let out = f.cones("opencode2slow", &["stop", "--force", &id]);
     assert!(out.status.success(), "stop: {}", stderr(&out));
     wait_until("the native interrupt and host stop", || {
         f.log(pid).len() == 6
@@ -270,28 +311,29 @@ fn opencode_2_controls_use_the_native_inbox_and_interrupt() {
     assert_eq!(f.inbox_leftovers(), Vec::<PathBuf>::new());
 }
 
-/// OpenCode 2.5 answers compaction acceptance before the queued compaction has completed.
-/// `cones compact` waits for its native `session.compaction.ended` event, including an error.
-#[test]
-fn opencode_2_compaction_waits_for_the_native_compaction_event() {
-    let f = Fixture::new();
-    let pid = f.launch("opencode2slow", "opencode");
-    let id = f.id(pid);
-    let out = f.cones("opencode2slow", &["compact", &id]);
-    eprintln!("fixture log after compact: {:?}", f.log(pid));
-    assert!(out.status.success(), "compact: {}", stderr(&out));
-    let log = f.log(pid);
-    assert_eq!(log[1]["compact"]["sessionID"], log[0]["session"]);
-    assert_eq!(log[2]["compaction"], "ended", "{log:?}");
-}
-
 /// A client that never loaded the reporter cannot take a note. The send fails and withdraws
 /// the note, so nothing is delivered later that was reported as lost.
 #[test]
 fn a_note_to_a_client_without_the_reporter_is_refused_and_withdrawn() {
     let f = Fixture::new();
     let pid = f.launch("deaf", "pi");
-    let out = f.send(&f.id(pid), "rebase onto main");
+    let work = f.work.to_str().unwrap();
+    // Nobody will ever take it, so the pickup is not given its full five seconds.
+    let out = f
+        .command(
+            "ok",
+            &[
+                "comms",
+                "--dir",
+                work,
+                "send",
+                &f.id(pid),
+                "rebase onto main",
+            ],
+        )
+        .env("CONES_TEST_PICKUP_MS", "500")
+        .output()
+        .unwrap();
     assert!(!out.status.success(), "the note was reported as sent");
     assert!(
         stderr(&out).contains("is not answering, so the note was withdrawn"),
@@ -302,13 +344,21 @@ fn a_note_to_a_client_without_the_reporter_is_refused_and_withdrawn() {
     assert_eq!(f.inbox_leftovers(), Vec::<PathBuf>::new());
 }
 
-/// A terminal-only harness is refused with what its CLI offers instead, before anything is
-/// written anywhere.
+/// A note to a terminal-only harness is refused with what its CLI offers instead, and a
+/// rename because it keeps no name cones can set, before anything is written anywhere.
 #[test]
 fn a_note_to_a_terminal_only_harness_is_refused_with_the_reason() {
     let f = Fixture::new();
     let pid = f.launch("ok", "gemini");
-    let out = f.send(&f.id(pid), "rebase onto main");
+    let id = f.id(pid);
+    let out = f.cones("ok", &["rename", &id, "Ship it"]);
+    assert!(!out.status.success(), "the rename was reported as done");
+    assert!(
+        stderr(&out).contains("gemini keeps no session name cones can set"),
+        "{}",
+        stderr(&out)
+    );
+    let out = f.send(&id, "rebase onto main");
     assert!(!out.status.success(), "the note was reported as sent");
     let error = stderr(&out);
     assert!(
@@ -321,58 +371,10 @@ fn a_note_to_a_terminal_only_harness_is_refused_with_the_reason() {
     assert_eq!(f.log(pid).len(), 1, "{:?}", f.log(pid));
 }
 
-/// `cones rename` names a pi or OpenCode client cones owns through the call the harness's own
-/// rename makes, `setSessionName` and `session.update`, through the reporter's inbox.
+/// A compaction the harness reports failed fails `cones compact` with the harness's words.
 #[test]
-fn rename_names_an_owned_pi_and_opencode_through_their_own_call() {
+fn a_compaction_pi_refuses_fails_with_its_words() {
     let f = Fixture::new();
-    for harness in ["pi", "opencode"] {
-        let pid = f.launch("ok", harness);
-        let id = f.id(pid);
-        let out = f.cones("ok", &["rename", &id, "Ship it"]);
-        assert!(out.status.success(), "{harness}: {}", stderr(&out));
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            format!("renamed {id} ({harness}) to Ship it\n")
-        );
-        let log = f.log(pid);
-        assert_eq!(log.len(), 2, "{harness} was handed {log:?}");
-        let want = match harness {
-            "pi" => serde_json::json!({"name": "Ship it"}),
-            _ => {
-                serde_json::json!({"update": {"sessionID": log[0]["session"], "title": "Ship it"}})
-            }
-        };
-        assert_eq!(log[1], want);
-    }
-    assert_eq!(f.inbox_leftovers(), Vec::<PathBuf>::new());
-}
-
-/// `cones compact` compacts a pi or OpenCode client cones owns through the call the harness's
-/// own `/compact` makes, pi's `compact` and OpenCode's `session.summarize` on the model of the
-/// session's last reply, and returns only once the harness reports it done. A compaction the
-/// harness reports failed fails the command with the harness's words.
-#[test]
-fn compact_compacts_an_owned_pi_and_opencode_through_their_own_call() {
-    let f = Fixture::new();
-    for harness in ["pi", "opencode"] {
-        let pid = f.launch("ok", harness);
-        let id = f.id(pid);
-        let out = f.cones("ok", &["compact", &id]);
-        assert!(out.status.success(), "{harness}: {}", stderr(&out));
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            format!("compacted {id} ({harness})\n")
-        );
-        let log = f.log(pid);
-        assert_eq!(log.len(), 2, "{harness} was handed {log:?}");
-        let want = match harness {
-            "pi" => serde_json::json!({"compact": true}),
-            _ => serde_json::json!({"summarize": {"sessionID": log[0]["session"],
-                "providerID": "fixture-provider", "modelID": "fixture-model"}}),
-        };
-        assert_eq!(log[1], want);
-    }
     let pid = f.launch("uncompactable", "pi");
     let id = f.id(pid);
     let out = f.cones("uncompactable", &["compact", &id]);
@@ -445,21 +447,6 @@ fn launch_names_the_session_through_the_flag_or_the_rename() {
         stderr(&out)
     );
     assert_eq!(f.pids(), before, "nothing was started");
-}
-
-/// A running terminal-only client keeps no name cones can set, and nothing reaches it.
-#[test]
-fn rename_refuses_a_terminal_only_harness() {
-    let f = Fixture::new();
-    let pid = f.launch("ok", "gemini");
-    let out = f.cones("ok", &["rename", &f.id(pid), "Ship it"]);
-    assert!(!out.status.success(), "the rename was reported as done");
-    assert!(
-        stderr(&out).contains("gemini keeps no session name cones can set"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(f.log(pid).len(), 1, "{:?}", f.log(pid));
 }
 
 /// A note from a session cones can place says to answer with `send` back into that session's

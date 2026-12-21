@@ -27102,7 +27102,8 @@ while True:
         let mut start = crate::ledger::Record::new(A.into(), crate::ledger::Status::Started);
         // Fired three hours ago on the wall clock, of which the machine was awake 100 seconds.
         start.fired_at = Some(chrono::Utc::now() - chrono::TimeDelta::hours(3));
-        start.fired_awake_s = Some(crate::ledger::awake_s() - 100.0);
+        let fired = crate::ledger::awake_s() - 100.0;
+        start.fired_awake_s = Some(fired);
         start.timeout_s = Some(7200.0);
         start.session_id = Some(B.into());
         ledger.append(&start).unwrap();
@@ -27114,6 +27115,8 @@ while True:
             ("blocked", "input", false),
             ("idle", "idle", false),
         ] {
+            // The awake clock read on both sides of the draw: what the age may be.
+            let before = crate::ledger::awake_s() - fired;
             let mut data = Data::load(&app.jobs_path, &app.state, &app.claude).unwrap();
             let mut agent = session(B, state, "supervised", 0);
             agent.started = Some(chrono::Utc::now() - chrono::TimeDelta::hours(3));
@@ -27127,6 +27130,7 @@ while True:
             );
             assert_eq!(row.working(), pulsing, "{at}: only a working agent pulses");
             let cells = run_row_cells(&app);
+            let after = crate::ledger::awake_s() - fired;
             let text: Vec<&str> = cells.iter().map(|(t, _)| t.as_str()).collect();
             assert!(text.contains(&shown), "{at}: {text:?}");
             assert_eq!(cells[0].1, color(state), "{at}: the icon says it too");
@@ -27135,8 +27139,8 @@ while True:
                 .find_map(|t| t.strip_suffix('s')?.parse().ok())
                 .expect("a duration cell");
             assert!(
-                (100.0..110.0).contains(&age),
-                "{at}: awake age, not 3h: {text:?}"
+                (before.floor() - 1.0..=after.ceil() + 1.0).contains(&age),
+                "{at}: awake age {before:.1}..{after:.1}, not 3h: {text:?}"
             );
         }
     }

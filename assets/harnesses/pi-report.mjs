@@ -46,6 +46,8 @@ export default function report(pi) {
       try { text = readFileSync(file, "utf8"); rmSync(file); } catch { continue; }
       try {
         const note = JSON.parse(text);
+        if (note.session !== undefined && note.session !== context?.sessionManager.getSessionId())
+          throw Error("pi conversation changed");
         // `/compact` calls the same, and Pi records a compaction entry when it is done.
         if (note.compact) {
           if (!context) throw new Error("this pi has no session to compact yet");

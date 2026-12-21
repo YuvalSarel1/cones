@@ -1208,6 +1208,84 @@ fn results(harness: &str, v: &Value) -> Vec<(String, String)> {
     }
 }
 
+/// One native record's message as previews select it, for a reader that walks records itself.
+pub fn record(harness: &str, v: &Value) -> Option<Message> {
+    let mut message = message(harness, v)?;
+    message.text = plain(&message.text);
+    Some(message)
+}
+
+/// How a record ends a turn, as the harness writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnEnd {
+    Answered,
+    Interrupted,
+    Failed(String),
+}
+
+/// The harnesses whose JSONL transcripts say where a turn ends; see `turn_end`.
+pub fn reads_turns(harness: &str) -> bool {
+    matches!(harness, "claude" | "codex" | "pi")
+}
+
+/// Whether record `v` ends a turn: Claude's `end_turn` or Escape marker, Codex's
+/// `task_complete` or `turn_aborted`, pi's assistant `stopReason`.
+pub fn turn_end(harness: &str, v: &Value) -> Option<TurnEnd> {
+    let first_text = |content: &Value| {
+        content.as_str().map(str::to_owned).or_else(|| {
+            content
+                .as_array()?
+                .iter()
+                .find_map(|p| p["text"].as_str().map(str::to_owned))
+        })
+    };
+    match harness {
+        "claude" if v["isSidechain"] == true => None,
+        // Claude writes each content block as its own record, all with the message's stop
+        // reason, so thinking before the answer does not end the turn.
+        "claude"
+            if v["type"] == "assistant"
+                && v["message"]["content"].as_array().is_some_and(|c| {
+                    !c.is_empty()
+                        && c.iter().all(|b| {
+                            matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                        })
+                }) =>
+        {
+            None
+        }
+        "claude" if v["type"] == "assistant" => match v["message"]["stop_reason"].as_str()? {
+            _ if v["isApiErrorMessage"] == true => Some(TurnEnd::Failed(
+                first_text(&v["message"]["content"]).unwrap_or_else(|| "API error".into()),
+            )),
+            "end_turn" | "stop_sequence" => Some(TurnEnd::Answered),
+            _ => None,
+        },
+        "claude" if v["type"] == "user" => first_text(&v["message"]["content"])
+            .filter(|t| t.starts_with("[Request interrupted by user"))
+            .map(|_| TurnEnd::Interrupted),
+        "codex" if v["type"] == "event_msg" => match v["payload"]["type"].as_str()? {
+            "task_complete" => Some(TurnEnd::Answered),
+            "turn_aborted" => Some(TurnEnd::Interrupted),
+            _ => None,
+        },
+        "pi" if v["type"] == "message" && v["message"]["role"] == "assistant" => {
+            match v["message"]["stopReason"].as_str()? {
+                "stop" | "length" => Some(TurnEnd::Answered),
+                "aborted" => Some(TurnEnd::Interrupted),
+                "error" => Some(TurnEnd::Failed(
+                    v["message"]["errorMessage"]
+                        .as_str()
+                        .unwrap_or("the model returned an error")
+                        .to_owned(),
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Give the call `id` its result, searching from the newest message. Returns the bytes added.
 fn attach<'a>(messages: impl Iterator<Item = &'a mut Message>, id: &str, output: String) -> usize {
     for message in messages {
