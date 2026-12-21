@@ -687,3 +687,31 @@ fn incomplete_scan_keeps_a_writer_linked() {
     });
     assert_eq!(received(&f, &id), ["say held", "say barrier", "say late"]);
 }
+
+/// `result` tells the reader to run `wait` while an inbox note runs. That `wait` gives the
+/// running turn's answer, not the caller's earlier one, which was there before the note.
+#[test]
+fn wait_after_an_inbox_note_waits_for_it() {
+    let f = Folder::serving();
+    let (id, n) = ready(&f);
+    let out = f.cones(&["folder", "send", &n, "say ping"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = f.cones(&["folder", "wait", &n]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ping");
+    append(&f, &n, "wait 1\nsay second\n");
+    wait_until("the inbox note delivered", || {
+        journal(&f, &id)
+            .iter()
+            .any(|r| r.text.contains("say second") && matches!(r.phase, Phase::Sent { .. }))
+    });
+    let out = f.cones(&["folder", "wait", "-t", "30", &n]);
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        ),
+        (Some(0), "second"),
+        "{}",
+        stderr(&out)
+    );
+}

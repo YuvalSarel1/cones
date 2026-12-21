@@ -511,7 +511,10 @@ fn pass(
         .iter()
         .filter(|r| live.contains_key(r.session_id.as_str()))
     {
-        let a = &agents.agents[&row.session_id];
+        // An unlisted row has no number yet.
+        let Some(a) = agents.agents.get(&row.session_id) else {
+            continue;
+        };
         let name: String = first_line(a.name.as_deref().or(a.title.as_deref()).unwrap_or(""))
             .chars()
             .take(24)

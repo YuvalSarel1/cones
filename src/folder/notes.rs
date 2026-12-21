@@ -87,6 +87,19 @@ pub(super) fn prompt(harness: &str, event: &serde_json::Value) -> Option<String>
         .then(|| parts.join("\n"))
 }
 
+/// Whether `event` is the user record that took the payload `want`. Claude 2.1.353 writes
+/// a delivered note as a peer record whose content frames the envelope in its own words.
+pub(super) fn carries(harness: &str, event: &serde_json::Value, want: &str) -> bool {
+    prompt(harness, event).is_some_and(|p| {
+        p == want
+            || (event.pointer("/origin/kind").and_then(|k| k.as_str()) == Some("peer")
+                && event
+                    .pointer("/message/content")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| c.contains(&format!("\n{want}\n"))))
+    })
+}
+
 impl Source {
     fn of(row: &Session, claude: &Path) -> Result<Option<Self>> {
         let path = if row.harness == "opencode" {
@@ -127,8 +140,7 @@ impl Source {
 
     fn receipt(&self, offset: u64, start: u64, record: &Record) -> Result<Option<u64>> {
         let want = payload(&self.harness, &record.note)?;
-        let matches =
-            |event: &serde_json::Value| prompt(&self.harness, event).as_ref() == Some(&want);
+        let matches = |event: &serde_json::Value| carries(&self.harness, event, &want);
         let mut at = start;
         if self.harness == "opencode" {
             loop {
@@ -446,6 +458,13 @@ pub(super) fn pending(state: &Path, session: &str, from: &Sender) -> Result<Opti
         .find(|r| {
             &r.note.from == from && (r.acknowledged || matches!(r.note.phase, Phase::Sent { .. }))
         }))
+}
+
+/// The first note after `note` that went out once its transcript reached `end`.
+pub(super) fn after(state: &Path, note: &Note, end: u64) -> Result<Option<Record>> {
+    Ok(load(&directory(state, &note.to)?)?.into_iter().find(|r| {
+        r.note.id > note.id && matches!(r.note.phase, Phase::Sent { offset } if offset >= end)
+    }))
 }
 
 pub(super) fn refresh(state: &Path, note: &Note) -> Result<Record> {

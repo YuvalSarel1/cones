@@ -677,6 +677,9 @@ fn execute(cli: Cli) -> Result<i32> {
             cli.trace,
         );
     };
+    // A policy the user wrote is never replaced by the built-in one: a jobs.yaml that is there
+    // and does not load refuses every command. Only a missing file means the defaults.
+    config::policy(&jobs_path)?;
     match command {
         Action::TerminalHost => unreachable!(),
         Action::Folder { task } => {

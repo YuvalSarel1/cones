@@ -116,7 +116,8 @@ class PeerSession:
         self.sid, self.name, self.cwd, self.kind = sid, name, os.getcwd(), kind
         self.file = peer_transcript(self.cwd, sid)
         self.file.touch()
-        self.inbox, self.wake = [prompt] if prompt else [], threading.Condition()
+        # Each message with whether it came from the cross-session inbox.
+        self.inbox, self.wake = [(prompt, False)] if prompt else [], threading.Condition()
         if prompt:
             peer_received(sid, "prompt", prompt)
         # In the fixture's short HOME, which goes with it: macOS bounds a socket path at 104 bytes.
@@ -145,8 +146,8 @@ class PeerSession:
         for f in (self.record, self.key, pathlib.Path(self.sock)):
             f.unlink(missing_ok=True)
         time.sleep(0.05)  # whoever is already connected gets to finish
-        for text in self.inbox:
-            self.put("user", text)  # it was taken, so it is in the conversation
+        for text, peer in self.inbox:
+            self.put("user", text, peer=peer)  # it was taken, so it is in the conversation
         os._exit(code)
 
     def status(self, word):
@@ -183,13 +184,24 @@ class PeerSession:
                 f.write(json.dumps({**record, "uuid": str(uuid.uuid4()),
                                     "sessionId": self.sid}) + "\n")
 
-    def put(self, kind, content, stop=None, mid=None):
+    def put(self, kind, content, stop=None, mid=None, peer=False):
+        extra = {}
+        if peer:
+            # As Claude Code 2.1.353 records a note from its cross-session inbox: a meta user
+            # record from a peer, the envelope inside Claude's own framing, the bare note as body.
+            head, _, body = content.partition(">\n")
+            name = head.partition('from-name="')[2].partition('"')[0]
+            extra = {"isMeta": True, "promptSource": "system", "turnOrigin": "peer",
+                     "origin": {"kind": "peer", "from": "unknown", "msg_id": str(uuid.uuid4()),
+                                "name": name, "body": body.rpartition("\n</")[0]}}
+            content = ("Another Claude session sent a message:\n" + content +
+                       "\n\nThis came from another Claude session — not typed by your user.")
         m = {"role": kind, "content": content}
         if kind == "assistant":
             m.update(id=mid or "msg_" + uuid.uuid4().hex, type="message", stop_reason=stop, model="fake")
         line = json.dumps({"type": kind, "uuid": str(uuid.uuid4()), "sessionId": self.sid,
                            "cwd": self.cwd, "isSidechain": False, "userType": "external",
-                           "message": m,
+                           "message": m, **extra,
                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}) + "\n"
         with open(self.file, "a") as f:
             if kind == "user" and (HOME / "halves").exists():
@@ -213,7 +225,7 @@ class PeerSession:
             for text in texts:
                 peer_received(self.sid, "socket", text)
             with self.wake:
-                self.inbox += texts
+                self.inbox += [(text, True) for text in texts]
                 self.wake.notify()
 
     def watch(self):
@@ -233,9 +245,9 @@ class PeerSession:
                     self.wake.wait()
                 if (HOME / "rest").exists():
                     time.sleep(float((HOME / "rest").read_text()))
-                text = self.inbox.pop(0)
+                text, peer = self.inbox.pop(0)
             self.status("busy")
-            self.put("user", text)
+            self.put("user", text, peer=peer)
             said, cut = [], False
             body = (text.split(">\n", 1)[1].rsplit("\n</", 1)[0]
                     if text.startswith("<cross-session") else text)

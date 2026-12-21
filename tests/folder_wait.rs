@@ -501,3 +501,23 @@ fn waits_past_the_thinking_record() {
         (0, "pong".into(), String::new())
     );
 }
+
+/// Claude 2.1.353 writes a note it took as a meta user record from a peer. That record is the
+/// receipt: `wait` gives the answer at once, `mail` says delivered, `log` shows the note and
+/// nothing goes to `inbox.unsent`.
+#[test]
+fn a_note_claude_took_is_delivered() {
+    let f = Folder::serving();
+    let n = ready(&f, "say pong");
+    send(&f, &n, "say two");
+    // Well under the 60 s after which an unread note counts as lost.
+    let (code, out, err) = wait(&f, &["-t", "30", &n]);
+    assert_eq!((code, out.as_str()), (0, "two"), "{err}");
+    wait_until("mail and log to show the note", || {
+        f.read(&format!("{n}/mail"))
+            .is_some_and(|m| m.contains(", delivered\nsay two\n"))
+            && f.read(&format!("{n}/log"))
+                .is_some_and(|l| l.contains("say two"))
+    });
+    assert_eq!(f.read(&format!("{n}/inbox.unsent")), None);
+}

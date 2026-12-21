@@ -793,3 +793,30 @@ fn stopped_claude_jobs_stay_retired_until_live() {
     assert_eq!(back.agents[&id].ended, None);
     assert!(f.agents().join(format!("{n}/status")).exists());
 }
+
+/// A Codex start lists the launch's placeholder and the client before its thread. Neither is
+/// an agent: when the thread replaces them, the thread is the one agent and `done/` is empty.
+#[test]
+fn a_codex_start_leaves_one_agent() {
+    let f = Folder::new();
+    let row = |id: &str, pid: Option<u32>| {
+        serde_json::from_value(json!({
+            "session_id":id, "harness":"codex", "cwd":f.work, "state":"idle", "pid":pid
+        }))
+        .unwrap()
+    };
+    files::publish(
+        &f.agents(),
+        &f.state(),
+        &[
+            row("codex:start:e197a662", None),
+            row("codex-7475", Some(7475)),
+        ],
+    )
+    .unwrap();
+    files::publish(&f.agents(), &f.state(), &[row("thread", Some(7475))]).unwrap();
+    let map = files::load(&f.state()).unwrap();
+    assert_eq!(map.agents.keys().collect::<Vec<_>>(), ["thread"]);
+    assert_eq!(map.number("thread"), Some(7475));
+    assert_eq!(fs::read_dir(f.agents().join("done")).unwrap().count(), 0);
+}

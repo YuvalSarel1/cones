@@ -816,3 +816,20 @@ fn a_service_that_is_not_the_folders() {
         assert!(f.home().join("launchd/local.cones-folder.pid").exists());
     }
 }
+
+/// A jobs.yaml cones cannot read is refused, never replaced by the built-in policy, which
+/// would start Claude past its permission prompts against `claude_skip_permissions: false`.
+#[test]
+fn an_unreadable_jobs_file_refuses_start() {
+    let f = up();
+    fs::write(
+        f.home().join("jobs.yaml"),
+        "defaults:\n  claude_skip_permissions: false\n",
+    )
+    .unwrap();
+    let out = folder(&f, &["start", f.work.to_str().unwrap(), "say no"]);
+    refused(&out, 1, "jobs.yaml cannot be read");
+    assert!(f.received().is_empty());
+    let calls = fs::read_to_string(f.home().join("claude-calls.jsonl")).unwrap_or_default();
+    assert!(!calls.contains("--bg"), "{calls}");
+}

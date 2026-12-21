@@ -397,11 +397,19 @@ pub(super) fn live(row: &Session) -> bool {
 }
 
 /// A Claude job record written before its process's registry entry: numbered once its pid is.
+/// Also what a Codex start lists before its thread: the launch's placeholder and the client
+/// with no rollout yet. Both leave when the thread appears, which is numbered instead.
 pub(super) fn unlisted(row: &Session) -> bool {
-    row.harness == "claude"
-        && row.pid.is_none()
-        && !row.state.left()
-        && row.state != crate::fleet::State::Failed
+    let id = &row.session_id;
+    row.harness == "codex"
+        && (id.starts_with("codex:start:")
+            || id
+                .strip_prefix("codex-")
+                .is_some_and(|p| p.parse::<u32>().is_ok()))
+        || row.harness == "claude"
+            && row.pid.is_none()
+            && !row.state.left()
+            && row.state != crate::fleet::State::Failed
 }
 
 /// The session an ID names, live or finished: a number, a name, or a session id.
@@ -486,7 +494,7 @@ fn awake(env: &Env, rows: &[Session], session: &str) -> Result<Session> {
         }
     }
     let entry = entry(env, session)?;
-    launch::resume(env.state, &config::defaults(env.jobs), &entry, rows)?;
+    launch::resume(env.state, &config::policy(env.jobs)?, &entry, rows)?;
     appeared(env, session, None)
 }
 
@@ -841,7 +849,7 @@ fn begin(
         env.rows()?
     };
     let caller = identified(&before)?;
-    let mut policy = config::defaults(env.jobs);
+    let mut policy = config::policy(env.jobs)?;
     let kind = match tool {
         Some(tool) => {
             let kind = harness::by_name(tool)
@@ -944,7 +952,7 @@ pub fn ask(env: &Env, id: &str, text: &str) -> Result<i32> {
     }
     let session = resolve(env, &env.rows()?, id)?;
     let entry = entry(env, &session)?;
-    let answer = harness::btw(&entry, &config::defaults(env.jobs), text, None, None)?
+    let answer = harness::btw(&entry, &config::policy(env.jobs)?, text, None, None)?
         .context("the copy did not answer")?;
     println!("{}", answer.trim_end());
     Ok(0)
@@ -959,7 +967,7 @@ pub fn fork(env: &Env, name: Option<&str>, id: &str, text: Option<&str>) -> Resu
     let from = sender(env.state, &identified(&rows)?)?;
     let session = resolve(env, &rows, id)?;
     let entry = entry(env, &session)?;
-    let started = launch::fork(env.state, env.claude, &config::defaults(env.jobs), &entry)?;
+    let started = launch::fork(env.state, env.claude, &config::policy(env.jobs)?, &entry)?;
     let row = appeared(env, &started.id, started.pid)?;
     let number = files::register(env.state, &row, name)?;
     if let Some(text) = text {

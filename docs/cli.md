@@ -8,7 +8,7 @@ Plain `cones` opens the dashboard. `launch` starts a session in a folder; `run` 
 
 | Flag | Default | Effect |
 | --- | --- | --- |
-| `--jobs PATH` | `~/.cones/jobs.yaml` | Configuration file. One per machine, like the state directory; the dashboard reads the same one from any folder. |
+| `--jobs PATH` | `~/.cones/jobs.yaml` | Configuration file. One per machine, like the state directory; the dashboard reads the same one from any folder. A missing file means the built-in defaults; a file that is there and does not load refuses every command but the dashboard, so its settings are never silently replaced. |
 | `--state-dir PATH` | `~/.cones` | Relocate cones state, including stored runs and dashboard records. |
 | `--debug` | off | Append [diagnostics](#diagnostics) to the state directory. |
 | `--trace` | off | Enable debug diagnostics plus input text, commands and individual timing samples. |
@@ -313,7 +313,7 @@ cones run nightly-triage --prompt "summarize the failures"
 ```
 
 The task uses the current directory and the named job's policy, otherwise the first job's.
-Without a valid readable file or template job, it uses [built-in defaults](jobs.md#job-fields-and-defaults).
+Without a file or template job, it uses [built-in defaults](jobs.md#job-fields-and-defaults).
 An unknown explicit job is an error. Each task gets an `adhoc-<8 hex>` name and independent
 overlap admission.
 

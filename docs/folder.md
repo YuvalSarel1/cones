@@ -74,6 +74,8 @@ whose `PATH` has no cones.
 - `wait` right after `send` waits for the answer to that note, never the one before it, also when
   the service restarts in between and when two notes have the same text. If it can no longer
   tell, it says so and exits 1. A turn that was interrupted ends its `wait` with exit 1.
+  When that answer was given before a later note reached the agent, such as one from its
+  `inbox`, `wait` waits for the later note's answer instead, as `result` says.
   The `-t` limit includes finding the agents and identifying the caller.
 - Waiting for yourself, or with no ID when you started nobody, is an error at once.
 - `start` takes any harness cones can launch (`-t claude`, `codex`, `pi`, ...); without `-t`, the

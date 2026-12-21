@@ -81,6 +81,15 @@ pub fn answer(
                         record.as_ref().and_then(|r| r.boundary.as_ref()),
                     )?
                 {
+                    // This turn ended before a later note went out, so the agent now works on
+                    // that one: wait for its answer, as `result` says.
+                    if let (Some(r), Some(end)) = (&record, w.ended)
+                        && let Some(later) = notes::after(env.state, &r.note, end)?
+                    {
+                        record = Some(later);
+                        walk = None;
+                        continue;
+                    }
                     return Ok(outcome);
                 }
             }
@@ -133,6 +142,8 @@ struct Walk {
     /// The turn's last tool call, `name: argument`, for what it is waiting on.
     tool: Option<String>,
     file: Option<(u64, u64)>,
+    /// Where the turn that answered ends.
+    ended: Option<u64>,
 }
 
 impl Walk {
@@ -214,7 +225,7 @@ impl Walk {
             };
             let end = transcript::turn_end(harness, &v);
             if !self.queue.is_empty() {
-                let copy = notes::prompt(harness, &v).as_ref() == Some(&self.want);
+                let copy = notes::carries(harness, &v, &self.want);
                 if copy && !self.copy && start >= self.queue[0] {
                     self.queue.remove(0);
                 }
@@ -233,6 +244,9 @@ impl Walk {
                     let arg = t.detail.split_whitespace().collect::<Vec<_>>().join(" ");
                     self.tool = Some(format!("{}: {arg}", t.name));
                 }
+            }
+            if end.is_some() {
+                self.ended = Some(at);
             }
             match end {
                 Some(TurnEnd::Answered) => {
