@@ -46,11 +46,18 @@ const FILES: [&str; 5] = ["status", "log", "result", "mail", UNSENT];
 pub(super) const UNSENT: &str = "inbox.unsent";
 
 const HELP: &str = "\
-Every coding agent cones sees on this Mac is a folder here, named by its number. Read with files,
-act with commands. Always give the path, ~/agents/wait: plain `wait` is the shell's own.
+Every coding agent cones sees on this Mac is a folder here, named by its number. Use the shell:
 
-DON'T SLEEP OR POLL. To get an answer, send and then wait. `wait` ends the moment the answer is
-there and prints it. Files never wait: while an agent works, its `result` only says so.
+  cat ~/agents/ps                               who is here
+  cat ~/agents/4211/status                      what it is doing; `log` and `result` are there too
+  echo \"rebase on main\" >> ~/agents/4211/inbox       tell it something
+
+An `inbox` note is anonymous: the agent can't tell who wrote it, so say so in the note if it
+matters. `wait` can miss its answer.
+
+NEED THE ANSWER? Use `send`, which signs the note, and then `wait`. DON'T SLEEP OR POLL: `wait`
+ends the moment the answer is there and prints it. Files never wait: while an agent works, its
+`result` only says so. Always give the path, ~/agents/wait: plain `wait` is the shell's own.
 
   ~/agents/send 4211 \"run the tests\" && ~/agents/wait 4211       ask for something, get the answer
   ~/agents/start ~/code/app \"fix the login\"     a new agent; prints its number, for `wait`
@@ -69,8 +76,7 @@ A long wait? Run it in the background, if you can, and end your turn: its exit w
   4211/status   first line: starting, working, idle, needs you, failed, gone or draft
   4211/log      the conversation so far. It grows: tail -f
   4211/result   the last answer                     4211/mail   who wrote to it, and what
-  4211/inbox    echo \"a note\" >> 4211/inbox also works, but is picked up a moment later, so `wait`
-                can miss it, and nobody knows it was you. Better: send
+  4211/inbox    append a note; it is picked up within about a second
   4211/inbox.unsent    notes that may not have arrived. Nobody sends them again but you
   done/4198/    finished ones. Sending one a note wakes it up
   review/       made with mkdir: a draft. Write folder, tool and model in it, then a note to
