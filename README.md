@@ -34,4 +34,4 @@ To start work, select `+ add folder` and enter a project directory. Choose a har
 
 <p align="center"><a href="assets/architecture.png"><img src="assets/architecture.png" alt="You at the dashboard and your agents over the cli or mcp, such as a Codex lead running Claude subagents, share one control plane that finds, starts, messages and stops sessions of ten harnesses through their own commands" width="100%"></a></p>
 
-[Dashboard](docs/dashboard.md) · [Commands](docs/cli.md) · [Scheduled jobs](docs/jobs.md) · [Harness support](docs/harness.md) · [Architecture](docs/architecture.md) · [Comparisons](docs/comparisons/README.md)
+[Dashboard](docs/dashboard.md) · [Commands](docs/cli.md) · [Configuration](docs/config.md) · [Harness support](docs/harness.md) · [Architecture](docs/architecture.md) · [Comparisons](docs/comparisons/README.md)

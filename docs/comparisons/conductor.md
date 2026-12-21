@@ -47,5 +47,5 @@ Reviewed 2026-09-22. Conductor: official documentation only; latest listed relea
 [cloud-faq]: https://www.conductor.build/docs/cloud/faq
 [cones-architecture]: ../architecture.md
 [routines]: https://www.conductor.build/changelog/0.85.0-sections-routines-and-a-new-model-picker
-[cones-jobs]: ../jobs.md
+[cones-jobs]: ../config.md
 [release]: https://www.conductor.build/changelog/0.87.3-gpt-6-sol-and-gpt-6-luna

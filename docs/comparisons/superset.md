@@ -48,6 +48,6 @@ macOS and experimental Linux support; combined use was not tested.
 [s-daemon]: https://github.com/superset-sh/superset/blob/0b0d79ff41ec456349e891ecfe56e63880ed26ca/packages/host-service/DAEMON_SUPERVISION.md
 [c-dashboard]: ../dashboard.md
 [s-automations]: https://docs.superset.sh/automations
-[c-jobs]: ../jobs.md
+[c-jobs]: ../config.md
 [s-snapshot]: https://github.com/superset-sh/superset/tree/0b0d79ff41ec456349e891ecfe56e63880ed26ca
 [s-install]: https://docs.superset.sh/install

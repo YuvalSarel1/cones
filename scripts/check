@@ -35,16 +35,16 @@ printf 'Logs: %s\n' "$log_dir"
 exec 3>&1 # where a lease reports its wait
 export CONES_CHECK_CONSOLE_FD=3
 
-# run_check NAME LEASE COMMAND...: LEASE is none, build (two at once, background
-# priority) or test (exclusive). Formatting and the reporter contract need no slot.
+# run_check NAME LEASE COMMAND...: LEASE is none, build (two at once) or test
+# (exclusive). Formatting and the reporter contract need no slot.
 run_check() {
     local name=$1 kind=$2
     shift 2
     local log="$log_dir/$name.log"
     if [[ $name == test || $name == stress || $name == build ]]; then
-        # Native homes must come from fixtures, including on an agent's machine.
+        # Fixtures control native homes and dashboard color even in agent shells.
         # The build drops them too, so the test run reuses what it compiled.
-        set -- env -u CODEX_HOME -u CLAUDE_CONFIG_DIR -u PI_CODING_AGENT_DIR \
+        set -- env -u NO_COLOR -u CODEX_HOME -u CLAUDE_CONFIG_DIR -u PI_CODING_AGENT_DIR \
             -u OPENCODE_DB -u OPENCODE_TUI_CONFIG -u XDG_DATA_HOME -u GROK_HOME "$@"
     fi
     if [[ $kind != none ]]; then
@@ -136,7 +136,7 @@ case "$mode" in
         ;;
     ci)
         # Three test threads on the efficiency cores, as on the runner's three vCPUs.
-        export CONES_CHECK_CI=1 RUST_TEST_THREADS=3
+        export CONES_CHECK_CI=1
         if (( $# == 0 )); then set -- --all-targets; fi
         run_tests "$@"
         ;;

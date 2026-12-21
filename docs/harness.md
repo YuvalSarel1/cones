@@ -1,6 +1,6 @@
 # Harness sources and capabilities
 
-[README](../README.md) · [Dashboard](dashboard.md) · [Configuration](jobs.md) · [Harness definitions](harness-definitions.md)
+[README](../README.md) · [Dashboard](dashboard.md) · [Configuration](config.md) · [Harness definitions](harness-definitions.md)
 
 cones discovers native sessions, reads reports and invokes supported native operations.
 Missing state, context and usage stay absent. It installs no global session hooks; owned
@@ -52,7 +52,7 @@ which run against the home that recorded the session. A headless run, such as `c
 
 | Source | Homes |
 | --- | --- |
-| Configured | The directories [`homes`](jobs.md#homes) names for the harness. Needed for sessions that have finished, and for clients started under another `HOME`. |
+| Configured | The directories [`homes`](config.md#homes) names for the harness. Needed for sessions that have finished, and for clients started under another `HOME`. |
 | Detected | The home a live client names in its environment, when that client runs under your own `HOME`, and the home of the rollout a live Codex client holds open, under any `HOME`. cones reads the home from then until it exits; nothing is written to configuration. |
 
 Detection is off for a harness whose home variable is set where cones runs, and for every
@@ -63,7 +63,7 @@ keeps its rollout open for its whole run, and the file names the home. A client 
 environment cannot be read is offered to every home of its harness: the one holding its conversation names it, and otherwise it is a
 bare process row. An environment the OS hides keeps a process out for its first ten
 seconds. pi hides its environment once it starts, so a pi home is never detected and has to
-be configured. A [`homes` name ending in `*`](jobs.md#homes) is detection too: it is off
+be configured. A [`homes` name ending in `*`](config.md#homes) is detection too: it is off
 under the same overrides, and it needs the client's environment, so pi refuses one. Reading
 another home starts nothing in it.
 
@@ -278,14 +278,14 @@ approximates delivery by typing into a terminal. See [comms](cli.md#comms).
 | --- | --- | --- | --- |
 | Session start | First transcript timestamp; registry `startedAt` is not read. | Process start; detached threads use rollout `session_meta.timestamp`, then saved launch time. | Process start, since continuing an older file does not start a new process at that file's timestamp. |
 | Last activity | Last transcript timestamp; registry/job `updatedAt` is not used. | Timestamp on the last rollout line. | Timestamp on the last session entry. |
-| Title | Transcript `custom-title`, then the latest `ai-title` that differs from the last `agent-name`, then `agent-name`, then `ai-title`; otherwise background job `name`, registry `name`, then first instruction line. Claude titles a session from its first message, then names a background job a second time and writes that label as both an `ai-title` and an `agent-name`, so the second step keeps the generated title; [`original_titles: false`](jobs.md#list-settings) skips it. Bare job/session ids do not count as names. A `custom-title` outranks an `agent-name` written after it, since a running session re-appends its own every turn. Dashboard and [CLI](cli.md#renaming-a-session) rename use native `/rename`; a manual name for an external interactive client appends `custom-title`. | `threads.name` (set over the daemon's `thread/name/set` on rename), then `threads.title` in `state_*.sqlite`, then legacy `session_index.jsonl`'s `thread_name`, then first rollout `UserMessage`. Database reads use the bundled SQLite library in process. | Last `session_info.name`, which rename sets through the reporter's `setSessionName`, otherwise first instruction line. |
+| Title | Transcript `custom-title`, then the latest `ai-title` that differs from the last `agent-name`, then `agent-name`, then `ai-title`; otherwise background job `name`, registry `name`, then first instruction line. Claude titles a session from its first message, then names a background job a second time and writes that label as both an `ai-title` and an `agent-name`, so the second step keeps the generated title; [`original_titles: false`](config.md#list-settings) skips it. Bare job/session ids do not count as names. A `custom-title` outranks an `agent-name` written after it, since a running session re-appends its own every turn. Dashboard and [CLI](cli.md#renaming-a-session) rename use native `/rename`; a manual name for an external interactive client appends `custom-title`. | `threads.name` (set over the daemon's `thread/name/set` on rename), then `threads.title` in `state_*.sqlite`, then legacy `session_index.jsonl`'s `thread_name`, then first rollout `UserMessage`. Database reads use the bundled SQLite library in process. | Last `session_info.name`, which rename sets through the reporter's `setSessionName`, otherwise first instruction line. |
 | Last reply | Background job `needsAsk.text` or `needs` while it waits on you, else its `detail`, otherwise first line of last assistant text. | Last assistant `response_item` message's `output_text`. | Last `text` block of the last assistant message. |
 | Input/output totals | Transcript `message.usage`, counted once per message id. Input includes cache reads and creation. | Latest `token_count.info.total_token_usage.input_tokens` and `output_tokens`; input includes cache reads. | Sum assistant `usage`: input + cacheRead + cacheWrite for input, output for output. `totalTokens` is not used. |
 | Context tokens | Last real message's input + cache creation + cache read, the same usage fields as statusLine. | Latest `token_count.info.last_token_usage.total_tokens`. | Those same three input counters on the last assistant message, as in pi's status line. |
 | Context window | Saved statusLine payload, described below. | Latest `token_count.info.model_context_window`. | Absent; the catalog's model window is not written in session files. |
 | Model | Last message with usage, `message.model`. | Latest `turn_context.model`. A later `thread_settings_applied` naming another model is `next_model` until the next `turn_context`, and the row shows `GPT-6 Astra → 5.6 Sol`; `model` stays the running turn's, since the running turn keeps its model and its price. | Last assistant message's `model`; `model_change` entries are not used. |
 | Plan | Last message with usage: a `msg_bdrk_` id is `bedrock`, `msg_vrtx_` is `vertex`; any other id is first-party and shows the signed-in account's `oauthAccount.planDisplayName` from `.claude.json`, such as `ultra`, else `organizationType` without its `claude_` prefix (`pro`, `max`, `team`, `enterprise`), or `api` with no account. The account is machine-wide, so a session started with `ANTHROPIC_API_KEY` while signed in shows the account's plan. Foundry ids are unverified and read as first-party. | `rate_limits.plan_type` on the latest `token_count` when reported, the ChatGPT plan such as `plus` or `pro`; otherwise `session_meta.model_provider`. An API key reports no plan type, so it shows `openai`. | Last assistant message's `provider`. A subscription signed in through pi shows its provider, such as `anthropic`, not the plan. |
-| Session cost | Saved statusLine `cost.total_cost_usd`, including reported zero, takes precedence over [response accounting](#cost-estimates). A [supervised run](jobs.md#results) reads the same two sources, since its session is an ordinary background session. | [Calculated estimate](#cost-estimates) from reported usage and cached provider/model prices, prefixed `~`. | Reported response costs and [fallback estimates](#cost-estimates) use the same accounting path as every harness. |
+| Session cost | Saved statusLine `cost.total_cost_usd`, including reported zero, takes precedence over [response accounting](#cost-estimates). A [supervised run](config.md#results) reads the same two sources, since its session is an ordinary background session. | [Calculated estimate](#cost-estimates) from reported usage and cached provider/model prices, prefixed `~`. | Reported response costs and [fallback estimates](#cost-estimates) use the same accounting path as every harness. |
 
 Claude `<synthetic>` messages are skipped. Missing usage and activity remain absent.
 OpenCode reads title/activity from `session.title`/`time_updated`, sums assistant input/cache
@@ -411,7 +411,7 @@ cones does not modify Claude settings or the statusLine command.
 
 ### Activity
 
-Each timestamped transcript line contributes one `lines` count. Other [metrics](jobs.md#activity):
+Each timestamped transcript line contributes one `lines` count. Other [metrics](config.md#activity):
 
 | Metric | Claude | Codex | pi |
 | --- | --- | --- | --- |
@@ -451,7 +451,7 @@ daemon's `thread/fork`, which answers with the new thread, and a client joins it
 resume. A remote Codex client refuses permission flags on resume and fork ("Permission
 overrides are not supported when resuming a remote task", 0.154 to 0.163), so a resumed thread
 keeps the settings it was started with, and the fork takes the
-[skip setting](jobs.md#composer-harnesses) as its approval policy and sandbox in that call.
+[skip setting](config.md#composer-harnesses) as its approval policy and sandbox in that call.
 
 For native shell commands, invoke the binary directly: aliases adding flags can turn a Claude
 subcommand into a prompt. Removed Claude jobs remain in native resume history; forgotten Codex
@@ -471,7 +471,7 @@ fails or takes over five seconds contributes nothing. Claude's background daemon
 Bedrock switch and `AWS_` values but not other names, which reach foreground harnesses alone, and
 a session reopened with `claude attach` runs on the daemon's own environment, whatever the folder
 exports. Only native settings reach both. Scheduled jobs keep their
-[cleared environment](jobs.md#environment).
+[cleared environment](config.md#environment).
 
 ### Composer identity
 
@@ -572,15 +572,15 @@ got past its trust or sign-in screen, so whether it takes the instruction remain
 Amp's sign-in question consumes it. Detached resume of a Claude or Codex launch remains
 unverified.
 
-Model/provider settings follow [configuration](jobs.md#composer-harnesses). Claude and pi take
+Model/provider settings follow [configuration](config.md#composer-harnesses). Claude and pi take
 effort flags; Codex and OpenCode receive none. Codex's daemon keeps its configured provider,
-so [`codex_provider`](jobs.md#codex-provider) runs another provider in a sibling home, and a different
+so [`codex_provider`](config.md#codex-provider) runs another provider in a sibling home, and a different
 provider region requires another native home. Permissions remain native.
 
 ### Supervised execution
 
 Claude and Codex have execution adapters. Claude validates native version `>=2.1, <3` and
-required flags before using the [run contract](jobs.md#what-the-harness-is-told). A Codex job
+required flags before using the [run contract](config.md#what-the-harness-is-told). A Codex job
 is a daemon thread started the way `cones launch` starts one; it was verified on Codex 0.163
 for a manual and a scheduled run, a timeout, a stop and an orphaned supervisor. Codex reports
 no separate request for input, so a Codex run never ends `input`. Jobs selecting any other

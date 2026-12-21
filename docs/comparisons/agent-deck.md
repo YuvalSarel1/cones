@@ -49,6 +49,6 @@ Source and documentation review; live flows untested.
 [cones-history]: ../dashboard.md#history
 [cones-harness]: ../harness.md
 [deck-permissions]: https://github.com/asheshgoplani/agent-deck/blob/3b41e36de82d89f84a951e5c0f490fc6e1973c41/internal/session/userconfig.go#L2262-L2269
-[cones-jobs]: ../jobs.md#what-the-harness-is-told
+[cones-jobs]: ../config.md#what-the-harness-is-told
 [deck-base]: https://github.com/asheshgoplani/agent-deck/commit/3b41e36de82d89f84a951e5c0f490fc6e1973c41
 [deck-release]: https://github.com/asheshgoplani/agent-deck/releases/tag/v1.16.16

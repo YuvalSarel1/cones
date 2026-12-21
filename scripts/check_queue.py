@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Shared check slots across checkouts, using the kernel lock available on macOS.
 
-Compiling and running tests take different leases. Two builds may run at once,
-at background priority; a test run is exclusive, because wall-clock tests flake
+Compiling and running tests take different leases. Two builds may run at once.
+A test run is exclusive, because wall-clock tests flake
 under load. `check.lock` is the lock every older wrapper takes exclusively for its
 whole gate, so builds hold it shared and test runs hold it exclusively.
 """
@@ -121,8 +121,7 @@ def test_threads():
 
 
 def build_jobs():
-    # Background QoS keeps a build on the efficiency cores, so more jobs than
-    # there are of those only queue inside rustc.
+    # Keep the same per-build budget even when macOS can use faster cores.
     try:
         count = subprocess.check_output(
             ["/usr/sbin/sysctl", "-n", "hw.perflevel1.logicalcpu"],
@@ -165,7 +164,12 @@ def lease(kind, stage, command):
         take(lock, fcntl.LOCK_SH, waiter, [lock_path])
         fcntl.flock(turnstile, fcntl.LOCK_UN)
         env.setdefault("CARGO_BUILD_JOBS", build_jobs())
-        command = [*BACKGROUND, *command]
+        if sys.platform == "darwin" and stage in ("clippy", "build"):
+            # These builds already exclude test runs. Let rustc use performance
+            # cores even when a background agent started the check.
+            os.setpriority(PRIO_DARWIN_PROCESS, 0, 0)
+        else:
+            command = [*BACKGROUND, *command]
     else:
         take(turnstile, fcntl.LOCK_EX, waiter, [lock_path, *slot_paths])
         take(lock, fcntl.LOCK_EX, waiter, [lock_path, *slot_paths])
@@ -237,7 +241,7 @@ def gate_checkout(checkout, mode, env):
     checkout. Returns the lock descriptor, which the gate and everything it runs
     inherit, the checkout to run the gate in, and the time spent waiting.
     """
-    if (mode not in ("all", "clippy", "test", "stress") or "CARGO_TARGET_DIR" in env
+    if (mode not in ("all", "changed", "clippy", "test", "ci", "stress") or "CARGO_TARGET_DIR" in env
             or not (checkout / ".git").is_file() or (checkout / "target").exists()):
         return None, checkout, 0.0
     root = state_dir()
@@ -337,7 +341,11 @@ def main():
             return 0
     env = os.environ.copy()
     env["CONES_CHECK_PARENT"] = str(os.getpid())
-    env.setdefault("RUST_TEST_THREADS", test_threads())
+    if sys.argv[2] == "ci":
+        # Set this in the supervisor so usage.json reports what the tests use.
+        env["RUST_TEST_THREADS"] = "3"
+    else:
+        env.setdefault("RUST_TEST_THREADS", test_threads())
     log_dir = Path(tempfile.mkdtemp(prefix="cones-check.", dir=env.get("TMPDIR")))
     env["CONES_CHECK_LOG_DIR"] = str(log_dir)
     slot, build, waited = gate_checkout(checkout, sys.argv[2], env)
@@ -391,6 +399,8 @@ def main():
         stages = leases(log_dir)
         queue_wait = sum(entry["wait_s"] for entry in stages)
         metrics = {
+            "checkout": str(checkout),
+            "mode": sys.argv[2],
             "queue_wait_s": queue_wait,
             "elapsed_s": time.monotonic() - started - queue_wait,
             "child_cpu_s": usage.ru_utime + usage.ru_stime,

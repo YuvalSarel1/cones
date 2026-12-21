@@ -37,6 +37,6 @@ Its source was not inspected and it was not run. cones: `0ae263f`.
 [am-compare]: https://agent-manager.dev/compare/#claude-code-tmux
 [c-harness]: ../harness.md
 [c-history]: ../dashboard.md#history
-[c-jobs]: ../jobs.md
+[c-jobs]: ../config.md
 [c-dashboard]: ../dashboard.md
 [c-viewer]: ../dashboard.md#viewer

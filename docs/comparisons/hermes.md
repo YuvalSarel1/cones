@@ -44,7 +44,7 @@ snapshot features were not audited against a release.
 [h-cron]: https://hermes-agent.nousresearch.com/docs/user-guide/features/cron
 [h-providers]: https://hermes-agent.nousresearch.com/docs/integrations/providers
 [h-tools]: https://hermes-agent.nousresearch.com/docs/user-guide/features/tools
-[c-jobs]: ../jobs.md
+[c-jobs]: ../config.md
 [c-harness]: ../harness.md
 [h-sessions]: https://github.com/NousResearch/hermes-agent/blob/3c6c132366cf6d4650372e911d57e9b05efb1c8d/website/docs/user-guide/sessions.md
 [c-registry]: ../../src/harness/spec.rs

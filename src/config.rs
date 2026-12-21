@@ -586,7 +586,7 @@ pub fn column_set(key: &str) -> (&'static [&'static str], &'static [&'static str
     }
 }
 
-/// Activity settings; omitted fields use built-ins. See docs/jobs.md.
+/// Activity settings; omitted fields use built-ins. See docs/config.md.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Activity {
@@ -878,7 +878,8 @@ fn migrated(text: &str, from: u32) -> String {
 
 fn parse(path: &Path) -> Result<JobsFile> {
     let mut text = fs::read_to_string(path)?;
-    let found: Version = serde_yaml::from_str(&text).context("invalid jobs.yaml")?;
+    let found: Version =
+        serde_yaml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
     if found.version < VERSION {
         text = migrated(&text, found.version);
         // Write it back so the file says what it means, but a file cones cannot rewrite
@@ -886,10 +887,11 @@ fn parse(path: &Path) -> Result<JobsFile> {
         // end up beside the new ones.
         let _ = save(path, text.clone());
     }
-    let mut doc: JobsFile = serde_yaml::from_str(&text).context("invalid jobs.yaml")?;
+    let mut doc: JobsFile =
+        serde_yaml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
     ensure!(
         doc.version == VERSION,
-        "unsupported jobs version {}; expected {VERSION}",
+        "unsupported settings version {}; expected {VERSION}",
         doc.version
     );
     for (key, set) in [
@@ -1238,6 +1240,25 @@ pub fn write_job(path: &Path, old: Option<&str>, job: Option<&Job>) -> Result<()
 }
 
 /// Read defaults, returning an empty policy if the file is missing or invalid.
+/// The settings file when `--config` names none: `~/.cones/config.yaml`, or the `jobs.yaml`
+/// that held the same settings under its older name. Neither is moved or rewritten, and with
+/// both present cones cannot know which one the owner edits, so it refuses.
+pub fn default_path() -> Result<PathBuf> {
+    let dir = dirs::home_dir()
+        .context("cannot locate home directory")?
+        .join(".cones");
+    let (config, jobs) = (dir.join("config.yaml"), dir.join("jobs.yaml"));
+    match (config.exists(), jobs.exists()) {
+        (true, true) => bail!(
+            "both {} and {} exist; delete the one you no longer use, or pass --config",
+            config.display(),
+            jobs.display()
+        ),
+        (false, true) => Ok(jobs),
+        _ => Ok(config),
+    }
+}
+
 pub fn defaults(path: &Path) -> Policy {
     parse(path).map(|d| d.defaults).unwrap_or_default()
 }
@@ -1512,7 +1533,8 @@ pub fn write_setting(path: &Path, key: &str, value: Option<&str>) -> Result<()> 
     }
     let text =
         fs::read_to_string(path).unwrap_or_else(|_| format!("version: {VERSION}\njobs: []\n"));
-    let mut doc: Mapping = serde_yaml::from_str(&text).context("invalid jobs.yaml")?;
+    let mut doc: Mapping =
+        serde_yaml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
     let value = value
         .map(|raw| match serde_yaml::from_str::<Value>(raw) {
             // YAML reads a bare `#ff8800` as a comment; on a command line it is the colour.
@@ -1776,7 +1798,7 @@ fn save(path: &Path, text: String) -> Result<()> {
 
 pub fn read_jobs(path: &Path) -> Result<Vec<ResolvedJob>> {
     let path =
-        fs::canonicalize(path).with_context(|| format!("read jobs file {}", path.display()))?;
+        fs::canonicalize(path).with_context(|| format!("read settings file {}", path.display()))?;
     let doc = parse(&path)?;
     let mut names = BTreeSet::new();
     doc.jobs

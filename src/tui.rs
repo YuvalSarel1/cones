@@ -5085,7 +5085,8 @@ impl JobForm {
             ),
             JobRow::Ask(Step::Name) => (
                 "name",
-                "the job's name in jobs.yaml and the scheduler: letters, digits, - or _".to_owned(),
+                "the job's name in the settings file and the scheduler: letters, digits, - or _"
+                    .to_owned(),
             ),
             JobRow::Head => (
                 "runs",
@@ -5526,7 +5527,7 @@ const FIELDS: [Field; 81] = [
         name: "activity.bound",
         short: "chart scale",
         hint: "How activity is scaled across sessions.",
-        long: "fleet: busiest bucket on screen. row: each row's busiest bucket. log: fleet on a log scale. A number in jobs.yaml sets the count for a full bar.",
+        long: "fleet: busiest bucket on screen. row: each row's busiest bucket. log: fleet on a log scale. A number in the settings file sets the count for a full bar.",
         builtin: "fleet",
         input: Answer::Pick(&["-", "fleet", "row", "log"]),
     },
@@ -13068,7 +13069,7 @@ impl App {
 
     fn me(&self) -> Command {
         let mut c = Command::new(&self.exe);
-        c.arg("--jobs")
+        c.arg("--config")
             .arg(&self.jobs_path)
             .arg("--state-dir")
             .arg(&self.state);
