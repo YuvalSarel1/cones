@@ -229,6 +229,11 @@ fn uninstall_while_somebody_writes() {
     let inbox = f.agents().join(format!("{n}/inbox"));
     wait_until("its inbox", || inbox.exists());
     let mut writer = fs::OpenOptions::new().append(true).open(&inbox).unwrap();
+    // The service is stopped first, so it cannot take what is written before the uninstall.
+    let service = fs::read_to_string(f.home().join("launchd/local.cones-folder.pid")).unwrap();
+    unsafe { libc::kill(service.trim().parse().unwrap(), libc::SIGKILL) };
+    wait_until("the service to end", || !alive(service.trim()));
+    writer.write_all(b"say in time\n").unwrap();
     let out = folder(&f, &["uninstall"]);
     assert!(out.status.success(), "{}", stderr(&out));
     writer.write_all(b"say too late\n").unwrap();
@@ -243,6 +248,25 @@ fn uninstall_while_somebody_writes() {
         .filter_map(|p| fs::read_to_string(f.state().join("folder/orphans").join(p)).ok())
         .collect();
     assert!(kept.contains("say too late"), "{kept:?}");
+}
+
+#[test]
+fn uninstall_leaves_no_empty_inbox_behind() {
+    let f = Folder::new();
+    assert!(folder(&f, &["install"]).status.success());
+    let n = ready(&f, "say ready");
+    wait_until("its inbox", || {
+        f.agents().join(format!("{n}/inbox")).exists()
+    });
+    let out = folder(&f, &["uninstall"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!f.agents().exists(), "the folder went");
+    let at = f.state().join("folder/orphans");
+    let empty: Vec<_> = walk(&at)
+        .into_iter()
+        .filter(|p| fs::metadata(at.join(p)).is_ok_and(|m| m.is_file() && m.len() == 0))
+        .collect();
+    assert!(empty.is_empty(), "{empty:?}");
 }
 
 #[test]

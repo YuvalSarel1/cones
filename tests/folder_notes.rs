@@ -715,3 +715,50 @@ fn wait_after_an_inbox_note_waits_for_it() {
         stderr(&out)
     );
 }
+
+/// Claude that bypasses prompts without `crossSessionInbound: accept` holds a note for its user's
+/// approval: mail and the ledger say held until the approved note arrives, then delivered.
+#[test]
+fn a_held_note_is_held_until_its_user_approves_it() {
+    let mut f = Folder::new();
+    let jobs = f.home().join("jobs.yaml");
+    let config = fs::read_to_string(&jobs).unwrap().replace(
+        "defaults:\n",
+        "defaults:\n  claude_skip_permissions: true\n",
+    );
+    fs::write(&jobs, config).unwrap();
+    fs::write(f.claude().join("settings.json"), "{}").unwrap();
+    f.start_serve();
+    let (id, n) = ready(&f);
+    let calls = fs::read_to_string(f.home().join("claude-calls.jsonl")).unwrap();
+    assert!(calls.contains("--dangerously-skip-permissions"), "{calls}");
+    let out = f.cones(&["folder", "send", &n, "say held"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    wait_until("mail says the note is held", || {
+        f.read(&format!("{n}/mail")).is_some_and(|m| {
+            m.contains(", held: the agent waits for you to approve it\nsay held\n")
+        })
+    });
+    assert!(
+        f.read(&format!("{n}/status"))
+            .unwrap()
+            .starts_with("needs you: approve message from another session"),
+    );
+    let out = f.cones(&["folder", "wait", &n]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let notes = journal(&f, &id);
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].held && matches!(notes[0].phase, Phase::Sent { .. }));
+
+    fs::write(f.home().join("fake-approve"), "").unwrap();
+    wait_until("the approved note's answer", || {
+        f.last_answer(&id).as_deref() == Some("held")
+    });
+    wait_until("mail says delivered", || {
+        f.read(&format!("{n}/mail"))
+            .is_some_and(|m| m.contains(", delivered\nsay held\n") && !m.contains("held:"))
+    });
+    let notes = journal(&f, &id);
+    assert!(!notes[0].held && matches!(notes[0].phase, Phase::Sent { .. }));
+    assert_eq!(f.read(&format!("{n}/inbox.unsent")), None);
+}

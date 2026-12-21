@@ -41,6 +41,9 @@ pub struct Note {
     pub text: String,
     pub at: SystemTime,
     pub phase: Phase,
+    /// Sent, and the recipient holds it until its user approves it.
+    #[serde(default)]
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

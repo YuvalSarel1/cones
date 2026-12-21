@@ -111,6 +111,11 @@ The same holds for a note an agent took but had not read when it ended. A comple
 turn alone does not end the wait for a new note. The daemon must report that it released
 the thread before cones treats it as gone.
 
+Claude started with `claude_skip_permissions` and without `"crossSessionInbound": "accept"` in its
+settings holds a note from another session until its user approves it. Until then `mail` says
+`held: the agent waits for you to approve it`, `status` says `needs you: approve message from
+another session`, and `wait` exits 1 with that line. The note becomes `delivered` once it arrives.
+
 A pi or OpenCode client that switches conversations gets a different folder number. Notes in the
 old inbox stay with the original conversation.
 
@@ -149,8 +154,8 @@ the plist and the service launchd has loaded must run a `cones` binary's `folder
 `STATE_DIR`; a plist with another label or program, a loaded service running another program, or
 a loaded service with no plist is refused.
 
-`cones folder uninstall` boots the service out and moves every `inbox` and `inbox.unsent`, drafts'
-included, and every taken inbox file to `STATE_DIR/folder/orphans/`, by rename, so a writer that
+`cones folder uninstall` boots the service out and moves every `inbox` and `inbox.unsent` that
+holds text, and every one of a draft, and every taken inbox file to `STATE_DIR/folder/orphans/`, by rename, so a writer that
 still holds one keeps writing to the moved file and a reinstall delivers or launches none of it. A
 note picked up from a taken file but not yet delivered becomes unsent. A taken file is named
 `taken.SEQ.RANGE.OWNER.TIME`. RANGE is SENT when its first SENT bytes were handed to session OWNER,

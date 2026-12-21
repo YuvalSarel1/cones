@@ -101,6 +101,29 @@ pub(super) fn carries(harness: &str, event: &serde_json::Value, want: &str) -> b
 }
 
 impl Source {
+    /// Claude 2.1.353 that bypasses prompts, without `crossSessionInbound: accept`, keeps a peer
+    /// note until its user approves it and says so in a system record.
+    // ponytail: any such record after the note's offset counts; the record names no note.
+    fn held(&self, offset: u64) -> bool {
+        if self.harness != "claude" {
+            return false;
+        }
+        let Ok(mut file) = output::open_read(&self.path) else {
+            return false;
+        };
+        file.seek(SeekFrom::Start(offset)).is_ok()
+            && BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+                .any(|v| {
+                    v["type"] == "system"
+                        && v["content"]
+                            .as_str()
+                            .is_some_and(|c| c.starts_with("Held peer message"))
+                })
+    }
+
     fn of(row: &Session, claude: &Path) -> Result<Option<Self>> {
         let path = if row.harness == "opencode" {
             opencode::session_database(
@@ -374,6 +397,10 @@ fn settle(
                     .source
                     .as_ref()
                     .and_then(|s| s.receipt(offset, start, record).ok().flatten());
+                let held = record.read_through.is_none()
+                    && !interrupted
+                    && record.source.as_ref().is_some_and(|s| s.held(offset));
+                let was = std::mem::replace(&mut record.note.held, held);
                 record.note.phase = if record.read_through.is_some() {
                     Phase::Sent { offset }
                 } else if interrupted {
@@ -391,6 +418,8 @@ fn settle(
                     .is_ok_and(|age| age >= Duration::from_secs(60))
                 {
                     unclear("agent is idle and has not read it")
+                } else if held != was {
+                    Phase::Sent { offset }
                 } else {
                     continue;
                 };
@@ -520,6 +549,7 @@ fn enqueue(
             text: text.to_owned(),
             at: SystemTime::now(),
             phase: Phase::Queued,
+            held: false,
         },
         pickup: pickup.map(str::to_owned),
         source: Source::of(row, claude)?,
