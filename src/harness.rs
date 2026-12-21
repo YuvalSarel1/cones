@@ -998,7 +998,9 @@ pub(crate) fn message_from(
             // A busy Codex thread takes the note into its running turn, as its TUI does when the
             // owner types mid-turn; only an idle thread or a turn that refuses it is queued.
             let mut notice = String::new();
-            if spec.kind == HarnessKind::Codex {
+            // A folder note keeps its queue: the queue carries the sender and the folder's
+            // delivery checks, which a steer would skip.
+            if spec.kind == HarnessKind::Codex && matches!(sender, Origin::Plain(_)) {
                 use crate::codex::control::{Steer, steer};
                 // ponytail: an unreachable daemon falls back to the queue, which reports its own failure
                 match steer(home, &session.session_id, text).unwrap_or(Steer::Idle) {
