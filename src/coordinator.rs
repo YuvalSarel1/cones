@@ -655,12 +655,12 @@ pub fn send(folder: &Folder, id: &str, text: &str, greet: bool) -> Result<String
     };
     let note = format!("[{}] {text}\n{reply}", sender(folder, &fleet_rows, greet));
     let home = crate::harness::home_of(row, &folder.claude);
-    crate::harness::message(row, &home, &folder.state, &note, me)?;
+    let notice = crate::harness::message(row, &home, &folder.state, &note, me)?;
     if greet {
         greeted.push(id.to_owned());
         write_atomically(&greeted_path, &serde_json::to_string(&greeted)?)?;
     }
-    Ok(sent(row))
+    Ok(sent(row) + &notice)
 }
 
 /// What the sender is told once the harness took the note. Claude Code can hold a note sent to a
@@ -700,8 +700,9 @@ pub fn send_direct(
         ),
         None => format!("[another agent, not the owner] {text}"),
     };
-    crate::harness::message(row, &crate::harness::home_of(row, claude), state, &note, me)?;
-    Ok(sent(row))
+    let notice =
+        crate::harness::message(row, &crate::harness::home_of(row, claude), state, &note, me)?;
+    Ok(sent(row) + &notice)
 }
 
 /// How the note introduces its sender. Only the folder's claim holder may call itself the

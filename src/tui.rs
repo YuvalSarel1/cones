@@ -16520,15 +16520,19 @@ impl App {
                     SessionAction::Send => {
                         let session = session.context("the session left the list")?;
                         // The owner's own words, as typed into the session itself.
-                        harness::message(
+                        let notice = harness::message(
                             &session,
                             &harness::home_of(&session, &claude),
                             &state,
                             &text,
                             None,
                         )?;
+                        let mut message = format!("sent to {}", session.session_id);
+                        if !notice.is_empty() {
+                            message = format!("{message}; {}", notice.trim());
+                        }
                         Ok(ActionResult {
-                            message: format!("sent to {}", session.session_id),
+                            message,
                             answer: None,
                         })
                     }
@@ -16827,7 +16831,7 @@ impl App {
                                     Carry on where you left off.";
                         let home = harness::home_of(row, &claude);
                         match harness::message(row, &home, &state, note, None) {
-                            Ok(()) => return,
+                            Ok(_) => return,
                             Err(e) => error = format!("{e:#}"),
                         }
                     }

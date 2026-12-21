@@ -907,14 +907,15 @@ pub fn home_of(session: &crate::fleet::Session, claude: &Path) -> PathBuf {
 /// A harness with no `message` operation cannot be written to from here and says so. Faking it
 /// by typing into the session's terminal would put words in the owner's input line, which is
 /// not a message from a peer and is not cones' to do.
-/// `sender` is the listed session the note comes from, when cones could place it.
+/// `sender` is the listed session the note comes from, when cones could place it. Returns what
+/// the sender should be told beyond the delivery itself, empty when there is nothing.
 pub fn message(
     session: &crate::fleet::Session,
     home: &Path,
     state: &Path,
     text: &str,
     sender: Option<&crate::fleet::Session>,
-) -> Result<()> {
+) -> Result<String> {
     let spec = by_name(&session.harness).context("unknown session harness")?;
     let operation = spec.operations.message.as_ref().with_context(|| {
         format!(
@@ -929,7 +930,8 @@ pub fn message(
                 home,
                 &envelope(text, sender),
                 &peer_inbox.protocols,
-            );
+            )
+            .map(|()| String::new());
         }
         spec::Message::Reporter { .. } => {
             return reporter_send(
@@ -937,7 +939,8 @@ pub fn message(
                 state,
                 serde_json::json!({"text": text}),
                 std::time::Duration::ZERO,
-            );
+            )
+            .map(|_| String::new());
         }
         spec::Message::Unavailable { unavailable } => {
             bail!("a note cannot reach {}: {unavailable}", spec.name)
@@ -949,6 +952,23 @@ pub fn message(
             &operation.args
         }
     };
+    // A busy Codex thread takes the note into its running turn, as its TUI does when the owner
+    // types mid-turn; only an idle thread or a turn that refuses it goes through the queue.
+    let mut notice = String::new();
+    if spec.kind == HarnessKind::Codex {
+        use crate::codex::control::{Steer, steer};
+        // ponytail: an unreachable daemon falls back to the queue, which reports its own failure
+        match steer(home, &session.session_id, text).unwrap_or(Steer::Idle) {
+            Steer::Steered => return Ok(notice),
+            Steer::Idle => {}
+            Steer::Refused(reason) => {
+                notice = format!(
+                    "queued: the running turn did not take the note ({reason}), \
+                     so it runs when that turn ends\n"
+                )
+            }
+        }
+    }
     let name = spec.kind.to_string();
     let path = executable(&name, &launch_path())
         .ok_or_else(|| anyhow::anyhow!("{name} not found on the launch PATH"))?;
@@ -984,7 +1004,7 @@ pub fn message(
         crate::codex::control::deliver(home, &session.session_id)
             .with_context(|| format!("{} did not take the note", session.session_id))?;
     }
-    Ok(())
+    Ok(notice)
 }
 
 /// Name a session the way its harness's own rename does, as the dashboard's ctrl+n does.

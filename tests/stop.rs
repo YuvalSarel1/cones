@@ -657,6 +657,29 @@ pub(crate) fn codex_daemon_in(home: &Path, loaded: &[&str]) -> Calls {
                         let _ = fs::remove_file(dir.join("queued"));
                         json!({"turn": {"id": "turn-2", "status": "inProgress"}})
                     }
+                    // The running turn records what it was steered with in `steered`;
+                    // `nosteer` stands for a Codex without the method.
+                    "turn/steer" if dir.join("nosteer").exists() => {
+                        let reply = json!({"id": request["id"],
+                            "error": {"code": -32601, "message": "unknown method"}});
+                        socket
+                            .send(Message::Text(reply.to_string().into()))
+                            .unwrap();
+                        continue;
+                    }
+                    "turn/steer" => {
+                        let params = &request["params"];
+                        assert_eq!(params["expectedTurnId"], "turn-1");
+                        let mut steered = fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(dir.join("steered"))
+                            .unwrap();
+                        use std::io::Write;
+                        writeln!(steered, "{}", params["input"][0]["text"].as_str().unwrap())
+                            .unwrap();
+                        json!({"turnId": "turn-1"})
+                    }
                     "thread/name/set" => json!({}),
                     // A fork is written before the reply, as Codex 0.163.0 writes it.
                     "thread/fork" => {
@@ -994,6 +1017,8 @@ fn a_note_sent_after_a_codex_stop_starts_a_turn_or_the_send_fails() {
         [
             "thread/loaded/list",
             "thread/turns/list",
+            "thread/loaded/list",
+            "thread/turns/list",
             "thread/queue/list",
             "thread/queue/start"
         ],
@@ -1018,6 +1043,68 @@ fn a_note_sent_after_a_codex_stop_starts_a_turn_or_the_send_fails() {
         "{}",
         text(&out.stderr)
     );
+    assert!(!methods(&calls).iter().any(|m| m == "thread/queue/start"));
+}
+
+/// A note to a Codex thread that is working reaches the running turn at once, as the owner's
+/// own words do when typed into its TUI mid-turn, instead of waiting in the queue for the turn
+/// to end and then acting on stale context. A Codex that cannot steer queues the note and the
+/// sender is told it waits.
+#[test]
+fn a_note_to_a_busy_codex_thread_lands_in_its_running_turn() {
+    let f = Fixture::new();
+    let bin = f.root.path().join(".local/bin/codex");
+    fs::write(&bin, CODEX).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "019a12fc-17d9-7af2-bc5a-92de2ec06074";
+    codex_thread(&f, id);
+    let calls = codex_daemon(&f, &[id]);
+    let control = f.root.path().join(".codex/app-server-control");
+
+    let out = f.cones(&["send", id, "rebase onto main first"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), format!("sent to {id} (codex)\n"));
+    assert_eq!(
+        methods(&calls),
+        ["thread/loaded/list", "thread/turns/list", "turn/steer"],
+        "the note goes into the running turn, never the queue"
+    );
+    let steer = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|call| call["method"] == "turn/steer")
+        .cloned()
+        .unwrap();
+    assert_eq!(steer["params"]["threadId"], id);
+    assert_eq!(steer["params"]["input"][0]["type"], "text");
+    let steered = fs::read_to_string(control.join("steered")).unwrap();
+    assert!(
+        steered.starts_with("[another agent, not the owner] rebase onto main first"),
+        "the note keeps its sender: {steered}"
+    );
+    assert!(!control.join("queued").exists());
+
+    let f = Fixture::new();
+    let bin = f.root.path().join(".local/bin/codex");
+    fs::write(&bin, CODEX).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    codex_thread(&f, id);
+    let calls = codex_daemon(&f, &[id]);
+    let control = f.root.path().join(".codex/app-server-control");
+    fs::write(control.join("nosteer"), "").unwrap();
+    let out = f.cones(&["send", id, "rebase onto main first"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "sent to {id} (codex)\nqueued: the running turn did not take the note \
+             (turn/steer: unknown method), so it runs when that turn ends\n"
+        )
+    );
+    let queued = fs::read_to_string(control.join("queued")).unwrap();
+    assert!(queued.contains("rebase onto main first"), "{queued}");
+    assert!(!control.join("steered").exists());
     assert!(!methods(&calls).iter().any(|m| m == "thread/queue/start"));
 }
 

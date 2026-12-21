@@ -375,7 +375,9 @@ roster, greeting or inbox; [`cones comms`](#comms) adds those for agents sharing
 
 `sent to ID` means the harness took the note. For a Claude session that skips permission
 prompts, `send` and `comms send` add that it may not have been read:
-[Claude Code can hold it](harness.md#message-delivery) until its user approves it.
+[Claude Code can hold it](harness.md#message-delivery) until its user approves it. A busy
+Codex thread reads the note inside its running turn; when that turn refuses it, the output adds
+a `queued:` line saying the note runs when the turn ends.
 
 ### Stopping a session
 
@@ -598,7 +600,7 @@ the inbox. [The wake loop](architecture.md#the-wake-loop) explains baseline and 
 
 `STATE_DIR/coordinator/folders/<sha256 of absolute folder>` holds `status.json`, `inbox.jsonl`,
 `inbox.ack`, `wait.json`, `greeted.json`, `watcher.json` and `folder.lock`. State survives the
-requesting session. Codex delivery requires the recipient home's daemon with `queue --thread`.
+requesting session. Codex delivery requires the recipient home's daemon, which steers a busy thread's running turn and queues for an idle one with `queue --thread` ([message delivery](harness.md#message-delivery)).
 
 ## Bundled skills
 
