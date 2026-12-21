@@ -957,9 +957,8 @@ pub fn message(
     let mut notice = String::new();
     if spec.kind == HarnessKind::Codex {
         use crate::codex::control::{Steer, steer};
-        match steer(home, &session.session_id, text)
-            .with_context(|| format!("offering the note to {}", session.session_id))?
-        {
+        // ponytail: an unreachable daemon falls back to the queue, which reports its own failure
+        match steer(home, &session.session_id, text).unwrap_or(Steer::Idle) {
             Steer::Steered => return Ok(notice),
             Steer::Idle => {}
             Steer::Refused(reason) => {
