@@ -498,7 +498,7 @@ fn index_summary(s: &cones::history_api::IndexStatus) -> String {
     )
 }
 
-/// `cones config` prints this ahead of docs/jobs.md, so the reference stays the one in docs/.
+/// `cones config` prints this ahead of docs/config.md, so the reference stays the one in docs/.
 const CONFIG_GUIDE: &str = "\
 # Changing cones settings
 
@@ -1350,7 +1350,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     "{}",
                     CONFIG_GUIDE.replace("__JOBS__", &jobs_path.display().to_string())
                 );
-                print!("{}", include_str!("../docs/jobs.md"));
+                print!("{}", include_str!("../docs/config.md"));
             }
             Ok(0)
         }

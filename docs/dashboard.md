@@ -1,9 +1,9 @@
 # The dashboard
 
-[README](../README.md) · [Configuration and runs](jobs.md) · [Harness support](harness.md) · [Commands](cli.md)
+[README](../README.md) · [Configuration and runs](config.md) · [Harness support](harness.md) · [Commands](cli.md)
 
 `cones` shows native sessions and recent runs, including sessions started elsewhere. No jobs
-file is needed. This guide covers controls; [configuration](jobs.md) owns field names,
+file is needed. This guide covers controls; [configuration](config.md) owns field names,
 defaults and accepted values.
 
 ## Navigation
@@ -40,7 +40,7 @@ a separate setting.
 | `shift+enter` | Open the selection fullscreen once; insert a line break with text. Alt+Enter is also accepted. |
 | `tab` | Complete a directory path in the composer; otherwise enter the pane. Native viewer behavior is below. |
 | `→` | With an empty composer, enter the pane or open the session fullscreen if the pane is off. |
-| `ctrl+e` | With an empty composer on a session, unfold every [column value](jobs.md#list-settings) and its id, pid, start time, transcript and fork parent under the row, grouped as agent, usage, time, process, source and reply; again, or moving, folds them. On a job, edit it. |
+| `ctrl+e` | With an empty composer on a session, unfold every [column value](config.md#list-settings) and its id, pid, start time, transcript and fork parent under the row, grouped as agent, usage, time, process, source and reply; again, or moving, folds them. On a job, edit it. |
 | `ctrl+z` | Return from a viewer or screen to the list. |
 | `ctrl+\` | Toggle the pane; in a focused screen, switch split/fullscreen. Also `ctrl+4`. |
 | `esc` | Cancel the current action or draft, then back out; with nothing left, a second press within 1.5 seconds quits. Native viewers receive Escape. |
@@ -77,7 +77,7 @@ Open `new job`, or submit a drafted instruction on the Jobs menu button. The wiz
 | `where` | Directory, initially the selection's. Tab completes paths. |
 | `when` | `once`, `hourly`, `daily`, `weekdays`, `weekly` or `cron`. |
 | `at` | `09:00` for daily/weekdays, `mon 09:00` for weekly, or a five-field cron. Hourly uses `0 * * * *`. |
-| `name` | Task slug until edited; follows the [job name rules](jobs.md#job-fields-and-defaults). |
+| `name` | Task slug until edited; follows the [job name rules](config.md#job-fields-and-defaults). |
 
 Arrows select answers, Enter accepts, and Escape cancels. Backspace on an empty answer goes
 back. Untouched answers keep their defaults. A `once` task uses the first job's policy or the
@@ -85,7 +85,7 @@ built-in policy and creates no job. Scheduled tasks expose overrides in `runs`; 
 restores inheritance and Enter on a setting saves.
 
 Saving validates the file and updates only the chosen job block, preserving comments and
-formatting. Save and delete [install schedules](jobs.md#schedules). Errors keep the form open.
+formatting. Save and delete [install schedules](config.md#schedules). Errors keep the form open.
 
 ### Columns
 
@@ -103,7 +103,7 @@ remembers its cursor. Up past the first column reaches the tabs; Left/Right swit
 Click a checkbox to toggle visibility or a row to select it. `[x]` shows visibility, the
 number shows saved order, and `›` shows focus. Every change saves that table's setting and
 updates the display. A failed save retains the previous selection. An explicit empty set
-hides all optional columns; reset removes the override. See [column values](jobs.md#list-settings).
+hides all optional columns; reset removes the override. See [column values](config.md#list-settings).
 
 ### Config
 
@@ -155,7 +155,7 @@ stay in one column: a folder's own rows, then its tags, `├─` for each and `�
 with a tag's rows one level further in. A linked Git worktree's sessions sit in their
 repository's folder under a heading of its own, `└─ ⑂ NAME`, at the tags' level. A worktree
 session listed elsewhere, under a tag, names its worktree dim after its title,
-`fix pager · in ⑂ NAME`. [`worktrees: inline`](jobs.md#list-settings) lists every
+`fix pager · in ⑂ NAME`. [`worktrees: inline`](config.md#list-settings) lists every
 worktree session that way, among its repository's own, and `worktrees: folder` lists every
 worktree as a folder of its own instead. Every heading counts its sessions that are working, at a shell,
 waiting for input, failed or done, in the header's marks and colours, after its name; idle
@@ -165,12 +165,12 @@ Folder and tag headings take the cursor. With nothing typed, `←` on a heading 
 on a folded tag folds its folder too, and `←` on a session does nothing. A folded heading keeps its counts, says
 how many sessions it hides, `· 3 folded`, and takes the cursor; `→` or Enter unfolds it. Folds
 are kept in `state/folded.json` across restarts. State grouping does not fold. Actions use the actual working directory. Sessions sort oldest first by reported start, with unknown starts last;
-[`sort`](jobs.md#list-settings) can order them by last activity or by hand instead. Forks
+[`sort`](config.md#list-settings) can order them by last activity or by hand instead. Forks
 follow visible parents. A job's run sits among the sessions in its folder, titled `◆ JOB` and
 drawn as its agent's session row, cpu and activity chart included, while its agent is listed, while it is supervised and until its
 finish is read. The [Jobs](#jobs) screen keeps the full run list.
 
-[Column settings](jobs.md#list-settings) control each table independently. Identity and row
+[Column settings](config.md#list-settings) control each table independently. Identity and row
 icons stay visible. The default last reply column hides with the pane open; an explicit
 selection keeps it. Columns grow to fit changing values and refit when a row joins or leaves; `whole_columns`
 controls clipping in narrow lists. Times display in the local timezone.
@@ -226,7 +226,7 @@ The row disappears while the action runs and returns if it fails.
 | --- | --- |
 | Live session | Its [native stop or removal](harness.md#native-actions). |
 | Settled Claude background | Remove the job record; retain the transcript. |
-| Run | Remove its session as a session row is removed, stop a run still supervised, and hide the run; retain output and ledger. A refused removal hides nothing. Restore through the [hidden file](jobs.md#stored-files). |
+| Run | Remove its session as a session row is removed, stop a run still supervised, and hide the run; retain output and ledger. A refused removal hides nothing. Restore through the [hidden file](config.md#stored-files). |
 | Running job | The same for its run; the job stays. |
 | Idle job | Delete it and reinstall schedules. |
 | Empty folder | Close it; retain the directory and any pin. |
@@ -279,13 +279,13 @@ its own group reorders it there; a row of another group counts as that group's h
 `ctrl+b` picks up the selected row and highlights it; up and down move it inside its group,
 Enter keeps the order and Escape puts it back. A fork or launch listed beneath another session moves with it, and
 moves on its own only among the sessions beneath the same parent. A group reordered by hand keeps that order whatever
-[`sort`](jobs.md#list-settings) says, and the footer says so the first time. A session started
+[`sort`](config.md#list-settings) says, and the footer says so the first time. A session started
 from a group other than its folder's, with `ctrl+o` or the composer, runs in the selected row's
 folder and sits in that group alone; one started from `pinned` is not pinned.
 
 A conversation that continues under a new id, a fork or a Claude resume, takes the place and
 the position of the one it came from until it is given its own. Places and hand orders live in
-[`tags.json`](jobs.md#stored-files); [`cones place`](cli.md#placing-a-session) writes the same
+[`tags.json`](config.md#stored-files); [`cones place`](cli.md#placing-a-session) writes the same
 file.
 
 ### Add a folder
@@ -445,7 +445,7 @@ pane, preview, Help or editor under the pointer. A left drag selects text in any
 copies it on release, kept inside the region where the press landed. A left drag on the
 divider between list and pane moves it instead; a short heavy grip follows the pointer
 along the divider, the whole divider lights up while dragged, the pane keeps 30 to 70 percent of the frame, its viewer is resized as for a terminal resize,
-and the release saves the share as [`pane.ratio`](jobs.md#pane). `alt+m` hands the
+and the release saves the share as [`pane.ratio`](config.md#pane). `alt+m` hands the
 mouse to the terminal, for a selection that crosses regions, and takes it back. A link a
 client prints with OSC 8 reaches the terminal around cones, which opens it on its own link
 click; a pane's child gets `FORCE_HYPERLINK=1` unless set, since it cannot see the outer
@@ -461,8 +461,8 @@ directory with OSC 7, and its own folder again on quit. See
 
 Type an instruction and Enter to launch in the selected folder. With no folder selection,
 the dashboard's cwd is used. An instruction shorter than
-[`start.min_prompt`](jobs.md#start), 4 characters by default, starts nothing. Submitting on Jobs opens its wizard. Shift+Tab cycles through
-[visible enabled harnesses](jobs.md#composer-harnesses), then the terminal. If every launcher
+[`start.min_prompt`](config.md#start), 4 characters by default, starts nothing. Submitting on Jobs opens its wizard. Shift+Tab cycles through
+[visible enabled harnesses](config.md#composer-harnesses), then the terminal. If every launcher
 is hidden, the terminal remains available.
 
 For `terminal`, Enter opens an interactive shell or runs the drafted command in a new one.

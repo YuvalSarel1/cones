@@ -1,7 +1,7 @@
 version: 4
 defaults:
   timeout_min: 5
-# Optional column overrides; omit them to follow category defaults. See docs/jobs.md.
+# Optional column overrides; omit them to follow category defaults. See docs/config.md.
 # columns: [state, context, activity, model, age, last_active, folder, last_reply]
 # run_columns: [status, started, duration, model, cost, folder, reason]
 # job_columns: [status, schedule, next_run, model, last_run, folder]

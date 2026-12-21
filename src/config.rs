@@ -586,7 +586,7 @@ pub fn column_set(key: &str) -> (&'static [&'static str], &'static [&'static str
     }
 }
 
-/// Activity settings; omitted fields use built-ins. See docs/jobs.md.
+/// Activity settings; omitted fields use built-ins. See docs/config.md.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Activity {

@@ -4,7 +4,7 @@ Back to [harness behavior and sources](harness.md).
 
 Each built-in harness has a YAML definition under `assets/harnesses/`, embedded at build time.
 Rebuild to change it; runtime definitions and overrides are not read. User settings belong in
-the [settings file](jobs.md).
+the [settings file](config.md).
 
 ## The line between YAML and code
 
@@ -125,7 +125,7 @@ probes run before their operation. A missing declared text/JSON version is an er
 `minimum_version` accepts major/minor with optional patch and requires a version-bearing probe.
 Native version requirements are separate from this YAML schema version.
 
-Launch `model`, `provider` and `effort` bind native flags to [configured defaults](jobs.md#composer-harnesses).
+Launch `model`, `provider` and `effort` bind native flags to [configured defaults](config.md#composer-harnesses).
 Unset values pass no flag. `name` is the flag `cones launch --name` passes. `bedrock` names the native switch, such as Claude's
 `CLAUDE_CODE_USE_BEDROCK`; omit it when the harness uses its own provider selection. Shared
 `AWS_PROFILE`/`AWS_REGION` are passed to all harnesses independently of these bindings.

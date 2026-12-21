@@ -1,6 +1,6 @@
 # Commands
 
-[README](../README.md) · [Dashboard controls](dashboard.md) · [Configuration and runs](jobs.md)
+[README](../README.md) · [Dashboard controls](dashboard.md) · [Configuration and runs](config.md)
 
 Plain `cones` opens the dashboard. `launch` starts a session in a folder; `run` starts supervised work from the shell or the scheduler; `catchup` recovers missed schedules at login.
 
@@ -13,7 +13,7 @@ Plain `cones` opens the dashboard. `launch` starts a session in a folder; `run` 
 | `--debug` | off | Append [diagnostics](#diagnostics) to the state directory. |
 | `--trace` | off | Enable debug diagnostics plus input text, commands and individual timing samples. |
 
-`cones --version` prints the version; Help shows it beside its title. Once a day, for as long as it runs, the dashboard reads the Homebrew tap's formula from GitHub. When it names a newer release, a Homebrew install runs `brew update` and `brew upgrade cones` in the background. The dashboard keeps running its own version until it is reopened, so the header leads with an orange `cones <version> installed · quit and reopen cones` banner and the footer and Help show `cones <version> installed · reopen cones`. A newer version Homebrew installed on its own, such as through `brew autoupdate`, gets the same banner within a minute. Any other install shows `cones <version> available`. If the upgrade fails, the footer offers `brew upgrade cones` and the dashboard tries again an hour later. [`start.update_check`](jobs.md#start) turns the check off. The formula is kept as [`formula.rb`](jobs.md#stored-files).
+`cones --version` prints the version; Help shows it beside its title. Once a day, for as long as it runs, the dashboard reads the Homebrew tap's formula from GitHub. When it names a newer release, a Homebrew install runs `brew update` and `brew upgrade cones` in the background. The dashboard keeps running its own version until it is reopened, so the header leads with an orange `cones <version> installed · quit and reopen cones` banner and the footer and Help show `cones <version> installed · reopen cones`. A newer version Homebrew installed on its own, such as through `brew autoupdate`, gets the same banner within a minute. Any other install shows `cones <version> available`. If the upgrade fails, the footer offers `brew upgrade cones` and the dashboard tries again an hour later. [`start.update_check`](config.md#start) turns the check off. The formula is kept as [`formula.rb`](config.md#stored-files).
 
 ## Native CLI lookup
 
@@ -28,7 +28,7 @@ Install and authenticate each CLI separately. cones searches `~/.local/bin`, `~/
 | `cones run --prompt "..." [JOB]` | Run a [one-off task](#one-off-tasks). |
 | `cones launch --dir PATH [PROMPT] [--harness NAME] [--model ID] [--effort E] [--provider P] [--name NAME] [--parent ID|self] [--print-command] [--no-prompt-record] [--wait [--timeout S]]` | [Start a session](#starting-a-session) the way the dashboard's composer does. The session runs detached, needs no terminal, and its identifier is printed. |
 | `cones resume ID`, `cones fork ID` | [Reopen or fork a conversation](#resuming-and-forking) from history, detached, and print its id. |
-| `cones catchup [--dry-run]` | Recover [missed schedules](jobs.md#sleep-login-and-reboot). `--dry-run` prints `name missed <local time>` for each candidate and starts nothing. |
+| `cones catchup [--dry-run]` | Recover [missed schedules](config.md#sleep-login-and-reboot). `--dry-run` prints `name missed <local time>` for each candidate and starts nothing. |
 | `cones ls [--dir PATH] [--job NAME] [--runs] [--status S] [--json]` | [Read runs and live sessions](#reading-runs-and-sessions). |
 | `cones search QUERY [--mode meaning] [--when W] [--dir PATH] [--json]` | [Search conversation history](#searching-conversations), including archived sessions. |
 | `cones index [status] [--timeout SECS] [--json]` | [Build the meaning index](#building-the-meaning-index) with progress, or report it. |
@@ -44,8 +44,8 @@ Install and authenticate each CLI separately. cones searches `~/.local/bin`, `~/
 | `cones stop ID...\|-` | [Stop sessions](#stopping-a-session) and keep their conversations. |
 | `cones rm TARGET...\|-` | Do to runs, sessions, jobs or folders what the dashboard's [`ctrl+x` twice](#removing-a-row) does. |
 | `cones comms [--dir PATH] send\|mail\|wait ...` | [Write to the agents in a folder, read their replies and wait for one](#comms). |
-| `cones config [--check]` | Print the settings file's path, editing notes and the full [configuration reference](jobs.md), for you or an agent to edit the file directly. `--check` validates the file. |
-| `cones config set KEY VALUE`, `cones config unset KEY` | Set one [setting](jobs.md) by dotted path, such as `columns`, `highlight` or `defaults.model`, or remove it to restore the built-in. VALUE is YAML, so a list is `'[state, bypass, model]'`. Only that top-level block is rewritten; a value the file would refuse leaves it unchanged. Jobs are not settable here. |
+| `cones config [--check]` | Print the settings file's path, editing notes and the full [configuration reference](config.md), for you or an agent to edit the file directly. `--check` validates the file. |
+| `cones config set KEY VALUE`, `cones config unset KEY` | Set one [setting](config.md) by dotted path, such as `columns`, `highlight` or `defaults.model`, or remove it to restore the built-in. VALUE is YAML, so a list is `'[state, bypass, model]'`. Only that top-level block is rewritten; a value the file would refuse leaves it unchanged. Jobs are not settable here. |
 | `cones skill [NAME]` | Print a [bundled skill](#bundled-skills) for a session that is already running; no name lists them. |
 
 ### Reading runs and sessions
@@ -250,12 +250,12 @@ cones launch --dir ~/src/app --harness codex --provider openai --model gpt-6.2-s
 `defaults.harness`, then the first enabled launchable harness; none is an error. Dashboard
 `start.harness` and `_in_picker` settings do not affect CLI selection.
 
-`--model`, `--effort` and `--provider` override defaults for this session only; unsupported flags fail. `--provider` sets pi's `pi_provider` or Codex's [`codex_provider`](jobs.md#codex-provider).
+`--model`, `--effort` and `--provider` override defaults for this session only; unsupported flags fail. `--provider` sets pi's `pi_provider` or Codex's [`codex_provider`](config.md#codex-provider).
 `--name` names the session through the harness's own launch flag (Claude and pi `--name`);
 Codex and OpenCode have none, so the launch [renames](#renaming-a-session) the session once
 its id is printed, and `--print-command` refuses a name for them. A harness with no session
 name of its own refuses `--name` before anything starts.
-Other unset settings use [configured defaults](jobs.md#composer-harnesses). Omitting the prompt
+Other unset settings use [configured defaults](config.md#composer-harnesses). Omitting the prompt
 opens the session waiting for input, except for Codex, which needs one. `--print-command` prints folder, environment and command
 without launching or recording anything. Codex's command names its daemon's address, so with
 no daemon running the print fails and names the command that starts one. `--no-prompt-record`
@@ -273,7 +273,7 @@ which has since ended, is an error and nothing starts. The link is recorded in
 `STATE_DIR/relations.json`, and the dashboard lists the launch beneath its parent, marked `↳ ⚙` with the gear in
 orange. One working in another folder names that folder, dimmed, after its title,
 `↳ ⚙ write the docs · in reports`, since the heading above it no longer does.
-[`launched_under_parent: false`](jobs.md#list-settings) lists every launch in its own folder.
+[`launched_under_parent: false`](config.md#list-settings) lists every launch in its own folder.
 
 `cones adopt ID` records the same link for a session already running, so it is listed beneath
 the session running the command, or beneath `--parent ID`. Adopting it again moves it, and
@@ -311,7 +311,7 @@ cones run nightly-triage --prompt "summarize the failures"
 ```
 
 The task uses the current directory and the named job's policy, otherwise the first job's.
-Without a valid readable file or template job, it uses [built-in defaults](jobs.md#job-fields-and-defaults).
+Without a valid readable file or template job, it uses [built-in defaults](config.md#job-fields-and-defaults).
 An unknown explicit job is an error. Each task gets an `adhoc-<8 hex>` name and independent
 overlap admission.
 

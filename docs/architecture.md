@@ -4,7 +4,7 @@ cones is one binary in two layers. The control plane puts every coding-agent ses
 machine in one place: it finds sessions from native records, reads their conversations, and
 starts, messages, renames and stops them, for a person or an agent alike. Three clients sit
 on it, each adding one opinion: the [dashboard](dashboard.md), the
-[coordinator](#the-coordinator) and [scheduled jobs](jobs.md).
+[coordinator](#the-coordinator) and [scheduled jobs](config.md).
 [Harness support](harness.md) and [harness definitions](harness-definitions.md) describe what
 each harness allows.
 
@@ -196,4 +196,4 @@ read as `cones wait` and ended with the same `rm`.
 The ledger retains the run's identity, policy, outcome and usage, with captured output
 stored separately. Timeout, stop and replacement end the native session and worker group.
 Resuming a conversation keeps the original ledger outcome; its live session remains
-associated with the run row. See the [run lifecycle](jobs.md#run-lifecycle).
+associated with the run row. See the [run lifecycle](config.md#run-lifecycle).
