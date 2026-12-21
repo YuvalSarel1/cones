@@ -3,7 +3,7 @@
 The built-in shortcuts live in [`assets/bindings.yaml`](../assets/bindings.yaml).
 The dashboard embeds this file at build time and uses it for key lookup and
 the searchable Help screen. Rebuilding is required after changing it. There is
-no user override file, `jobs.yaml` setting or binding editor yet.
+no user override file, settings file entry or binding editor yet.
 
 ## Format
 

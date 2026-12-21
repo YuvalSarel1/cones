@@ -12,7 +12,7 @@ use std::{
 };
 
 /// How the control tools reach the control plane: this binary under the server's own global
-/// flags, such as `--jobs` and `--state-dir`.
+/// flags, such as `--config` and `--state-dir`.
 pub struct Control {
     pub exe: PathBuf,
     pub global: Vec<OsString>,

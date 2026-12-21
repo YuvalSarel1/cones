@@ -4,7 +4,7 @@ Back to [harness behavior and sources](harness.md).
 
 Each built-in harness has a YAML definition under `assets/harnesses/`, embedded at build time.
 Rebuild to change it; runtime definitions and overrides are not read. User settings belong in
-`jobs.yaml`.
+the [settings file](jobs.md).
 
 ## The line between YAML and code
 

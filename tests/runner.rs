@@ -500,6 +500,10 @@ fn dry_run_warns_on_stderr_before_printing_injected_environment() {
     assert!(result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("may contain secrets"));
     let stdout = String::from_utf8_lossy(&result.stdout);
+    // The fixture passes the older `--jobs`; what cones writes names the file with `--config`.
+    assert!(stdout.contains("--config"), "{stdout}");
+    assert!(!stdout.contains("--jobs"), "{stdout}");
+    assert!(stdout.contains(f.jobs.to_str().unwrap()), "{stdout}");
     if cfg!(target_os = "macos") {
         assert!(stdout.starts_with("<?xml"), "{stdout}");
     } else {

@@ -191,7 +191,7 @@ working session, so wait for its next report; `--force` is for work the owner wa
 
 ## Configuring cones
 
-All settings live in one `jobs.yaml`, and `cones config` prints its path, the editing rules
+All settings live in one file, `~/.cones/config.yaml` (`jobs.yaml` on older installs), and `cones config` prints its path, the editing rules
 and the full reference. Read it first whenever the owner wants to change:
 
 - how the dashboard looks or behaves: its columns, colors, worktree grouping, viewer pane;

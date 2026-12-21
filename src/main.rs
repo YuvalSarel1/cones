@@ -21,8 +21,9 @@ use std::{
     after_help = "Agents changing settings: run `cones config` for the file and its reference."
 )]
 struct Cli {
-    #[arg(long, global = true, default_value = "~/.cones/jobs.yaml")]
-    jobs: PathBuf,
+    /// The settings file [default: ~/.cones/config.yaml, or ~/.cones/jobs.yaml where only that exists]
+    #[arg(long, global = true, alias = "jobs", value_name = "FILE")]
+    config: Option<PathBuf>,
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
     /// Log dashboard transitions, errors and timing summaries to STATE_DIR/tui-debug.log.
@@ -342,7 +343,7 @@ enum Action {
         /// Skill name; omitted, the bundled names are listed one per line.
         name: Option<String>,
     },
-    /// How to change settings: the jobs.yaml path and its full field reference, for you or your
+    /// How to change settings: the settings file's path and its full field reference, for you or your
     /// agent to edit the file directly. --check validates the file instead.
     Config {
         #[arg(long)]
@@ -564,7 +565,10 @@ fn execute(cli: Cli) -> Result<i32> {
         &cli.state_dir.unwrap_or_else(|| PathBuf::from("~/.cones")),
         &cwd,
     )?;
-    let jobs_path = cones::expand_path(&cli.jobs, &cwd)?;
+    let jobs_path = match &cli.config {
+        Some(path) => cones::expand_path(path, &cwd)?,
+        None => config::default_path()?,
+    };
     let claude = cones::fleet::claude_dir()?;
     cones::harness::spec::configure_homes(&config::homes(&jobs_path));
     cones::fleet::configure_titles(config::original_titles(&jobs_path));
@@ -1666,7 +1670,7 @@ fn execute(cli: Cli) -> Result<i32> {
             let control = cones::history_mcp::Control {
                 exe: std::env::current_exe().context("locating the cones executable")?,
                 global: vec![
-                    "--jobs".into(),
+                    "--config".into(),
                     jobs_path.clone().into(),
                     "--state-dir".into(),
                     state.clone().into(),

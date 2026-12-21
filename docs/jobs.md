@@ -2,7 +2,7 @@
 
 [README](../README.md) · [Dashboard controls](dashboard.md) · [Commands](cli.md) · [Harness support](harness.md)
 
-`jobs.yaml` configures the dashboard and supervised jobs, the client that starts sessions on a schedule ([architecture](architecture.md#jobs)). This guide follows the file's fields, then how schedules fire and what a run records. The dashboard's [config editor](dashboard.md#config) and [job wizard](dashboard.md#jobs) edit the same file.
+The settings file, `~/.cones/config.yaml` unless [`--config`](cli.md#global-flags) names another, configures the dashboard and supervised jobs, the client that starts sessions on a schedule ([architecture](architecture.md#jobs)). This guide follows the file's fields, then how schedules fire and what a run records. The dashboard's [config editor](dashboard.md#config) and [job wizard](dashboard.md#jobs) edit the same file.
 
 ## File structure
 
@@ -42,7 +42,7 @@ Claude and Codex are the harnesses cones can supervise, so they are the only one
 | --- | --- | --- |
 | `name` | required | Unique, 1-80 ASCII letters, digits, `-` or `_`. `catchup` is reserved. Used for the LaunchAgent label, the systemd unit name and Claude's session name. |
 | `schedule` | required | Five-field local-time cron; see [schedules](#schedules). |
-| `cwd` | required | Existing working directory. `~/` expands; relative paths resolve against the jobs file's directory. |
+| `cwd` | required | Existing working directory. `~/` expands; relative paths resolve against the settings file's directory. |
 | `prompt` | required | Nonempty task, passed as the final command-line argument after `--`. |
 | `enabled` | `true` | Saving a disabled job removes its LaunchAgent or systemd units; attempts to run it record `skipped` / `disabled`. |
 | `harness` | `claude` | Must be `claude`. Other [harness keys](#composer-harnesses) are valid in the composer settings and refused on a job. |
@@ -233,7 +233,7 @@ Saving or deleting a job in the dashboard installs schedules for the file. Each 
 | `RunAtLoad` | `false` | `true` |
 | `ProcessType` | `Background` | `Background` |
 | `WorkingDirectory` | Job's `cwd` | State directory |
-| `ProgramArguments` | Installed binary with `--jobs <file> --state-dir <dir> run <name> --trigger schedule` | Installed binary with `--jobs <file> --state-dir <dir> catchup` |
+| `ProgramArguments` | Installed binary with `--config <file> --state-dir <dir> run <name> --trigger schedule` | Installed binary with `--config <file> --state-dir <dir> catchup` |
 | `StandardOutPath`, `StandardErrorPath` | `~/.cones/logs/<name>.out.log`, `.err.log` | `~/.cones/logs/catchup.out.log`, `.err.log` |
 | `EnvironmentVariables` | [Environment captured at install](#environment) | None; each catch-up starts the job's own agent |
 

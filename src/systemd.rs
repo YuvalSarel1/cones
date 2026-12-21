@@ -119,7 +119,7 @@ fn service(
 }
 
 fn arguments(exe: &Path, jobs_file: &Path, state: &Path, tail: &[&str]) -> Vec<String> {
-    [path(exe), "--jobs".into(), path(jobs_file)]
+    [path(exe), "--config".into(), path(jobs_file)]
         .into_iter()
         .chain(["--state-dir".into(), path(state)])
         .chain(tail.iter().map(|s| s.to_string()))

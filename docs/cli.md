@@ -8,7 +8,7 @@ Plain `cones` opens the dashboard. `launch` starts a session in a folder; `run` 
 
 | Flag | Default | Effect |
 | --- | --- | --- |
-| `--jobs PATH` | `~/.cones/jobs.yaml` | Configuration file. One per machine, like the state directory; the dashboard reads the same one from any folder. |
+| `--config PATH` | `~/.cones/config.yaml` | Settings file. One per machine, like the state directory; the dashboard reads the same one from any folder. Without the flag, a `~/.cones/jobs.yaml`, the file's older name, is used where it is the only one; with both present cones refuses to start until one is removed. `--jobs` is the older spelling of the flag and still works. |
 | `--state-dir PATH` | `~/.cones` | Relocate cones state, including stored runs and dashboard records. |
 | `--debug` | off | Append [diagnostics](#diagnostics) to the state directory. |
 | `--trace` | off | Enable debug diagnostics plus input text, commands and individual timing samples. |
@@ -44,7 +44,7 @@ Install and authenticate each CLI separately. cones searches `~/.local/bin`, `~/
 | `cones stop ID...\|-` | [Stop sessions](#stopping-a-session) and keep their conversations. |
 | `cones rm TARGET...\|-` | Do to runs, sessions, jobs or folders what the dashboard's [`ctrl+x` twice](#removing-a-row) does. |
 | `cones comms [--dir PATH] send\|mail\|wait ...` | [Write to the agents in a folder, read their replies and wait for one](#comms). |
-| `cones config [--check]` | Print the `jobs.yaml` path, editing notes and the full [configuration reference](jobs.md), for you or an agent to edit the file directly. `--check` validates the file. |
+| `cones config [--check]` | Print the settings file's path, editing notes and the full [configuration reference](jobs.md), for you or an agent to edit the file directly. `--check` validates the file. |
 | `cones config set KEY VALUE`, `cones config unset KEY` | Set one [setting](jobs.md) by dotted path, such as `columns`, `highlight` or `defaults.model`, or remove it to restore the built-in. VALUE is YAML, so a list is `'[state, bypass, model]'`. Only that top-level block is rewritten; a value the file would refuse leaves it unchanged. Jobs are not settable here. |
 | `cones skill [NAME]` | Print a [bundled skill](#bundled-skills) for a session that is already running; no name lists them. |
 
@@ -215,7 +215,7 @@ meaning search is explicitly selected; its MCP annotation declares those effects
 Show is read-only. Neither can launch sessions or send prompts.
 
 The control tools are the commands of the same names, run as this binary with the
-server's own `--jobs` and `--state-dir`, so a tool does exactly what the command does
+server's own `--config` and `--state-dir`, so a tool does exactly what the command does
 and returns its `exit`, `stdout` and `stderr`:
 
 | Tool | Command | Arguments |
@@ -514,7 +514,7 @@ nothing is removed and the command exits 1. Runs and jobs belong to the
 | --- | --- |
 | Run | Its session removed as a session is, so `claude agents` drops it too; a run still supervised stopped and recorded `stopped`; then hidden. Output and ledger record remain. A refused removal hides nothing. |
 | Running job | Its run removed as above; the job stays. |
-| Idle job | Deleted from `jobs.yaml`, the rest of the file as written, then schedules reinstalled. |
+| Idle job | Deleted from the settings file, the rest of the file as written, then schedules reinstalled. |
 | Cones terminal | Host and client stopped; a Codex thread in one is then forgotten as below. |
 | Claude background | [`cones stop`](#stopping-a-session), then native `claude rm`, which takes it off `claude agents`, as the [dashboard](harness.md#native-actions) runs it; the transcript remains. |
 | Codex daemon thread | Stopped through its daemon when one runs, then forgotten and hidden, its client closed; the thread stays resumable from history. |
