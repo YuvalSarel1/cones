@@ -443,10 +443,7 @@ fn background(
 /// one start both `cones launch` and the dashboard's composer use; each names the session its
 /// own way afterwards.
 pub fn start_background(kind: HarnessKind, command: &mut std::process::Command) -> Result<String> {
-    let out = command
-        .stdin(std::process::Stdio::null())
-        .output()
-        .with_context(|| format!("start {kind}"))?;
+    let out = harness::launch_output(command).with_context(|| format!("start {kind}"))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     ensure!(
         out.status.success(),

@@ -29,6 +29,8 @@ mod folder_common;
 #[cfg(target_os = "macos")]
 mod folder_files;
 #[cfg(target_os = "macos")]
+mod folder_ids;
+#[cfg(target_os = "macos")]
 mod folder_notes;
 #[cfg(target_os = "macos")]
 mod folder_send;

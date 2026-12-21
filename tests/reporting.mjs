@@ -159,6 +159,10 @@ test("Pi submits a note through sendUserMessage and answers every note", async (
       ["a.done", "c.done", "d.tmp"], "a note is consumed once and a partial write is left alone");
     deliver();
     assert.equal(sent.length, 1, "a delivered note is not delivered again");
+    note(directory, "switched", { session: "previous", text: "wrong conversation" });
+    deliver();
+    assert.match(answer(directory, "switched").error, /conversation changed/);
+    assert.equal(sent.length, 1);
     refuse = true;
     note(directory, "e", { text: "lost" });
     deliver();
@@ -228,6 +232,10 @@ test("OpenCode 2 waits for native compaction and interrupts without hanging late
     await settled();
     assert.deepEqual(sent[2], { sessionID: "ses_test" });
     assert.deepEqual(answer(directory, "c"), {});
+    note(directory, "switched", { session: "previous", text: "wrong conversation" });
+    tick(); await settled();
+    assert.match(answer(directory, "switched").error, /conversation changed/);
+    assert.equal(sent.length, 3);
     dispose();
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -267,6 +275,10 @@ test("OpenCode submits a note to the shown session through prompt_async, interru
     await settled();
     assert.deepEqual(aborted, [{ sessionID: "ses_here" }], "an interrupt is never a prompt");
     assert.deepEqual(answer(directory, "i"), {});
+    note(directory, "switched", { session: "previous", text: "wrong conversation" });
+    tick(); await settled();
+    assert.match(answer(directory, "switched").error, /conversation changed/);
+    assert.equal(sent.length, 2);
     rejection = { name: "NotFoundError" };
     note(directory, "c", { text: "refused" });
     tick();

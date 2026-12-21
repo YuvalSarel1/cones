@@ -535,7 +535,7 @@ fn opencode_report_without_transcript_uses_the_native_database() {
     lock.lock_exclusive().unwrap();
     fs::write(hosts.join(format!("{id}.json")), json!({
         "id":id.to_string(), "socket":hosts.join("unused"), "what":"opencode", "notes":inbox,
-        "session":{"harness":"opencode","session_id":"opencode-99999", "native_id":"ses_test","cwd":f.work,"state":"idle"}
+        "session":{"harness":"opencode","session_id":"ses_test","pid":99999,"cwd":f.work,"state":"idle"}
     }).to_string()).unwrap();
     let data = f.home().join("data");
     fs::create_dir_all(data.join("opencode")).unwrap();
@@ -555,7 +555,7 @@ fn opencode_report_without_transcript_uses_the_native_database() {
     )
     .unwrap();
     let child = f
-        .command(&["folder", "send", "opencode-99999", "same"])
+        .command(&["folder", "send", "ses_test", "same"])
         .env("XDG_DATA_HOME", &data)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -571,7 +571,7 @@ fn opencode_report_without_transcript_uses_the_native_database() {
     wait_until("reporter pickup", || pending().is_some());
     let file = pending().unwrap();
     let body: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert_eq!(body["text"], "same");
+    assert_eq!(body, json!({"session":"ses_test", "text":"same"}));
     fs::remove_file(&file).unwrap();
     conn.execute_batch(
         r#"INSERT INTO message VALUES(2,'ses_test',2,'{"role":"user"}');
@@ -582,7 +582,9 @@ fn opencode_report_without_transcript_uses_the_native_database() {
     fs::rename(file.with_extension("tmp"), file.with_extension("done")).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    let record = f.state().join("folder/notes/opencode-99999/1.json");
+    let agents = cones::folder::files::load(&f.state()).unwrap();
+    let (session, _) = agents.find("99999").unwrap();
+    let record = f.state().join("folder/notes").join(session).join("1.json");
     let read = || serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(read()["phase"]["Sent"]["offset"], 1);
     assert_eq!(read()["source"]["path"], json!(db));
@@ -592,10 +594,7 @@ fn opencode_report_without_transcript_uses_the_native_database() {
     wait_until("the second message as receipt", || {
         read()["read_through"] == 2
     });
-    assert_eq!(
-        journal(&f, "opencode-99999")[0].phase,
-        Phase::Sent { offset: 1 }
-    );
+    assert_eq!(journal(&f, session)[0].phase, Phase::Sent { offset: 1 });
 }
 
 #[cfg(debug_assertions)]

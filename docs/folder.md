@@ -28,7 +28,7 @@ No read ever waits.
 | --- | --- |
 | `help` | a short map for an agent that has never seen this |
 | `ps` | every live agent: number, state, tool, name, folder, parent; the last line says when it was written |
-| `4211/` | one agent. The number is its process id when the folder first saw it, from 100000 up when it had none, and the agent keeps it for good |
+| `4211/` | one agent. The number is its first process id if available, otherwise 100000 or higher. The folder never gives that number to another conversation |
 | `4211/status` | first line `starting`, `working`, `idle`, `needs you: ...`, `failed: ...`, `gone` or `draft`; then name, tool, folder, parent, trouble, updated |
 | `4211/log` | the conversation. Grows in place, so `tail -f` works. When too long the oldest half goes and the first line says where the whole transcript is |
 | `4211/result` | its last answer. While it works, one line: `working: to wait for the answer run: ~/agents/wait 4211` |
@@ -58,7 +58,7 @@ whose `PATH` has no cones.
 | `send ID[,ID...]\|all TEXT` | delivery, not the answer | `sent to 4211` per agent |
 | `wait [-t SECONDS] [ID...]` | each named agent's answer; with no ID, those the caller started | the answer; with several, each after a `== 4211 name` line, in the order they finish |
 | `start [-t TOOL] [-m MODEL] [-n NAME] DIR [TEXT]` | the agent to exist | its number |
-| `stop ID...` | it to end | `stopped 4211` |
+| `stop ID...` | the harness to report the outcome | `stopped 4211` or, for Codex, what stopped and whether queued work started |
 | `ask ID TEXT` | the answer of a read-only copy; the agent is not interrupted | the answer |
 | `fork [-n NAME] ID [TEXT]` | the copy to exist | its number |
 
@@ -89,7 +89,8 @@ installed; 124 `wait -t` ran out. Errors are one line on stderr, `cones: ...`.
 A command runs as a child of its caller, so cones finds the sender by walking the real parent
 chain to the nearest listed agent, never from what the caller says. A person at a terminal with no
 agent above is the user. A caller with neither, such as a process that detached from its agent, is
-recorded as `no agent above`, not as the user.
+recorded as `no agent above`. If a Codex daemon cannot identify which thread ran a command,
+`send`, `wait`, `start` and `fork` refuse it.
 
 The sender travels where the harness keeps one: Claude's cross-session envelope and Codex's queued
 message metadata. pi and OpenCode have no such place, so they get the bare text and the sender is
@@ -103,6 +104,9 @@ begins, with the length of the agent's transcript at that moment. A note whose d
 began is delivered after a restart. One whose delivery began and did not clearly finish is not
 sent again: it goes to `4211/inbox.unsent` and `status` says `trouble ... may not have arrived`.
 The same holds for a note an agent took but had not read when it ended.
+
+A pi or OpenCode client that switches conversations gets a different folder number. Notes in the
+old inbox stay with the original conversation.
 
 A writer may keep an `inbox` open and append after it was taken; the taken file is read again
 until nobody holds it open for writing.

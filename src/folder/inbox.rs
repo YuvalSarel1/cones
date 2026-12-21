@@ -171,7 +171,7 @@ pub(super) fn taken_for(state: &Path, owner: &str) -> bool {
 /// handed out again with the same key on every call and after a restart, until `handed`
 /// retires it, so the ledger journals it once and nothing is lost in between. A draft's note
 /// comes as `session_id` `=UUID.NAME` once its settings are right (`files::draft`);
-/// the caller starts it and gives it the name with `files::named`, and the folder then becomes
+/// the caller starts it and gives it the name with `files::register`, and the folder then becomes
 /// that agent's. A note is handed out once its writers closed it or paused for two seconds, and
 /// only in whole lines while one still writes. The caller submits them in this order and
 /// stops at an agent's first failure, so no note overtakes another.

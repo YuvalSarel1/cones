@@ -7,7 +7,7 @@
 //! conversation. It forks a thread the way `codex fork` does and answers with the new thread's
 //! id, taking the permission settings a remote `codex fork` refuses. It also saves a folder's
 //! trust the way the client's own "Trust and continue" does. Nothing here starts a daemon or
-//! answers a request the daemon sends, and only a compaction loads a thread the daemon is not
+//! answers a request the daemon sends, and only compaction or an explicit wake loads a thread the daemon is not
 //! holding, as a client joining it would.
 use super::runtime::{connect, remaining, send};
 use crate::folder::{
@@ -248,6 +248,30 @@ pub fn stop(home: &Path, thread: &str) -> io::Result<Stopped> {
 /// the note when it ends. A daemon without the queue methods is trusted as before.
 pub fn deliver(home: &Path, thread: &str) -> io::Result<()> {
     start_queue(&mut loaded_client(home, thread)?, thread, false)
+}
+
+/// A saved launch remains on the roster after the daemon releases its thread.
+/// Only an explicit note can load it again. A broadcast must never do so.
+pub(crate) fn held(home: &Path, thread: &str, wake: bool) -> io::Result<bool> {
+    let mut client = client(home, "cones_folder")?;
+    let loaded = client.call("thread/loaded/list", json!({}))?;
+    let ids = loaded["data"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing Codex thread list"))?;
+    if ids.iter().any(|id| id == thread) {
+        return Ok(true);
+    }
+    if !wake {
+        return Ok(false);
+    }
+    if !loaded["nextCursor"].is_null() {
+        return Err(io::Error::other("incomplete Codex thread list"));
+    }
+    let reply = client.call("thread/resume", json!({"threadId": thread}))?;
+    if reply["thread"]["id"] != thread {
+        return Err(io::Error::other("Codex did not confirm the resumed thread"));
+    }
+    Ok(true)
 }
 
 fn loaded_client(home: &Path, thread: &str) -> io::Result<Client> {

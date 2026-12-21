@@ -81,6 +81,9 @@ A long wait? Run it in the background, if you can, and end your turn: its exit w
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Agents {
     pub agents: BTreeMap<String, Agent>,
+    /// Eviction removes the files, never the reservation.
+    #[serde(default)]
+    retired: BTreeMap<String, u32>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -89,6 +92,8 @@ pub struct Agent {
     pub number: Option<u32>,
     pub name: Option<String>,
     pub harness: String,
+    /// A client can change conversations without changing processes.
+    pub conversation: Option<(PathBuf, String)>,
     pub cwd: PathBuf,
     pub title: Option<String>,
     pub transcript: Option<PathBuf>,
@@ -144,19 +149,59 @@ pub fn update<T>(state: &Path, change: impl FnOnce(&mut Agents) -> Result<T>) ->
     let mut agents = old.clone();
     let out = change(&mut agents)?;
     if agents != old {
-        let new = at.join(format!("agents.json.{}", std::process::id()));
-        fs::write(&new, serde_json::to_vec_pretty(&agents)?)?;
-        fs::rename(new, at.join("agents.json"))?;
+        save(&at, &agents)?;
     }
     Ok(out)
 }
 
-/// Give a name to `session_id`, also before the roster lists it: `start -n` and a draft that
-/// started. The caller refuses a name a live agent or a draft has.
-pub fn named(state: &Path, session_id: &str, name: &str) -> Result<()> {
+fn save(at: &Path, agents: &Agents) -> Result<()> {
+    let mut new = tempfile::NamedTempFile::new_in(at)?;
+    new.write_all(&serde_json::to_vec_pretty(agents)?)?;
+    new.as_file().sync_all()?;
+    new.persist(at.join("agents.json"))?;
+    Ok(File::open(at)?.sync_all()?)
+}
+
+/// Publication and commands allocate from the same map, even before the first pass.
+fn remember(root: &Path, agents: &mut Agents, row: &Session) -> Result<u32> {
+    let sid = &row.session_id;
+    let number = match agents.number(sid).or_else(|| agents.retired.remove(sid)) {
+        Some(n) => n,
+        None => fresh(root, agents, row)?,
+    };
+    let a = agents.agents.entry(sid.clone()).or_default();
+    a.number = Some(number);
+    a.harness.clone_from(&row.harness);
+    if let Some(native) = &row.native_id {
+        let home = crate::harness::home_of(row, &crate::fleet::claude_dir()?);
+        a.conversation = Some((home, native.clone()));
+    }
+    a.cwd = row.dir().to_owned();
+    a.title.clone_from(&row.title);
+    a.transcript = row.transcript_path.clone().or(a.transcript.take());
+    a.parent = row.launched_by.clone().or(a.parent.take());
+    if row.harness == "claude" && !super::command::live(row) {
+        a.ended.get_or_insert_with(SystemTime::now);
+    } else {
+        a.ended = None;
+    }
+    Ok(number)
+}
+
+pub(super) fn register(state: &Path, row: &Session, name: Option<&str>) -> Result<u32> {
+    let root = super::command::root()?.canonicalize()?;
     update(state, |agents| {
-        agents.agents.entry(session_id.to_owned()).or_default().name = Some(name.to_owned());
-        Ok(())
+        let n = remember(&root, agents, row)?;
+        if let Some(name) = name {
+            for (sid, a) in &mut agents.agents {
+                if sid == &row.session_id {
+                    a.name = Some(name.to_owned());
+                } else if a.name.as_deref() == Some(name) {
+                    a.name = None;
+                }
+            }
+        }
+        Ok(n)
     })
 }
 
@@ -268,11 +313,22 @@ fn stat_of(m: &Metadata) -> Stat {
 }
 
 pub fn publish(root: &Path, state: &Path, rows: &[Session]) -> Result<()> {
+    publish_while_serving(root, state, rows, &HashSet::new())
+}
+
+pub(super) fn publish_while_serving(
+    root: &Path,
+    state: &Path,
+    rows: &[Session],
+    in_flight: &HashSet<String>,
+) -> Result<()> {
     claim(root)?;
     let root = root.canonicalize()?;
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(Seen::default);
-    update(state, |agents| pass(&root, state, rows, agents, seen))
+    update(state, |agents| {
+        pass(&root, state, rows, agents, seen, in_flight)
+    })
 }
 
 fn pass(
@@ -281,6 +337,7 @@ fn pass(
     rows: &[Session],
     agents: &mut Agents,
     seen: &mut Seen,
+    in_flight: &HashSet<String>,
 ) -> Result<()> {
     let now = SystemTime::now();
     fs::create_dir_all(root.join("done"))?;
@@ -294,24 +351,14 @@ fn pass(
             a.ended.get_or_insert(now);
         }
     }
+    let mut assigned = false;
     for row in rows {
-        let a = agents.agents.entry(row.session_id.clone()).or_default();
-        a.harness.clone_from(&row.harness);
-        a.cwd = row.dir().to_owned();
-        a.title.clone_from(&row.title);
-        a.transcript = row.transcript_path.clone().or(a.transcript.take());
-        a.parent = row.launched_by.clone().or(a.parent.take());
-        if live.contains_key(row.session_id.as_str()) {
-            a.ended = None;
-        } else {
-            a.ended.get_or_insert(now);
-        }
+        assigned |= agents.number(&row.session_id).is_none();
+        remember(root, agents, row)?;
     }
-    for row in rows {
-        if agents.agents[&row.session_id].number.is_none() {
-            let n = fresh(root, agents, row.pid);
-            agents.agents.get_mut(&row.session_id).unwrap().number = Some(n);
-        }
+    // A reader can act on the number the instant its inbox appears.
+    if assigned {
+        save(&dir(state), agents)?;
     }
     let numbers: HashMap<String, u32> = agents
         .agents
@@ -379,7 +426,9 @@ fn pass(
         }
     }
     for sid in gone {
-        agents.agents.remove(&sid);
+        if let Some(n) = agents.agents.remove(&sid).and_then(|a| a.number) {
+            agents.retired.insert(sid, n);
+        }
     }
     // What was remembered of agents and files that are gone.
     seen.answers.retain(|s, _| agents.agents.contains_key(s));
@@ -396,6 +445,10 @@ fn pass(
                 let _ = remove(&path, false);
             }
         } else if meta.is_dir() && fits(&name) {
+            // A launcher still answering is not an interrupted draft.
+            if who.as_ref().is_some_and(|id| in_flight.contains(id)) {
+                continue;
+            }
             let busy = names.contains_key(&name);
             if let Err(e) = drafts(&path, &name, who.as_deref(), busy, state, seen) {
                 complain(seen, &path, e);
@@ -478,19 +531,32 @@ fn pass(
 
 /// A number for a new agent: its pid, unless an agent has it or a folder of somebody else's
 /// stands there; else the next one from 100000.
-fn fresh(root: &Path, agents: &Agents, pid: Option<u32>) -> u32 {
-    let used: HashSet<u32> = agents.agents.values().filter_map(|a| a.number).collect();
-    let free = |n: u32| {
-        !used.contains(&n)
-            && [
-                root.join(n.to_string()),
-                root.join("done").join(n.to_string()),
-            ]
-            .iter()
-            .all(|p| p.symlink_metadata().is_err())
-    };
-    pid.filter(|p| *p < 100_000 && free(*p))
-        .unwrap_or_else(|| (100_000..).find(|n| free(*n)).unwrap())
+fn fresh(root: &Path, agents: &Agents, row: &Session) -> Result<u32> {
+    let used: HashSet<u32> = agents
+        .agents
+        .values()
+        .filter_map(|a| a.number)
+        .chain(agents.retired.values().copied())
+        .collect();
+    let pid = row.pid.filter(|p| *p < 100_000);
+    'candidate: for n in pid.into_iter().chain(100_000..=u32::MAX) {
+        if used.contains(&n) {
+            continue;
+        }
+        for path in [
+            root.join(n.to_string()),
+            root.join("done").join(n.to_string()),
+        ] {
+            match path.symlink_metadata() {
+                Ok(m) if m.is_dir() && owner(&path).as_deref() == Some(&row.session_id) => {}
+                Ok(_) => continue 'candidate,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok(n);
+    }
+    bail!("no free agent number")
 }
 
 /// Have the agent's folder at `want`: moved from `other` when it was there, else new.

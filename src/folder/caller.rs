@@ -5,6 +5,12 @@ use crate::{codex, fleet::Session, harness, process_info};
 use std::{collections::HashSet, path::Path};
 
 pub fn caller(rows: &[Session]) -> Caller<'_> {
+    identified(rows).unwrap_or_else(|| Caller::Other("a codex agent".into()))
+}
+
+/// A shell of a known daemon needs one unambiguous thread for commands that
+/// attribute notes, exclude their caller or record a parent.
+pub(super) fn identified(rows: &[Session]) -> Option<Caller<'_>> {
     let homes: HashSet<_> = rows
         .iter()
         .filter(|s| s.harness == "codex" && s.kind.as_deref() == Some("daemon"))
@@ -27,18 +33,18 @@ pub fn caller(rows: &[Session]) -> Caller<'_> {
                         && owner.as_ref() == Some(&s.session_id)
                         && s.transcript_path.as_deref().and_then(codex::home_of) == Some(*home)
                 })
-                .map_or_else(|| Caller::Other("a codex agent".into()), Caller::Agent);
+                .map(Caller::Agent);
         }
         if let Some(row) = rows.iter().find(|s| s.pid == Some(pid) && !s.state.left()) {
-            return Caller::Agent(row);
+            return Some(Caller::Agent(row));
         }
         child = pid;
     }
     // Redirection of stdin or stdout leaves a controlling terminal intact.
     if std::fs::File::open("/dev/tty").is_ok() {
-        Caller::User
+        Some(Caller::User)
     } else {
-        Caller::Other("no agent above".into())
+        Some(Caller::Other("no agent above".into()))
     }
 }
 

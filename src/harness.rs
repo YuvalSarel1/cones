@@ -977,12 +977,18 @@ pub(crate) fn message_from(
                 .context("finishing the note to Claude")
                 .map_err(Unclear)
         }
-        spec::Message::Reporter { .. } => reporter_send(
-            session,
-            state,
-            serde_json::json!({"text": text}),
-            std::time::Duration::ZERO,
-        ),
+        spec::Message::Reporter { .. } => {
+            let mut body = serde_json::json!({"text": text});
+            if matches!(sender, Origin::Folder(_)) && session.pid.is_some() {
+                let native = session
+                    .native_id
+                    .as_ref()
+                    .context("the client has not identified a conversation")
+                    .map_err(NotSent)?;
+                body["session"] = serde_json::json!(native);
+            }
+            reporter_send(session, state, body, std::time::Duration::ZERO)
+        }
         spec::Message::Unavailable { unavailable } => Err(NotSent(anyhow::anyhow!(
             "a note cannot reach {}: {unavailable}",
             spec.name
@@ -1523,7 +1529,13 @@ fn reporter_post(session: &crate::fleet::Session, state: &Path, body: &Value) ->
     let records = crate::terminal_host::records(state);
     let record = records
         .iter()
-        .find(|r| r.matches_session(id, Some(session)))
+        .find(|r| {
+            r.matches_session(id, Some(session))
+                && (body["session"].is_null()
+                    || (r.session.harness == *name
+                        && r.session.native() == session.native()
+                        && r.session.pid == session.pid))
+        })
         .with_context(|| {
             format!(
                 "{name} session {id} runs in a terminal cones does not own, so it has no cones \
@@ -1855,8 +1867,36 @@ pub(crate) fn then_exec(
     c
 }
 
+/// Bound the launcher's reply only. A daemon can inherit its output descriptors,
+/// so use files and wait for the launcher itself, never for EOF from its children.
+pub(crate) fn launch_output(command: &mut std::process::Command) -> Result<std::process::Output> {
+    let stdout = tempfile::NamedTempFile::new()?;
+    let stderr = tempfile::NamedTempFile::new()?;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout.reopen()?)
+        .stderr(stderr.reopen()?)
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(std::process::Output {
+                status,
+                stdout: std::fs::read(stdout.path())?,
+                stderr: std::fs::read(stderr.path())?,
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("launcher did not answer within 30s; the session may have started");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Start the daemon idempotently and read its `socketPath` response.
-fn codex_remote(codex: &Path, home: &Path) -> Result<(PathBuf, String)> {
+pub(crate) fn codex_remote(codex: &Path, home: &Path) -> Result<(PathBuf, String)> {
     // Reuse reported addresses only while their sockets accept connections.
     type Addresses = BTreeMap<(PathBuf, PathBuf), String>;
     static ADDRESSES: std::sync::Mutex<Addresses> = std::sync::Mutex::new(BTreeMap::new());
@@ -1872,11 +1912,12 @@ fn codex_remote(codex: &Path, home: &Path) -> Result<(PathBuf, String)> {
     {
         return Ok((codex.to_owned(), remote));
     }
-    let out = std::process::Command::new(codex)
-        .env(&spec(HarnessKind::Codex).home.env, home)
-        .args(["app-server", "daemon", "start"])
-        .output()
-        .map_err(|e| anyhow::anyhow!("codex app-server daemon start: {e}"))?;
+    let out = launch_output(
+        std::process::Command::new(codex)
+            .env(&spec(HarnessKind::Codex).home.env, home)
+            .args(["app-server", "daemon", "start"]),
+    )
+    .map_err(|e| anyhow::anyhow!("codex app-server daemon start: {e}"))?;
     let sock = socket_path(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
         anyhow::anyhow!(
             "codex app-server daemon start gave no socketPath: {}",
