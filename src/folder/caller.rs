@@ -2,15 +2,15 @@
 //! running in the shared daemon, which need not have a client above the shell.
 use super::{Caller, Delivery, Sender};
 use crate::{codex, fleet::Session, harness, process_info};
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path, time::Instant};
 
 pub fn caller(rows: &[Session]) -> Caller<'_> {
-    identified(rows).unwrap_or_else(|| Caller::Other("a codex agent".into()))
+    identified(rows, None).unwrap_or_else(|| Caller::Other("a codex agent".into()))
 }
 
 /// A shell of a known daemon needs one unambiguous thread for commands that
 /// attribute notes, exclude their caller or record a parent.
-pub(super) fn identified(rows: &[Session]) -> Option<Caller<'_>> {
+pub(super) fn identified(rows: &[Session], deadline: Option<Instant>) -> Option<Caller<'_>> {
     let homes: HashSet<_> = rows
         .iter()
         .filter(|s| s.harness == "codex" && s.kind.as_deref() == Some("daemon"))
@@ -25,7 +25,7 @@ pub(super) fn identified(rows: &[Session]) -> Option<Caller<'_>> {
     while let Some(pid) = process_info::parent(child).filter(|p| *p > 1 && seen.insert(*p)) {
         if let Some((_, home)) = daemons.iter().find(|(d, _)| *d == pid) {
             // An unplaced shell under a known daemon is never the user, even on a pty.
-            let owner = codex::control::owner(home, child);
+            let owner = codex::control::owner(home, child, deadline);
             return rows
                 .iter()
                 .find(|s| {

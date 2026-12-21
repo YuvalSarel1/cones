@@ -34,12 +34,45 @@ impl Env<'_> {
         // held inboxes and its ledger follow the conversation instead.
         for row in &mut rows {
             if let Some(id) = &row.native_id {
+                // A resumed Claude conversation can also appear directly,
+                // without its background job. Both rows use its native id.
+                if row.harness == "claude" {
+                    row.session_id.clone_from(id);
+                    continue;
+                }
                 let home = harness::home_of(row, self.claude);
                 let key = Sha256::digest(serde_json::to_vec(&(&home, id))?);
                 row.session_id = format!("{}-{key:x}", row.harness);
             }
         }
         Ok(rows)
+    }
+
+    /// Discovery can block on several native homes. Bound the entire snapshot
+    /// by the time left for this wait, including later refreshes.
+    pub(super) fn wait_rows(&self, deadline: Option<Instant>) -> Result<Option<Vec<Session>>> {
+        let Some(end) = deadline else {
+            return self.rows().map(Some);
+        };
+        let (state, claude, jobs) = (
+            self.state.to_owned(),
+            self.claude.to_owned(),
+            self.jobs.to_owned(),
+        );
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let env = Env {
+                state: &state,
+                claude: &claude,
+                jobs: &jobs,
+            };
+            let _ = tx.send(env.rows());
+        });
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(rows) => rows.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
@@ -317,7 +350,8 @@ fn inboxed() -> Sender {
 }
 
 fn identified(rows: &[Session]) -> Result<Caller<'_>> {
-    super::caller::identified(rows).context("cannot identify the Codex thread running this command")
+    super::caller::identified(rows, None)
+        .context("cannot identify the Codex thread running this command")
 }
 
 fn sender(state: &Path, caller: &Caller) -> Result<Sender> {
@@ -389,7 +423,7 @@ fn entry(env: &Env, session: &str) -> Result<crate::history::Entry> {
     crate::show::entry(env.claude, session)
 }
 
-fn daemon_thread(row: &Session) -> bool {
+pub(super) fn daemon_thread(row: &Session) -> bool {
     row.harness == "codex" && row.kind.as_deref() == Some("daemon")
 }
 
@@ -477,24 +511,24 @@ pub fn send(env: &Env, to: &str, text: &str) -> Result<i32> {
     let mut targets: Vec<String> = Vec::new();
     if to == "all" {
         let here = std::env::current_dir()?;
-        targets.extend(
-            rows.iter()
-                .filter(|s| s.dir().starts_with(&here))
-                .filter(|s| {
-                    if daemon_thread(s) {
-                        crate::codex::control::held(
-                            &harness::home_of(s, env.claude),
-                            &s.session_id,
-                            false,
-                        )
-                        .unwrap_or(false)
-                    } else {
-                        live(s)
-                    }
-                })
-                .filter(|s| me.as_deref() != Some(s.session_id.as_str()))
-                .map(|s| s.session_id.clone()),
-        );
+        for row in &rows {
+            if !row.dir().starts_with(&here) || me.as_ref() == Some(&row.session_id) {
+                continue;
+            }
+            let present = if daemon_thread(row) {
+                crate::codex::control::held(
+                    &harness::home_of(row, env.claude),
+                    &row.session_id,
+                    false,
+                )
+                .with_context(|| format!("checking Codex thread {}", row.session_id))?
+            } else {
+                live(row)
+            };
+            if present {
+                targets.push(row.session_id.clone());
+            }
+        }
         ensure!(!targets.is_empty(), "no other agent works in or under here");
     } else {
         for id in to.split(',') {
@@ -552,8 +586,18 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
     if let Some(code) = installed()? {
         return Ok(code);
     }
-    let rows = env.rows()?;
-    let caller = identified(&rows)?;
+    let ran_out = || {
+        eprintln!("cones: wait ran out");
+        Ok(124)
+    };
+    let Some(rows) = env.wait_rows(deadline)? else {
+        return ran_out();
+    };
+    let caller = super::caller::identified(&rows, deadline);
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return ran_out();
+    }
+    let caller = caller.context("cannot identify the Codex thread running this command")?;
     let shown = |session: &str, or: String| {
         rows.iter()
             .find(|s| s.session_id == session)
@@ -674,10 +718,7 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
         }
         Ok(())
     })?;
-    if code == 124 {
-        eprintln!("cones: wait ran out");
-    }
-    Ok(code)
+    if code == 124 { ran_out() } else { Ok(code) }
 }
 
 pub struct Start<'a> {

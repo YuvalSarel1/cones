@@ -35,12 +35,16 @@ pub fn answer(
     let mut row = initial.cloned();
     let mut walk: Option<Walk> = None;
     let mut look = Instant::now() + crate::coordinator::beat();
+    let mut check_recipient = true;
     loop {
         if Instant::now() >= look {
             look = Instant::now() + crate::coordinator::beat();
-            if let Ok(rows) = env.rows() {
-                row = rows.into_iter().find(|s| s.session_id == session);
+            match env.wait_rows(deadline) {
+                Ok(Some(rows)) => row = rows.into_iter().find(|s| s.session_id == session),
+                Ok(None) => return Ok(Outcome::RanOut),
+                Err(_) => {}
             }
+            check_recipient = true;
         }
         if let Some(r) = &mut record
             && walk.as_ref().is_none_or(|w| !w.queue.is_empty())
@@ -81,18 +85,20 @@ pub fn answer(
                 }
             }
         }
-        let Some(row) = &row else {
-            return Ok(Outcome::Gone);
-        };
-        if row.state == State::Failed {
+        if let Some(row) = &row
+            && row.state == State::Failed
+        {
             return Ok(Outcome::Failed(
                 row.last.clone().unwrap_or_else(|| "agent failed".into()),
             ));
         }
-        if !super::command::live(row) {
+        if check_recipient && notes::gone(row.as_ref(), source, deadline) {
             return Ok(Outcome::Gone);
         }
-        if row.state == State::Blocked {
+        check_recipient = false;
+        if let Some(row) = &row
+            && row.state == State::Blocked
+        {
             let what = walk.as_ref().and_then(|w| w.tool.clone());
             return Ok(Outcome::NeedsYou(
                 what.or_else(|| row.last.clone())

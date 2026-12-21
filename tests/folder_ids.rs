@@ -289,11 +289,8 @@ fn a_codex_draft_gets_a_number_and_retires_its_prompt() {
     assert_eq!(fs::read_to_string(threads).unwrap(), id);
 }
 
-#[test]
-fn codex_only_wakes_on_explicit_send_and_reports_what_stopped() {
-    let mut f = Folder::serving();
-    f.stop_serve();
-    enable(&f, "codex");
+fn saved_codex(f: &Folder) -> cones::codex::Thread {
+    enable(f, "codex");
     let home = f.home().join(".codex");
     let day = home.join("sessions/2026/10/12");
     fs::create_dir_all(&day).unwrap();
@@ -304,11 +301,22 @@ fn codex_only_wakes_on_explicit_send_and_reports_what_stopped() {
     let end =
         json!({"type":"event_msg","timestamp":at,"payload":{"type":"task_complete","turn_id":"t"}});
     fs::write(&path, format!("{meta}\n{end}\n")).unwrap();
-    fs::write(
-        f.state().join("codex-threads.json"),
-        json!([{"id":id,"rollout":path,"started":at,"cwd":f.work}]).to_string(),
-    )
-    .unwrap();
+    let thread = cones::codex::Thread {
+        id,
+        rollout: path,
+        started: at.parse().unwrap(),
+        cwd: f.work.clone(),
+    };
+    cones::codex::remember(&f.state(), thread.clone()).unwrap();
+    thread
+}
+
+#[test]
+fn codex_only_wakes_on_explicit_send_and_reports_what_stopped() {
+    let mut f = Folder::serving();
+    f.stop_serve();
+    let id = saved_codex(&f).id;
+    let home = f.home().join(".codex");
     let calls = crate::stop::codex_daemon_in(&home, &[]);
     let stop = f.script("stop", &[&id]);
     assert!(stdout(&stop).contains("nothing was stopped"), "{stop:?}");
@@ -351,7 +359,7 @@ fn codex_only_wakes_on_explicit_send_and_reports_what_stopped() {
     .unwrap();
     for args in [
         &["folder", "send", "all", "no"][..],
-        &["folder", "wait", "-t", "1", &n],
+        &["folder", "wait", "-t", "5", &n],
     ] {
         let out = f.cones(args);
         assert_eq!(out.status.code(), Some(1));
@@ -509,4 +517,279 @@ fn a_number_survives_an_interrupted_first_publication() {
         cones::folder::notes(&f.state(), &id).unwrap()[0].text,
         "say still here"
     );
+}
+
+#[test]
+fn codex_checks_every_page_before_broadcast_and_queue() {
+    let mut f = Folder::serving();
+    f.stop_serve();
+    let a = saved_codex(&f).id;
+    let b = saved_codex(&f).id;
+    let (first, second) = (a.clone(), b.clone());
+    let broken = f.home().join("broken");
+    let flag = broken.clone();
+    let calls = crate::stop::codex_daemon_with(&f.home().join(".codex"), &[], move |r| {
+        if r["method"] != "thread/loaded/list" {
+            return None;
+        }
+        Some(match &r["params"]["cursor"] {
+            c if c.is_null() => json!({"result":{"data":[first],"nextCursor":"more"}}),
+            c if c == "more" && !flag.exists() => {
+                json!({"result":{"data":[second],"nextCursor":null}})
+            }
+            _ => json!({"error":{"message":"page unavailable"}}),
+        })
+    });
+    let queued = || {
+        let mut out = Vec::new();
+        for request in calls.lock().unwrap().iter() {
+            assert_ne!(request["method"], "thread/resume");
+            if request["method"] == "thread/queue/add" {
+                out.push(request["params"]["threadId"].as_str().unwrap().to_owned());
+            }
+        }
+        out.sort();
+        out
+    };
+    let all = f.script("send", &["all", "both"]);
+    assert!(all.status.success(), "{all:?}");
+    let mut expected = vec![a, b.clone()];
+    expected.sort();
+    assert_eq!(queued(), expected);
+    let one = f.script("send", &[&b, "again"]);
+    assert!(one.status.success(), "{one:?}");
+    expected.push(b.clone());
+    expected.sort();
+    assert_eq!(queued(), expected);
+
+    fs::write(broken, "").unwrap();
+    let out = f.script("send", &["all", "unchecked"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("page unavailable"), "{out:?}");
+    assert_eq!(queued(), expected);
+}
+
+#[test]
+fn held_codex_waits_past_a_stale_completion() {
+    use std::io::Write;
+    let mut f = Folder::serving();
+    f.stop_serve();
+    let t = saved_codex(&f);
+    let id = t.id.clone();
+    let mode = f.home().join("list");
+    let flag = mode.clone();
+    let calls = crate::stop::codex_daemon_with(&f.home().join(".codex"), &[], move |r| {
+        match r["method"].as_str()? {
+            "thread/read" => Some(json!({"error":{"message":"status unavailable"}})),
+            "thread/loaded/list" => Some(match fs::read_to_string(&flag).as_deref() {
+                Ok("unknown") => json!({"error":{"message":"list unavailable"}}),
+                Ok("released") => json!({"result":{"data":[]}}),
+                _ => json!({"result":{"data":[id]}}),
+            }),
+            _ => None,
+        }
+    });
+    let sent = f.script("send", &[&t.id, "question"]);
+    assert!(sent.status.success(), "{sent:?}");
+    let number = files::load(&f.state()).unwrap().number(&t.id).unwrap();
+    let pending = |f: &Folder| {
+        let before = calls.lock().unwrap().len();
+        let out = f.script("wait", &["-t", "4", &t.id]);
+        assert_eq!(out.status.code(), Some(124), "{out:?}");
+        assert!(stdout(&out).is_empty());
+        assert!(
+            calls.lock().unwrap()[before..]
+                .iter()
+                .any(|r| r["method"] == "thread/loaded/list")
+        );
+        assert!(matches!(
+            cones::folder::notes(&f.state(), &t.id).unwrap()[0].phase,
+            cones::folder::Phase::Sent { .. }
+        ));
+    };
+    pending(&f);
+    f.start_serve();
+    wait_until("first recovery pass", || {
+        f.read(&format!("{number}/mail"))
+            .is_some_and(|m| m.contains("question"))
+    });
+    fs::write(&mode, "unknown").unwrap();
+    pending(&f);
+    fs::remove_file(&mode).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&t.rollout)
+        .unwrap();
+    for event in [
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"question"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"next"}}),
+    ] {
+        writeln!(file, "{event}").unwrap();
+    }
+    let out = f.script("wait", &["-t", "6", &t.id]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), "answer");
+    f.stop_serve();
+    let sent = f.script("send", &[&t.id, "unread"]);
+    assert!(sent.status.success(), "{sent:?}");
+    fs::write(mode, "released").unwrap();
+    let gone = f.script("wait", &["-t", "6", &t.id]);
+    assert_eq!(gone.status.code(), Some(1), "{gone:?}");
+    assert_eq!(stdout(&gone), "gone");
+    f.start_serve();
+    wait_until("unread after release", || {
+        f.read(&format!("{number}/inbox.unsent"))
+            .is_some_and(|s| s.contains("unread") && !s.contains("question"))
+    });
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "thread/queue/add")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn codex_caller_lookup_shares_the_wait_deadline() {
+    let mut f = Folder::serving();
+    f.stop_serve();
+    let t = saved_codex(&f);
+    let home = f.home().join(".codex");
+    let daemon = home.join("app-server-daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::write(
+        daemon.join("daemon.pid"),
+        json!({"pid":std::process::id()}).to_string(),
+    )
+    .unwrap();
+    // Leave time for discovery under CI load, then stall the caller past
+    // the wait budget but short of the daemon client's own timeout.
+    let calls = crate::stop::codex_daemon_with(&home, &[&t.id], |r| {
+        if r["params"]["clientInfo"]["name"] == "cones_caller" {
+            std::thread::sleep(Duration::from_secs(8));
+            return Some(json!({"error":{"message":"late"}}));
+        }
+        None
+    });
+    let began = Instant::now();
+    let out = f.cones(&["folder", "wait", "-t", "4", &t.id]);
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r["params"]["clientInfo"]["name"] == "cones_caller")
+    );
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(stdout(&out).is_empty());
+    assert_eq!(stderr(&out), "cones: wait ran out");
+    assert!(
+        (Duration::from_millis(3900)..Duration::from_secs(7)).contains(&began.elapsed()),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+#[test]
+fn resumed_claude_keeps_its_number_and_stops_the_job() {
+    let mut f = Folder::serving();
+    f.stop_serve();
+    let launched = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let resumed = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let job = f.claude().join("jobs/aaaaaaaa");
+    fs::create_dir_all(&job).unwrap();
+    fs::write(
+        job.join("state.json"),
+        json!({
+            "state":"working", "tempo":"active", "sessionId":launched,
+            "resumeSessionId":resumed, "cwd":f.work,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(f.claude().join("sessions")).unwrap();
+    fs::write(
+        f.claude().join("sessions/entry.json"),
+        json!({
+            "pid":std::process::id(), "sessionId":resumed, "cwd":f.work,
+            "kind":"bg", "jobId":"aaaaaaaa", "status":"busy"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bin = f.home().join(".local/bin/claude");
+    fs::remove_file(&bin).unwrap();
+    fs::write(&bin, crate::stop::FAKE).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let stop = f.script("stop", &[resumed]);
+    assert!(stop.status.success(), "{stop:?}");
+    let n = std::process::id();
+    assert_eq!(stdout(&stop), format!("stopped {n}"));
+    assert_eq!(
+        fs::read_to_string(f.claude().join("calls.log")).unwrap(),
+        format!("stop aaaaaaaa {}\n", f.claude().display())
+    );
+    fs::remove_file(job.join("state.json")).unwrap();
+    f.start_serve();
+    wait_until("direct conversation", || {
+        f.read(&format!("{n}/status")).is_some()
+            && files::load(&f.state()).unwrap().number(resumed).is_some()
+    });
+    let map = files::load(&f.state()).unwrap();
+    assert_eq!(map.number(resumed), Some(n));
+    assert_eq!(map.agents.len(), 1);
+}
+
+#[test]
+fn stopped_claude_jobs_stay_retired_until_live() {
+    let f = Folder::new();
+    let mut rows: Vec<cones::fleet::Session> = (0..31)
+        .map(|n| {
+            serde_json::from_value(json!({
+                "session_id":format!("job-{n}"),"harness":"claude","cwd":f.work,"state":"stopped"
+            }))
+            .unwrap()
+        })
+        .collect();
+    let publish = |rows: &[cones::fleet::Session]| {
+        files::publish(&f.agents(), &f.state(), rows).unwrap();
+        files::load(&f.state()).unwrap()
+    };
+    let first = publish(&rows);
+    let retired = rows
+        .iter()
+        .find(|r| first.number(&r.session_id).is_none())
+        .unwrap()
+        .session_id
+        .clone();
+    let again = publish(&rows);
+    assert!(again.number(&retired).is_none());
+    assert_eq!(again.agents.len(), 30);
+    let id = rows
+        .iter()
+        .find(|r| r.session_id != retired)
+        .unwrap()
+        .session_id
+        .clone();
+    let n = first.number(&id).unwrap();
+    files::update(&f.state(), |map| {
+        map.agents.get_mut(&id).unwrap().ended = Some(SystemTime::UNIX_EPOCH);
+        Ok(())
+    })
+    .unwrap();
+    for _ in 0..2 {
+        assert!(publish(&rows).number(&id).is_none());
+        assert!(!f.agents().join(format!("done/{n}")).exists());
+    }
+    let row = rows.iter_mut().find(|r| r.session_id == id).unwrap();
+    row.pid = Some(std::process::id());
+    row.state = cones::fleet::State::Idle;
+    let back = publish(&rows);
+    assert_eq!(back.number(&id), Some(n));
+    assert_eq!(back.agents[&id].ended, None);
+    assert!(f.agents().join(format!("{n}/status")).exists());
 }

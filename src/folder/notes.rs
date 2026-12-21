@@ -20,7 +20,7 @@ use std::{
     os::unix::fs::{FileExt as _, MetadataExt},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 // Extra evidence stays in the same atomic replacement as the public Note. The
@@ -285,6 +285,27 @@ fn deliver(
     Ok(())
 }
 
+/// While a new note waits in the daemon, the rollout can still end at the
+/// previous turn. Use the saved rollout even if the row has disappeared.
+pub(super) fn gone(
+    row: Option<&Session>,
+    source: Option<&Source>,
+    deadline: Option<Instant>,
+) -> bool {
+    if row.is_some_and(super::command::live) {
+        return false;
+    }
+    let (path, id) = match (row, source) {
+        (_, Some(s)) if s.harness == "codex" => (Some(s.path.as_path()), s.native.as_str()),
+        (Some(r), _) if super::command::daemon_thread(r) => {
+            (r.transcript_path.as_deref(), r.native())
+        }
+        _ => return true,
+    };
+    path.and_then(crate::codex::home_of)
+        .is_some_and(|home| crate::codex::control::released(home, id, deadline))
+}
+
 fn settle(
     dir: &Path,
     state: &Path,
@@ -293,6 +314,7 @@ fn settle(
     records: &mut [Record],
 ) -> Result<Vec<Note>> {
     let mut changed = vec![];
+    let mut ended = None;
     for i in 0..records.len() {
         let (earlier, rest) = records.split_at_mut(i);
         let record = &mut rest[0];
@@ -344,9 +366,10 @@ fn settle(
                     Phase::Sent { offset }
                 } else if interrupted {
                     unclear("delivery interrupted")
-                } else if row.is_none() {
+                } else if *ended.get_or_insert_with(|| gone(row, record.source.as_ref(), None)) {
                     unclear("agent ended before reading it")
-                } else if row.is_some_and(|r| r.state == State::Idle)
+                } else if row
+                    .is_some_and(|r| r.state == State::Idle && !super::command::daemon_thread(r))
                     && record
                         .note
                         .at
@@ -485,9 +508,10 @@ pub fn recover(state: &Path, rows: &[Session]) -> Result<Vec<Note>> {
         }
         let _lock = lock(&dir)?;
         let mut records = load(&dir)?;
-        let row = rows
-            .iter()
-            .find(|r| entry.file_name() == r.session_id.as_str() && super::command::live(r));
+        let row = rows.iter().find(|r| {
+            entry.file_name() == r.session_id.as_str()
+                && (super::command::live(r) || super::command::daemon_thread(r))
+        });
         changed.extend(settle(&dir, state, &claude, row, &mut records)?);
         let fin =
             |r: &Record| r.read_through.is_some() || matches!(r.note.phase, Phase::Unsent { .. });
