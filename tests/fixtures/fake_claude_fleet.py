@@ -114,8 +114,8 @@ class PeerSession:
         self.inbox, self.wake = [prompt] if prompt else [], threading.Condition()
         if prompt:
             peer_received(sid, "prompt", prompt)
-        # Short: macOS bounds a socket path at 104 bytes.
-        self.sock = f"/tmp/cones-fake-{os.getpid()}.sock"
+        # In the fixture's short HOME, which goes with it: macOS bounds a socket path at 104 bytes.
+        self.sock = str(HOME / f"s{os.getpid()}.sock")
         self.token = secrets.token_hex(16)
         registry = CLAUDE / "sessions"
         registry.mkdir(parents=True, exist_ok=True)

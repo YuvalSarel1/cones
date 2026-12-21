@@ -8,7 +8,6 @@ use fs2::FileExt;
 use std::{
     collections::HashSet,
     fs::{self, File},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -83,30 +82,24 @@ fn script(env: &Env, name: &str) -> Result<String> {
     ))
 }
 
-fn ours(name: &str, text: &str) -> bool {
-    text.starts_with("#!/bin/sh\nexec ") && text.ends_with(&format!(" folder {name} \"$@\"\n"))
-}
-
 /// Make `~/agents` the folder's own, refusing one that is not, and write the scripts, each
-/// replaced whole so a caller never runs half of one. `publish` writes the rest.
+/// replaced whole so a caller never runs half of one, and never one somebody else put there.
+/// `publish` writes the rest.
 fn scripts(env: &Env, root: &Path) -> Result<()> {
     files::claim(root)?;
+    let root = root.canonicalize()?;
     for name in COMMANDS {
         let (path, text) = (root.join(name), script(env, name)?);
-        if fs::read_to_string(&path).is_ok_and(|t| t == text) {
-            continue;
+        if !files::writable(&path) {
+            eprintln!("cones: {} is not cones' script: left alone", path.display());
+        } else if files::read(&path, 64 << 10).ok() != Some(text.clone().into_bytes()) {
+            files::replace(&path, text.as_bytes(), 0o700)?;
         }
-        let tmp = root.join(format!(".{name}.{}", std::process::id()));
-        fs::write(&tmp, text)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
-        fs::rename(tmp, path)?;
     }
     Ok(())
 }
 
 pub fn install(env: &Env) -> Result<i32> {
-    // The writer check that inbox pickup needs is macOS's proc_pidinfo.
-    ensure!(cfg!(target_os = "macos"), "the agents folder needs macOS");
     let root = root()?;
     scripts(env, &root)?;
     crate::launchd::install_folder(&std::env::current_exe()?, env.jobs, env.state)?;
@@ -124,12 +117,10 @@ pub fn install(env: &Env) -> Result<i32> {
     Ok(0)
 }
 
-/// Remove `path` when it is a plain file; `false` when something else is there.
-fn drop_file(path: &Path) -> Result<bool> {
-    match path.symlink_metadata() {
-        Ok(m) if m.is_file() => fs::remove_file(path).map(|_| true).map_err(Into::into),
-        Ok(_) => Ok(false),
-        Err(_) => Ok(true),
+/// Remove `path` when it is a file we made.
+fn drop_ours(path: &Path) {
+    if files::owner(path).as_deref() == Some(files::FILE) {
+        let _ = files::remove(path, false);
     }
 }
 
@@ -144,63 +135,73 @@ pub fn uninstall(env: &Env) -> Result<i32> {
         thread::sleep(Duration::from_millis(50));
     }
     let root = root()?;
-    if !root.join(MARKER).is_file() {
+    let real = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if !real(&root)
+        || !root
+            .join(MARKER)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
         println!("the agents folder is not installed");
         return Ok(0);
     }
-    // Only what agents.json says is the folder's, never by name alone. An inbox or
-    // inbox.unsent with text moves, by rename, so a writer that still holds it keeps a file.
-    let orphans = env.state.join("folder/orphans");
+    // Only what bears our mark for its own inode, and never through a link: the calls in
+    // `files` refuse one anywhere in the path, so the root and state are taken canonical.
+    let (root, state) = (root.canonicalize()?, env.state.canonicalize()?);
+    let orphans = state.join("folder/orphans");
     crate::private_dir(&orphans)?;
-    let agents = files::load(env.state)?;
-    for agent in agents.agents.values() {
-        if let (Some(name), Some(number)) = (&agent.name, agent.number) {
-            let link = root.join(name);
-            if fs::read_link(&link)
-                .is_ok_and(|to| to.to_string_lossy().trim_end_matches('/') == number.to_string())
-            {
-                fs::remove_file(link)?;
+    let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+    // Moved by rename, so a writer that still holds one open keeps writing to that file.
+    let orphan = |from: &Path, name: String| -> Result<()> {
+        let to = orphans.join(format!("{name}.{}", at.as_nanos()));
+        files::rename(from, &to, files::EXCL).with_context(|| from.display().to_string())
+    };
+    let done = root.join("done");
+    let mut dirs = files::list(&root);
+    if real(&done) {
+        dirs.extend(files::list(&done));
+    }
+    for (dir, meta) in dirs {
+        let who = files::owner(&dir);
+        if meta.is_symlink() {
+            if who.as_deref() == Some("link") {
+                let _ = files::remove(&dir, false);
             }
-        }
-        let Some(number) = agent.number else {
             continue;
-        };
-        for dir in [
-            root.join(number.to_string()),
-            root.join("done").join(number.to_string()),
-        ] {
-            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            for name in FILES {
-                let path = dir.join(name);
-                // Every inbox moves, empty too: a writer may still hold it open.
-                if name.starts_with("inbox") && path.is_file() {
-                    let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
-                    fs::rename(
-                        &path,
-                        orphans.join(format!("{number}.{name}.{}", at.as_nanos())),
-                    )?;
-                } else {
-                    drop_file(&path)?;
+        }
+        // A draft is the user's folder, and keeps what they wrote in it.
+        if !meta.is_dir() || who.is_none_or(|w| w == "link" || w.starts_with('=')) {
+            continue;
+        }
+        let number = dir.file_name().unwrap_or_default().to_string_lossy();
+        for name in FILES {
+            let path = dir.join(name);
+            // Every inbox moves, empty too: a writer may still hold it open.
+            if name.starts_with("inbox") {
+                if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    orphan(&path, format!("{number}.{name}"))?;
                 }
+            } else {
+                drop_ours(&path);
             }
-            let _ = fs::remove_dir(&dir);
+        }
+        let _ = files::remove(&dir, true);
+    }
+    // Notes taken from inboxes and not all handed out yet: a reinstall must not deliver them
+    // late. The name keeps how many bytes were.
+    for (path, meta) in files::list(&state.join("folder/taken")) {
+        if meta.is_file() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            orphan(&path, format!("taken.{name}"))?;
         }
     }
-    let _ = fs::remove_dir(root.join("done"));
-    for name in COMMANDS {
-        let path = root.join(name);
-        if fs::read_to_string(&path).is_ok_and(|t| ours(name, &t)) {
-            fs::remove_file(path)?;
-        }
-    }
-    for name in ["help", "ps"] {
-        drop_file(&root.join(name))?;
+    let _ = files::remove(&done, true);
+    for name in COMMANDS.iter().chain(&["help", "ps"]) {
+        drop_ours(&root.join(name));
     }
     if fs::read_dir(&root)?.all(|e| e.is_ok_and(|e| e.file_name() == MARKER)) {
-        fs::remove_file(root.join(MARKER))?;
-        fs::remove_dir(&root)?;
+        files::remove(&root.join(MARKER), false)?;
+        files::remove(&root, true)?;
         println!("the agents folder is uninstalled; conversations stay");
     } else {
         println!(
