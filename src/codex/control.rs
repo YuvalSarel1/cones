@@ -16,6 +16,7 @@ use crate::folder::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     io,
     os::unix::net::UnixStream,
     path::Path,
@@ -44,6 +45,7 @@ struct Client {
 
 impl Client {
     fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        remaining(&self.socket, self.deadline)?;
         let id = self.next;
         self.next += 1;
         send(
@@ -70,6 +72,29 @@ impl Client {
         }
     }
 
+    /// Finding the thread takes one match. Ruling it out takes a complete list.
+    fn loaded(&mut self, thread: &str) -> io::Result<bool> {
+        let mut params = json!({});
+        let mut seen = HashSet::new();
+        loop {
+            let page = self.call("thread/loaded/list", params)?;
+            let ids = page["data"]
+                .as_array()
+                .filter(|ids| ids.iter().all(Value::is_string))
+                .ok_or_else(|| io::Error::other("missing or invalid Codex thread list"))?;
+            if ids.iter().any(|id| id == thread) {
+                return Ok(true);
+            }
+            match &page["nextCursor"] {
+                Value::Null => return Ok(false),
+                Value::String(cursor) if !cursor.is_empty() && seen.insert(cursor.clone()) => {
+                    params = json!({"cursor":cursor});
+                }
+                _ => return Err(io::Error::other("invalid Codex thread list cursor")),
+            }
+        }
+    }
+
     /// The turn `thread` is running now, if any. Turns list newest first.
     fn running(&mut self, thread: &str) -> io::Result<Option<String>> {
         let turns = self.call("thread/turns/list", json!({"threadId": thread, "limit": 1}))?;
@@ -89,9 +114,19 @@ impl Client {
 }
 
 fn client(home: &Path, name: &str) -> io::Result<Client> {
+    client_until(home, name, None)
+}
+
+fn client_until(home: &Path, name: &str, until: Option<Instant>) -> io::Result<Client> {
+    let now = Instant::now();
+    let deadline = until.map_or(now + DEADLINE, |d| d.min(now + DEADLINE));
+    let budget = deadline
+        .checked_duration_since(now)
+        .filter(|d| !d.is_zero())
+        .ok_or(io::ErrorKind::TimedOut)?;
     let mut client = Client {
-        socket: connect(home, DEADLINE)?,
-        deadline: Instant::now() + DEADLINE,
+        socket: connect(home, budget)?,
+        deadline,
         next: 0,
     };
     // Background terminals are behind the protocol's experimental capability.
@@ -254,18 +289,9 @@ pub fn deliver(home: &Path, thread: &str) -> io::Result<()> {
 /// Only an explicit note can load it again. A broadcast must never do so.
 pub(crate) fn held(home: &Path, thread: &str, wake: bool) -> io::Result<bool> {
     let mut client = client(home, "cones_folder")?;
-    let loaded = client.call("thread/loaded/list", json!({}))?;
-    let ids = loaded["data"]
-        .as_array()
-        .ok_or_else(|| io::Error::other("missing Codex thread list"))?;
-    if ids.iter().any(|id| id == thread) {
-        return Ok(true);
-    }
-    if !wake {
-        return Ok(false);
-    }
-    if !loaded["nextCursor"].is_null() {
-        return Err(io::Error::other("incomplete Codex thread list"));
+    let loaded = client.loaded(thread)?;
+    if loaded || !wake {
+        return Ok(loaded);
     }
     let reply = client.call("thread/resume", json!({"threadId": thread}))?;
     if reply["thread"]["id"] != thread {
@@ -274,13 +300,18 @@ pub(crate) fn held(home: &Path, thread: &str, wake: bool) -> io::Result<bool> {
     Ok(true)
 }
 
+/// A failed status probe leaves ownership unknown. Never wake the thread here.
+pub(crate) fn released(home: &Path, thread: &str, until: Option<Instant>) -> bool {
+    let limit = Instant::now() + Duration::from_millis(500);
+    let deadline = until.map_or(limit, |d| d.min(limit));
+    client_until(home, "cones_folder", Some(deadline))
+        .and_then(|mut client| client.loaded(thread))
+        .is_ok_and(|held| !held)
+}
+
 fn loaded_client(home: &Path, thread: &str) -> io::Result<Client> {
     let mut client = client(home, "cones_send")?;
-    let loaded = client.call("thread/loaded/list", json!({}))?;
-    if !loaded["data"]
-        .as_array()
-        .is_some_and(|ids| ids.iter().any(|id| id == thread))
-    {
+    if !client.loaded(thread)? {
         return Err(io::Error::other(
             "its daemon does not hold the thread, so no turn will read the note; \
              `cones resume` reopens it",
@@ -348,13 +379,16 @@ fn start_queue(client: &mut Client, thread: &str, strict: bool) -> io::Result<()
 
 /// Which loaded thread owns this direct child of the daemon? A new shell may run
 /// cones before its terminal is registered. Never trust an id exported to a shell.
-pub(crate) fn owner(home: &Path, pid: u32) -> Option<String> {
-    let mut client = client(home, "cones_caller").ok()?;
+pub(crate) fn owner(home: &Path, pid: u32, deadline: Option<Instant>) -> Option<String> {
+    let mut client = client_until(home, "cones_caller", deadline).ok()?;
     let command = shell_command(pid);
     let cwd = crate::process_info::cwd(pid);
     for attempt in 0..4 {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(
+                Duration::from_millis(40)
+                    .min(client.deadline.saturating_duration_since(Instant::now())),
+            );
         }
         let threads = client.call("thread/loaded/list", json!({})).ok()?;
         if !threads["nextCursor"].is_null() {

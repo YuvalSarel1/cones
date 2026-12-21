@@ -84,6 +84,9 @@ pub struct Agents {
     /// Eviction removes the files, never the reservation.
     #[serde(default)]
     retired: BTreeMap<String, u32>,
+    /// A stopped job can stay in Claude's roster long after eviction.
+    #[serde(default)]
+    retired_at: BTreeMap<String, SystemTime>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -170,6 +173,9 @@ fn remember(root: &Path, agents: &mut Agents, row: &Session) -> Result<u32> {
         None => fresh(root, agents, row)?,
     };
     let a = agents.agents.entry(sid.clone()).or_default();
+    if let Some(ended) = agents.retired_at.remove(sid) {
+        a.ended = Some(ended);
+    }
     a.number = Some(number);
     a.harness.clone_from(&row.harness);
     if let Some(native) = &row.native_id {
@@ -356,6 +362,11 @@ fn pass(
     }
     let mut assigned = false;
     for row in rows {
+        if !live.contains_key(row.session_id.as_str())
+            && agents.retired.contains_key(&row.session_id)
+        {
+            continue;
+        }
         assigned |= agents.number(&row.session_id).is_none();
         remember(root, agents, row)?;
     }
@@ -429,7 +440,12 @@ fn pass(
         }
     }
     for sid in gone {
-        if let Some(n) = agents.agents.remove(&sid).and_then(|a| a.number) {
+        if let Some(a) = agents.agents.remove(&sid)
+            && let Some(n) = a.number
+        {
+            if let Some(ended) = a.ended {
+                agents.retired_at.insert(sid.clone(), ended);
+            }
             agents.retired.insert(sid, n);
         }
     }

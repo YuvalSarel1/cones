@@ -66,13 +66,15 @@ whose `PATH` has no cones.
 - TEXT is the remaining arguments joined with spaces, or stdin when there are none and stdin is
   not a terminal. It is never changed. A note that starts with `-` goes after `--` or on stdin.
 - `all` is every live agent working in or under the current folder, except the caller. A
-  closed agent is not opened for it.
+  closed agent is not opened for it. If cones cannot check which threads a Codex daemon
+  holds, the broadcast fails before sending.
 - `send review,4211` reaches an agent once, also when both name the same one. An ID that names
   nothing refuses the whole send.
 - A note to a finished agent reopens its conversation first, as `cones resume` does; it keeps its number.
 - `wait` right after `send` waits for the answer to that note, never the one before it, also when
   the service restarts in between and when two notes have the same text. If it can no longer
   tell, it says so and exits 1. A turn that was interrupted ends its `wait` with exit 1.
+  The `-t` limit includes finding the agents and identifying the caller.
 - Waiting for yourself, or with no ID when you started nobody, is an error at once.
 - `start` takes any harness cones can launch (`-t claude`, `codex`, `pi`, ...); without `-t`, the
   configured default. A name a live agent or a draft has is refused; a finished agent loses its
@@ -103,7 +105,9 @@ Every note, from `send` or an `inbox`, is written to `STATE_DIR/folder/notes` be
 begins, with the length of the agent's transcript at that moment. A note whose delivery never
 began is delivered after a restart. One whose delivery began and did not clearly finish is not
 sent again: it goes to `4211/inbox.unsent` and `status` says `trouble ... may not have arrived`.
-The same holds for a note an agent took but had not read when it ended.
+The same holds for a note an agent took but had not read when it ended. A completed Codex
+turn alone does not end the wait for a new note. The daemon must report that it released
+the thread before cones treats it as gone.
 
 A pi or OpenCode client that switches conversations gets a different folder number. Notes in the
 old inbox stay with the original conversation.
