@@ -57,8 +57,25 @@ fn lines(f: &Folder, session: &str, prefix: &str) -> HashMap<String, usize> {
     seen
 }
 
+/// What the reader of `files_never_wait` saw since the last phase began.
+#[derive(Default)]
+struct Seen {
+    reads: usize,
+    status: std::collections::HashSet<String>,
+    hint: bool,
+    /// The byte of each whole 60,000-byte result read.
+    payloads: std::collections::HashSet<char>,
+}
+
+/// Each file read whole while a turn is held busy, released and replaced by a large answer:
+/// never half a status, result or ps, never a missing file, never a read that waits for the
+/// agent. A read that waits stops the reader, and the minute's guard fails the test.
 #[test]
 fn files_never_wait() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
     let f = Folder::serving();
     let (id, n) = ready(&f, "say ready");
     append(&f, &n, &format!("say {}END\n", "a".repeat(60000)));
@@ -70,72 +87,88 @@ fn files_never_wait() {
         "working: to wait for the answer run: {}/wait {n}\n",
         f.agents().canonicalize().unwrap().display()
     );
-    let changer = {
-        let inbox = f.agents().join(&n).join("inbox");
+    let (seen, stop) = (
+        Arc::new(Mutex::new(Seen::default())),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let reader = {
+        let (seen, stop, agents, n) = (seen.clone(), stop.clone(), f.agents(), n.clone());
         std::thread::spawn(move || {
-            for c in "bcdef".chars() {
-                let note = format!("wait 1\nsay {}END\n", c.to_string().repeat(60000));
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(&inbox)
-                    .unwrap()
-                    .write_all(note.as_bytes())
-                    .unwrap();
-                std::thread::sleep(Duration::from_millis(2500));
+            while !stop.load(Ordering::Relaxed) {
+                for file in ["ps", "help", "status", "result", "mail", "log", "inbox"] {
+                    let path = match file {
+                        "ps" | "help" => agents.join(file),
+                        _ => agents.join(&n).join(file),
+                    };
+                    let text = fs::read_to_string(&path)
+                        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    let mut seen = seen.lock().unwrap();
+                    match file {
+                        "status" => {
+                            let first = text.lines().next().unwrap_or_default().to_owned();
+                            assert!(WORDS.contains(&first.as_str()), "half a status: {text:?}");
+                            assert!(text.lines().any(|l| l.starts_with("updated ")), "{text:?}");
+                            seen.status.insert(first);
+                        }
+                        "result" => {
+                            let body = text.trim_end_matches('\n');
+                            let byte = body.as_bytes().first().map(|b| *b as char);
+                            let whole = body.len() == 60003
+                                && body.ends_with("END")
+                                && body[..60000].chars().all(|c| Some(c) == byte);
+                            assert!(
+                                text == hint || whole,
+                                "half a result: {} bytes, {:?}",
+                                text.len(),
+                                &text[..40.min(text.len())]
+                            );
+                            seen.hint |= text == hint;
+                            if whole {
+                                seen.payloads.insert(byte.unwrap());
+                            }
+                        }
+                        "ps" => assert!(
+                            text.lines()
+                                .last()
+                                .is_some_and(|l| l.starts_with("written ")),
+                            "half a ps: {text:?}"
+                        ),
+                        _ => {}
+                    }
+                    seen.reads += 1;
+                }
             }
         })
     };
-    let (mut reads, mut seen) = (0, std::collections::HashSet::new());
-    while !changer.is_finished() {
-        for file in ["ps", "help", "status", "result", "mail", "log", "inbox"] {
-            let path = match file {
-                "ps" | "help" => file.to_owned(),
-                _ => format!("{n}/{file}"),
-            };
-            let began = Instant::now();
-            let text = f
-                .read(&path)
-                .unwrap_or_else(|| panic!("{path} was missing"));
-            assert!(began.elapsed() < Duration::from_secs(1), "{path} waited");
-            match file {
-                "status" => {
-                    let first = text.lines().next().unwrap_or_default().to_owned();
-                    assert!(WORDS.contains(&first.as_str()), "half a status: {text:?}");
-                    assert!(text.lines().any(|l| l.starts_with("updated ")), "{text:?}");
-                    seen.insert(first);
-                }
-                "result" => {
-                    let body = text.trim_end_matches('\n');
-                    let whole = text == hint
-                        || (body.len() == 60003
-                            && body.ends_with("END")
-                            && body[..60000]
-                                .chars()
-                                .all(|c| c == body.as_bytes()[0] as char));
-                    assert!(
-                        whole,
-                        "half a result: {} bytes, {:?}",
-                        text.len(),
-                        &text[..40.min(text.len())]
-                    );
-                }
-                "ps" => assert!(
-                    text.lines()
-                        .last()
-                        .is_some_and(|l| l.starts_with("written ")),
-                    "half a ps: {text:?}"
-                ),
-                _ => {}
-            }
-            reads += 1;
-        }
+    let watch = |what: &str, done: &dyn Fn(&Seen) -> bool| {
+        wait_until(what, || {
+            assert!(!reader.is_finished(), "the reader stopped: see its panic");
+            done(&seen.lock().unwrap())
+        });
+    };
+    for c in ['b', 'c'] {
+        let gate = format!("gate-{c}");
+        append(
+            &f,
+            &n,
+            &format!("hold {gate}\nsay {}END\n", c.to_string().repeat(60000)),
+        );
+        f.held(&gate);
+        *seen.lock().unwrap() = Seen::default();
+        watch("every file read while it works", &|s| {
+            s.status.contains("working") && s.hint && s.reads >= 7
+        });
+        // Every file is read again from the release on: idle and the answer come after it.
+        *seen.lock().unwrap() = Seen::default();
+        f.release(&gate);
+        watch("the whole new answer once it is idle", &|s| {
+            s.status.contains("idle") && s.payloads.contains(&c) && s.reads >= 7
+        });
     }
-    assert!(reads > 200, "{reads} reads");
-    assert!(
-        seen.contains("working") && seen.contains("idle"),
-        "{seen:?}"
-    );
-    assert_eq!(lines(&f, &id, "say f").len(), 1);
+    stop.store(true, Ordering::Relaxed);
+    reader.join().expect("a read went wrong");
+    let last = format!("say {}END", "c".repeat(60000));
+    assert_eq!(lines(&f, &id, "say c"), HashMap::from([(last, 1)]));
 }
 
 #[test]
@@ -291,30 +324,66 @@ fn notes_by_echo() {
     });
 }
 
+/// A short note written and closed is taken on the first look, with no quiet period: also
+/// with a zombie around, as there often is, a process that ended and that nobody reaped. The
+/// service is down, so the one call to `taken` is the only look. Restarted, it hands each
+/// note out once, to the agent that owns the inbox.
 #[test]
 fn notes_are_quick() {
-    // Also with a zombie around, as there often is: a process that ended and that nobody reaped.
-    let f = Folder::serving();
+    let mut f = Folder::serving();
     let (id, n) = ready(&f, "say ready");
-    let mut zombie = None;
-    for round in 0..2 {
-        std::thread::sleep(Duration::from_millis(500));
-        for i in 0..3 {
-            let note = format!("say quick-{i}-{round}");
-            let began = Instant::now();
-            append(&f, &n, &format!("{note}\n"));
-            wait_until("the note", || lines(&f, &id, &note).contains_key(&note));
-            assert!(
-                began.elapsed() < Duration::from_secs(2),
-                "{note} took {:?}",
-                began.elapsed()
-            );
+    f.stop_serve();
+    let mut keys = Vec::new();
+    for zombie in [false, true] {
+        let mut child = zombie.then(|| {
+            let child = Command::new("/usr/bin/true").spawn().unwrap();
+            // Until it has exited, still unreaped.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(waited, 0, "{}", std::io::Error::last_os_error());
+            child
+        });
+        let note = format!("say quick-{zombie}");
+        append(&f, &n, &format!("{note}\n"));
+        let taken = cones::folder::taken(&f.agents(), &f.state()).unwrap();
+        let mine = taken
+            .iter()
+            .find(|p| p.text == note)
+            .unwrap_or_else(|| panic!("not taken at the first look: {:?}", keys));
+        assert_eq!(mine.session_id, id);
+        assert!(!mine.key.is_empty());
+        // What was taken before stays taken under the same key until it is handed out.
+        let mut all: Vec<_> = taken.iter().map(|p| p.key.clone()).collect();
+        all.sort();
+        keys.push(mine.key.clone());
+        let mut want = keys.clone();
+        want.sort();
+        assert_eq!(all, want);
+        if let Some(child) = &mut child {
+            child.wait().unwrap();
         }
-        zombie = Some(Command::new("/usr/bin/true").spawn().unwrap());
     }
-    drop(zombie);
+    f.start_serve();
+    for zombie in [false, true] {
+        let note = format!("say quick-{zombie}");
+        wait_until(&note, || lines(&f, &id, &note).contains_key(&note));
+    }
+    f.pass();
+    assert_eq!(
+        lines(&f, &id, "say quick-"),
+        HashMap::from([("say quick-false".into(), 1), ("say quick-true".into(), 1)])
+    );
 }
 
+/// One descriptor stays open across a pickup, a restart, a stop and the wake that follows:
+/// every line written through it arrives once, in order, at the conversation it was for.
 #[test]
 fn a_writer_who_holds_on() {
     let mut f = Folder::serving();
@@ -323,25 +392,67 @@ fn a_writer_who_holds_on() {
         .append(true)
         .open(f.agents().join(&n).join("inbox"))
         .unwrap();
+    let got = |f: &Folder, note: &str| lines(f, &id, note).contains_key(note);
     let write = |f: &Folder, held: &mut fs::File, what: &str| {
         let note = format!("say hold-{what}.");
         held.write_all(format!("{note}\n").as_bytes()).unwrap();
-        wait_until(&note, || lines(f, &id, &note).contains_key(&note));
+        wait_until(&note, || got(f, &note));
     };
     write(&f, &mut held, "at first");
     write(&f, &mut held, "after the pickup");
     f.stop_serve();
     held.write_all(b"say hold-meanwhile.\n").unwrap();
     f.start_serve();
+    wait_until("the note written while it was down", || {
+        got(&f, "say hold-meanwhile.")
+    });
     write(&f, &mut held, "after a restart");
     let out = f.cones(&["stop", &id]);
     assert!(out.status.success(), "{}", stderr(&out));
+    let pid: i32 = n.parse().unwrap();
+    wait_until("the agent to end and its folder to move to done", || {
+        (unsafe { libc::kill(pid, 0) }) != 0 && f.read(&format!("done/{n}/inbox")).is_some()
+    });
     // Woken by the note it is sent: piece 2 and 5, after integration.
     write(&f, &mut held, "after it was stopped");
+    wait_until("a new process for the same conversation", || {
+        fs::read_dir(f.claude().join("sessions"))
+            .into_iter()
+            .flatten()
+            .filter_map(|e| fs::read_to_string(e.ok()?.path()).ok())
+            .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .any(|v| {
+                v["sessionId"] == id.as_str()
+                    && v["pid"]
+                        .as_i64()
+                        .is_some_and(|p| p as i32 != pid && unsafe { libc::kill(p as i32, 0) } == 0)
+            })
+    });
     drop(held);
-    let got = lines(&f, &id, "say hold-");
-    assert_eq!(got.len(), 5, "{got:?}");
-    assert!(got.values().all(|c| *c == 1), "{got:?}");
+    f.pass();
+    let order: Vec<String> = f
+        .received()
+        .into_iter()
+        .filter(|r| r.session == id)
+        .flat_map(|r| {
+            r.text
+                .lines()
+                .filter(|l| l.starts_with("say hold-"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "at first",
+            "after the pickup",
+            "meanwhile",
+            "after a restart",
+            "after it was stopped"
+        ]
+        .map(|w| format!("say hold-{w}."))
+    );
 }
 
 #[test]
@@ -372,7 +483,7 @@ fn a_number_already_taken() {
     f.start_serve();
     let n = number(&f, &id);
     assert_ne!(n, pid, "it took the number of somebody else's folder");
-    std::thread::sleep(Duration::from_secs(2));
+    f.pass();
     for (name, text) in files {
         assert_eq!(fs::read_to_string(mine.join(name)).unwrap(), text, "{name}");
     }
@@ -406,8 +517,8 @@ fn planted_symlinks() {
         wait_until("its answer", || {
             f.last_answer(&id).as_deref() == Some(&format!("change {i}"))
         });
-        std::thread::sleep(Duration::from_millis(600));
     }
+    f.pass();
     let changed: Vec<_> = names
         .iter()
         .filter(|n| fs::read_to_string(victims.join(n)).unwrap() != "say stolen\n")
@@ -430,7 +541,7 @@ fn planted_symlinks() {
     wait_until("its answer", || {
         f.last_answer(&id).as_deref() == Some("again")
     });
-    std::thread::sleep(Duration::from_secs(1));
+    f.pass();
     for name in names {
         assert_eq!(
             fs::read_to_string(victims.join(name)).unwrap(),
@@ -538,7 +649,6 @@ fn drafts() {
     let f = Folder::serving();
     let hand = f.work.join("hand");
     fs::create_dir(&hand).unwrap();
-    wait_until("the folder", || f.read("help").is_some());
     let review = f.agents().join("review");
     fs::create_dir(&review).unwrap();
     wait_until("a draft", || {
@@ -558,23 +668,45 @@ fn drafts() {
     fs::remove_file(review.join("allow")).unwrap();
     fs::write(review.join("tool"), "claude\n").unwrap();
     fs::write(review.join("folder"), format!("{}\n", hand.display())).unwrap();
+    let right = format!(
+        "draft\nname    review\ntool    claude\nfolder  {}\nmodel   \n",
+        hand.display()
+    );
+    wait_until("the corrected settings in status", || {
+        f.read("review/status").as_deref() == Some(right.as_str())
+    });
     append(&f, "review", "say reviewed\n");
     // Started by the service from here on: piece 5, after integration.
     wait_until("it to start", || fs::read_link(&review).is_ok());
     let n = fs::read_link(&review).unwrap();
+    assert!(n.to_str().unwrap().parse::<u32>().is_ok(), "{n:?}");
     wait_until("its folder", || {
         f.read(&format!("{}/status", n.display()))
             .is_some_and(|s| s.contains(&format!("folder  {}", hand.display())))
     });
+    // One launch, with the note as its prompt, working in the draft's folder.
+    let got = f.received();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0].via.as_str(), got[0].text.as_str()),
+        ("prompt", "say reviewed")
+    );
+    let cwd = fs::read_dir(f.claude().join("sessions"))
+        .unwrap()
+        .filter_map(|e| fs::read_to_string(e.ok()?.path()).ok())
+        .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .find(|v| v["sessionId"] == got[0].session.as_str())
+        .and_then(|v| v["cwd"].as_str().map(str::to_owned));
+    assert_eq!(cwd.as_deref(), hand.to_str());
     fs::create_dir(f.agents().join("other")).unwrap();
     wait_until("a draft", || {
         f.read("other/status")
             .is_some_and(|s| s.starts_with("draft"))
     });
     fs::remove_dir_all(f.agents().join("other")).unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+    f.pass();
     assert!(
-        !f.agents().join("other").exists(),
+        f.agents().join("other").symlink_metadata().is_err(),
         "a draft that was removed is gone"
     );
 }

@@ -66,8 +66,10 @@ CLAUDE = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
 #     long N       answer with N lines of 100 characters
 #     question X   stop and ask X      crash       die without a word
 #     interrupt    end the turn as Escape does, with no answer
+#     hold NAME    touch `$HOME/NAME.held`, then work until `$HOME/NAME` exists (two minutes at most)
 # A file `slow` in `$HOME` makes starting and `-p` take that many seconds, `halves` makes it stop
-# for that long in the middle of writing a user line, and `rest` before it takes the next note.
+# in the middle of writing a user line until the file is removed (two minutes at most), and
+# `rest` makes it wait that many seconds before it takes the next note.
 # `CLAUDE_CONFIG_DIR/sessions/PID.was` names the conversation a process had, also after it died.
 # As Claude Code 2.1.353 does, a background session keeps `jobs/SHORT/state.json`, written
 # before its registry entry, which says
@@ -103,6 +105,13 @@ def peer_records():
 def peer_slow():
     if (HOME / "slow").exists():
         time.sleep(float((HOME / "slow").read_text()))
+
+
+def gate(released):
+    """Until `released()`, or two minutes, so a test that dies leaves nothing waiting."""
+    ends = time.monotonic() + 120
+    while not released() and time.monotonic() < ends:
+        time.sleep(0.02)
 
 
 def peer_received(sid, via, text):
@@ -207,7 +216,7 @@ class PeerSession:
             if kind == "user" and (HOME / "halves").exists():
                 f.write(line[:-20])
                 f.flush()
-                time.sleep(float((HOME / "halves").read_text()))
+                gate(lambda: not (HOME / "halves").exists())
                 line = line[-20:]
             f.write(line)
 
@@ -257,6 +266,9 @@ class PeerSession:
                     said.append(rest)
                 elif word == "wait":
                     time.sleep(float(rest))
+                elif word == "hold":
+                    (HOME / f"{rest}.held").touch()
+                    gate(lambda: (HOME / rest).exists())
                 elif word == "recall":
                     said.append(" | ".join(peer_orders(self.file)))
                 elif word == "count":

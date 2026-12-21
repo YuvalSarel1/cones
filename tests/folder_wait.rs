@@ -26,11 +26,18 @@ fn number(f: &Folder, id: &str) -> String {
     found.unwrap().to_string()
 }
 
-/// A fake session that has answered `prompt`, by number.
+/// A fake session that has answered `prompt`, by number. The registry names its pid before
+/// the service reserves that number, and a command only takes a reserved one.
 fn ready(f: &Folder, prompt: &str) -> String {
     let id = f.launch(prompt);
     wait_until("the prompt's answer", || f.last_answer(&id).is_some());
-    number(f, &id)
+    let n = number(f, &id);
+    wait_until("its number reserved", || {
+        let text = fs::read_to_string(f.state().join("folder/agents.json")).unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        v["agents"][&id]["number"].as_u64().map(|k| k.to_string()) == Some(n.clone())
+    });
+    n
 }
 
 fn send(f: &Folder, n: &str, text: &str) {
@@ -62,6 +69,28 @@ fn waiting(f: &Folder, args: &[&str]) -> std::process::Child {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap()
+}
+
+/// A `wait` started now that has chosen the note of each of its `targets`, so a later note
+/// is not the one it waits for.
+fn waiting_chosen(f: &Folder, args: &[&str], targets: usize) -> std::process::Child {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WAITERS: AtomicUsize = AtomicUsize::new(0);
+    let chosen = f.home().join(format!(
+        "waiter-{}",
+        WAITERS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let child = f
+        .command(&[&["folder", "wait"], args].concat())
+        .env("CONES_TEST_WAITING", &chosen)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("the waiter to choose its notes", || {
+        fs::read_to_string(&chosen).is_ok_and(|t| t.lines().count() == targets)
+    });
+    child
 }
 
 fn ended(child: std::process::Child) -> (i32, String, String) {
@@ -97,8 +126,8 @@ fn waits_through_a_restart() {
     send(&f, &n, "count");
     f.stop_serve();
     f.start_serve();
-    let mut early = waiting(&f, &[&n]);
-    std::thread::sleep(Duration::from_millis(1500));
+    // The agent is frozen, so an answer before it goes on can only be the one before: "2".
+    let mut early = waiting_chosen(&f, &[&n], 1);
     let before = early.try_wait().unwrap();
     signal(&n, libc::SIGCONT);
     assert!(before.is_none(), "it answered before the agent did");
@@ -115,10 +144,12 @@ fn waits_for_its_own_answer() {
     let f = Folder::serving();
     let n = ready(&f, "say ready");
     for i in 0..3 {
-        send(&f, &n, &format!("wait 0.8\nsay mine-{i}"));
-        let mine = waiting(&f, &[&n]);
-        std::thread::sleep(Duration::from_millis(300));
+        let gate = format!("gate-{i}");
+        send(&f, &n, &format!("hold {gate}\nsay mine-{i}"));
+        f.held(&gate);
+        let mine = waiting_chosen(&f, &[&n], 1);
         send(&f, &n, &format!("say next-{i}"));
+        f.release(&gate);
         assert_eq!(ended(mine).1, format!("mine-{i}"), "try {i}");
         assert_eq!(answered(&f, &n), format!("next-{i}"));
     }
@@ -130,7 +161,8 @@ fn waits_for_its_own_answer() {
 fn half_a_line() {
     let f = Folder::serving();
     let n = ready(&f, "count");
-    fs::write(f.home().join("halves"), "2").unwrap();
+    // The agent stops halfway through writing the note down until this file goes.
+    fs::write(f.home().join("halves"), "").unwrap();
     send(&f, &n, "count");
     let transcript = fs::read_dir(f.claude().join("projects"))
         .unwrap()
@@ -141,9 +173,9 @@ fn half_a_line() {
     wait_until("half a line", || {
         !fs::read_to_string(&transcript).unwrap().ends_with('\n')
     });
-    fs::remove_file(f.home().join("halves")).unwrap();
     fs::write(f.home().join("rest"), "1.5").unwrap();
     send(&f, &n, "count");
+    fs::remove_file(f.home().join("halves")).unwrap();
     assert_eq!(answered(&f, &n), "3", "the answer to the note before");
 }
 
@@ -186,24 +218,26 @@ fn wait_runs_out() {
     f.stop_serve();
     signal(&busy, libc::SIGSTOP);
     send(&f, &busy, "say late");
+    // The agent is frozen, so only the timer ends this wait: the upper bound is a guard.
     let began = Instant::now();
     let (code, out, _) = wait(&f, &["-t", "1", &busy]);
     let took = began.elapsed();
     assert_eq!(code, 124, "{out}");
     assert!(
-        took >= Duration::from_millis(900) && took < Duration::from_secs(3),
+        took >= Duration::from_millis(900) && took < Duration::from_secs(20),
         "{took:?}"
     );
     assert!(!out.contains("late"), "{out}");
     assert_eq!(tell(&f, &idle, "say early"), "early");
-    let (code, out, _) = wait(&f, &["-t", "1", &idle, &busy]);
+    // Long enough for a loaded machine to read the roster before it runs out.
+    let (code, out, _) = wait(&f, &["-t", "5", &idle, &busy]);
     assert_eq!(code, 124);
     assert!(
         out.contains("early"),
         "what did finish is still told: {out}"
     );
     signal(&busy, libc::SIGCONT);
-    assert_eq!(wait(&f, &["-t", "10", &busy]).1, "late");
+    assert_eq!(wait(&f, &["-t", "60", &busy]).1, "late");
 }
 
 /// The user started no one, so there is no answer, and it must not look as if there was.
@@ -283,9 +317,8 @@ fn wait_says_what_went_wrong() {
     for stop in [true, false] {
         let n = ready(&f, "say fine");
         send(&f, &n, "wait 20");
-        let waiter = waiting(&f, &[&n]);
         // The waiter has found its note before the agent ends.
-        std::thread::sleep(Duration::from_millis(500));
+        let waiter = waiting_chosen(&f, &[&n], 1);
         if stop {
             let out = f.cones(&["folder", "stop", &n]);
             assert!(out.status.success(), "{}", stderr(&out));
@@ -294,7 +327,8 @@ fn wait_says_what_went_wrong() {
         }
         let began = Instant::now();
         let (code, out, err) = ended(waiter);
-        assert!(began.elapsed() < Duration::from_secs(5));
+        // Its turn never ends, so a waiter that missed the end would never return.
+        assert!(began.elapsed() < Duration::from_secs(20));
         assert_eq!(code, 1, "{out}");
         assert!(format!("{out}{err}").contains("gone"), "{out} {err}");
     }
@@ -386,30 +420,37 @@ fn settled_background_job() {
     }
 }
 
+/// Four targets whose first prompt is not in their transcript yet share one deadline: one
+/// each in turn would take four times as long, which no scheduling slack explains.
 #[test]
 fn first_prompt_counts_toward_one_deadline() {
     let mut f = Folder::serving();
     f.stop_serve();
-    let (a, b) = (f.launch("say first"), f.launch("say second"));
-    wait_until("both answers", || {
-        f.last_answer(&a).is_some() && f.last_answer(&b).is_some()
+    let ids: Vec<String> = (0..4).map(|i| f.launch(&format!("say {i}"))).collect();
+    wait_until("every answer", || {
+        ids.iter().all(|id| f.last_answer(id).is_some())
     });
-    let path = transcript(&f, &a);
+    let path = transcript(&f, &ids[0]);
     let bytes = fs::read(&path).unwrap();
-    fs::write(&path, "").unwrap();
-    fs::write(transcript(&f, &b), "").unwrap();
+    for id in &ids {
+        fs::write(transcript(&f, id), "").unwrap();
+    }
+    let args: Vec<&str> = ["-t", "2"]
+        .into_iter()
+        .chain(ids.iter().map(String::as_str))
+        .collect();
     let began = Instant::now();
-    let (code, out, err) = wait(&f, &["-t", "1", &a, &b]);
+    let (code, out, err) = wait(&f, &args);
     assert_eq!(code, 124, "{out} {err}");
     assert!(out.is_empty());
     assert!(
-        (Duration::from_millis(900)..Duration::from_secs(3)).contains(&began.elapsed()),
+        (Duration::from_millis(1900)..Duration::from_secs(7)).contains(&began.elapsed()),
         "{:?}",
         began.elapsed()
     );
-    let child = waiting(&f, &["-t", "5", &a]);
+    let child = waiting(&f, &["-t", "60", &ids[0]]);
     fs::write(path, bytes).unwrap();
-    assert_eq!(ended(child), (0, "first".into(), String::new()));
+    assert_eq!(ended(child), (0, "0".into(), String::new()));
 }
 
 #[test]

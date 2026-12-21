@@ -201,6 +201,34 @@ impl Folder {
             })
     }
 
+    /// The fake's `hold NAME` order has started its turn and is holding it.
+    pub fn held(&self, name: &str) {
+        wait_until(&format!("the turn holding {name}"), || {
+            self.home().join(format!("{name}.held")).exists()
+        });
+    }
+
+    /// Let the turn holding `name` go on.
+    pub fn release(&self, name: &str) {
+        fs::write(self.home().join(name), "").unwrap();
+    }
+
+    /// Until a whole service pass that began after this call has published. A new draft's
+    /// status comes from a pass that listed the folder after the draft was made; the pass
+    /// that publishes a second one read the roster after the first was seen.
+    pub fn pass(&self) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let name = format!("pass-{}", PROBES.fetch_add(1, Ordering::Relaxed));
+            fs::create_dir(self.agents().join(&name)).unwrap();
+            wait_until("a service pass", || {
+                self.read(&format!("{name}/status"))
+                    .is_some_and(|s| s.starts_with("draft\n"))
+            });
+        }
+    }
+
     /// Every process the fake started: they end with the HOME, but a test kills its own.
     fn daemons(&self) -> Vec<i32> {
         fs::read_to_string(self.home().join("fixture-daemons"))
@@ -240,16 +268,17 @@ pub fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_owned()
 }
 
-/// Poll every 25 ms until `ready`, failing after ten seconds.
+/// Poll every 25 ms until `ready`. The minute is a failure guard for a loaded machine: a
+/// passing test returns as soon as the event happens.
 pub fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if ready() {
             return;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("{what} did not happen within 10s");
+    panic!("{what} did not happen within 60s");
 }
 
 #[test]

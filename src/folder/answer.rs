@@ -32,6 +32,18 @@ pub fn answer(
     deadline: Option<Instant>,
 ) -> Result<Outcome> {
     let mut record = notes::pending(env.state, session, from)?;
+    // A test learns here that this waiter has chosen its note, instead of guessing how long
+    // a loaded machine takes to get this far.
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("CONES_TEST_WAITING")
+    {
+        use std::io::Write;
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut f| writeln!(f, "{session}"));
+    }
     let mut row = initial.cloned();
     let mut walk: Option<Walk> = None;
     let mut look = Instant::now() + crate::coordinator::beat();

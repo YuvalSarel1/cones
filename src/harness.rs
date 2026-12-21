@@ -1489,7 +1489,13 @@ fn reporter_send(
     // The reporter looks four times a second and takes a note by deleting it. It answers once
     // the harness's call returns, which for a compaction is once the compaction is done.
     let started = Instant::now();
-    let pickup = Duration::from_secs(5);
+    // A debug build takes a shorter pickup from `CONES_TEST_PICKUP_MS`, for a test whose
+    // client never loaded the reporter.
+    let pickup = std::env::var("CONES_TEST_PICKUP_MS")
+        .ok()
+        .filter(|_| cfg!(debug_assertions))
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(5), Duration::from_millis);
     let answer: Value = loop {
         if let Ok(bytes) = std::fs::read(&reply) {
             let _ = std::fs::remove_file(&reply);

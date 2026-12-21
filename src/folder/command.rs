@@ -149,7 +149,7 @@ pub fn install(env: &Env) -> Result<i32> {
     scripts(env, &root)?;
     crate::launchd::install_folder(&std::env::current_exe()?, env.jobs, env.state)?;
     // Done once the service has published: until then the commands say it is not installed.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + install_deadline();
     while !root.join("help").is_file() {
         if Instant::now() >= deadline {
             // Not left loaded and restarting, serving who knows what.
@@ -163,6 +163,16 @@ pub fn install(env: &Env) -> Result<i32> {
     }
     println!("the agents folder is at {}", root.display());
     Ok(0)
+}
+
+/// How long `install` gives the service to publish. A debug build takes a shorter one from
+/// `CONES_TEST_INSTALL_MS`, for a test whose service can never start.
+fn install_deadline() -> Duration {
+    std::env::var("CONES_TEST_INSTALL_MS")
+        .ok()
+        .filter(|_| cfg!(debug_assertions))
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(15), Duration::from_millis)
 }
 
 /// Remove `path` when it is a file we made.

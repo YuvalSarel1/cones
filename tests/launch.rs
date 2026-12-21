@@ -150,6 +150,20 @@ impl Fixture {
         )
     }
 
+    /// `launch` over the whole watch window a real launch has. The fast one is shorter than
+    /// an interpreter can take to start on a loaded machine, so a client that leaves, or the
+    /// screen it shows, would come after the launch had already named it.
+    fn launch_watched(&self, mode: &str, harness: &str, prompt: &str) -> Output {
+        let work = self.work.to_str().unwrap();
+        self.command(
+            mode,
+            &["launch", "--dir", work, "--harness", harness, prompt],
+        )
+        .env_remove("CONES_TEST_FAST")
+        .output()
+        .unwrap()
+    }
+
     /// The rows `cones ls` reports for this fixture's folder.
     fn rows(&self) -> Vec<Value> {
         let out = self.cones(
@@ -443,7 +457,7 @@ fn assert_no_worker(f: &Fixture, out: &Output, shown: &[&str]) {
 #[test]
 fn a_hosted_client_that_exits_on_its_sign_in_screen_fails_the_launch_with_that_screen() {
     let f = Fixture::new();
-    let out = f.launch("login", "pi", "work nobody will do");
+    let out = f.launch_watched("login", "pi", "work nobody will do");
     assert_no_worker(
         &f,
         &out,
@@ -458,14 +472,14 @@ fn a_hosted_client_that_exits_on_its_sign_in_screen_fails_the_launch_with_that_s
 #[test]
 fn a_hosted_client_that_refuses_to_start_fails_the_launch_with_its_diagnostic() {
     let f = Fixture::new();
-    let out = f.launch("fail", "pi", "this will not start");
+    let out = f.launch_watched("fail", "pi", "this will not start");
     assert_no_worker(&f, &out, &["pi exited 3", "fixture refused this launch"]);
 }
 
 #[test]
 fn a_hosted_client_waiting_on_a_screen_is_named_with_what_it_shows() {
     let f = Fixture::new();
-    let out = f.launch("stuck", "pi", "work it has not taken");
+    let out = f.launch_watched("stuck", "pi", "work it has not taken");
     // It is alive, so it is named: cones cannot tell a sign-in question from a working client.
     assert!(out.status.success(), "{}", stderr(&out));
     let id = stdout(&out);

@@ -320,6 +320,9 @@ fn both_forms() {
 fn wrong_usage() {
     let f = up();
     let n = ready(&f, "say ready");
+    // Busy for as long as the test holds it: a refusal must not wait for its answer.
+    ok(&f, "send", &[&n, "hold gate\nsay released"]);
+    f.held("gate");
     for args in [
         &["send", "4000000", "hi"][..],
         &["send", "nobody", "hi"],
@@ -331,10 +334,7 @@ fn wrong_usage() {
     ] {
         let began = Instant::now();
         refused(&folder(&f, args), 1, "");
-        assert!(
-            began.elapsed() < Duration::from_secs(3),
-            "{args:?} was slow"
-        );
+        assert!(began.elapsed() < Duration::from_secs(30), "{args:?} waited");
     }
     let nowhere = f.work.join("nowhere");
     refused(
@@ -356,7 +356,11 @@ fn wrong_usage() {
         1,
         "nobody",
     );
-    assert_eq!(took(&f, &session(&f, &n)), ["say ready"]);
+    let got = took(&f, &session(&f, &n));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[1].contains("hold gate\nsay released"), "{got:?}");
+    f.release("gate");
+    assert_eq!(ok(&f, "wait", &[&n]), "released");
 }
 
 #[test]
@@ -373,8 +377,10 @@ fn start_stop_fork_and_ask() {
         "taken",
     );
 
-    // ask: a copy answers; the agent itself is not interrupted and takes nothing.
-    ok(&f, "send", &[&n, "wait 8\nsay original"]);
+    // ask: a copy answers; the agent itself is not interrupted and takes nothing. It works
+    // on its own note until the test lets it go.
+    ok(&f, "send", &[&n, "hold gate\nsay original"]);
+    f.held("gate");
     let asked = ok(&f, "ask", &[&n, "what is", "the word?"]);
     assert!(
         asked.starts_with("asked what is the word?: ") && asked.contains("kumquat"),
@@ -390,6 +396,12 @@ fn start_stop_fork_and_ask() {
     let twin = ok(&f, "fork", &["-n", "twin", &n, "recall"]);
     assert_ne!(twin, n);
     assert!(ok(&f, "wait", &[&twin]).contains("kumquat"));
+    assert_eq!(
+        f.last_answer(&session(&f, &n)).as_deref(),
+        Some("the word is kumquat"),
+        "the copies ran while the agent was still busy"
+    );
+    f.release("gate");
     assert_eq!(ok(&f, "wait", &[&n]), "original");
     let original = took(&f, &session(&f, &n));
     assert_eq!(original.len(), 2, "the original noticed: {original:?}");
@@ -718,7 +730,15 @@ fn an_install_whose_service_never_starts_is_taken_back() {
     fs::create_dir_all(f.state().join("folder")).unwrap();
     let held = fs::File::create(f.state().join("folder/serve.lock")).unwrap();
     held.lock_exclusive().unwrap();
-    refused(&folder(&f, &["install"]), 1, "did not start");
+    // The lock means it can never start, so the wait for it is cut short.
+    let out = f
+        .command(&["folder", "install"])
+        .env("CONES_TEST_LAUNCHCTL", launchctl())
+        .env("CONES_TEST_INSTALL_MS", "500")
+        .output()
+        .unwrap();
+    refused(&out, 1, "did not start");
+    refused(&out, 1, "serve.err.log");
     assert!(
         !f.home()
             .join("Library/LaunchAgents/local.cones-folder.plist")
