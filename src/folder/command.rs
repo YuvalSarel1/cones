@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
@@ -204,6 +205,10 @@ pub fn uninstall(env: &Env) -> Result<i32> {
         let to = orphans.join(format!("{name}.{}", at.as_nanos()));
         files::rename(from, &to, files::EXCL).with_context(|| from.display().to_string())
     };
+    let unread = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    };
     let done = root.join("done");
     let mut dirs = files::list(&root);
     if real(&done) {
@@ -235,10 +240,13 @@ pub fn uninstall(env: &Env) -> Result<i32> {
         }
         for name in FILES {
             let path = dir.join(name);
-            // Every inbox moves, empty too: a writer may still hold it open.
+            // An inbox with text moves, so a writer that still holds it open keeps it. An empty
+            // one goes with the folder.
             if name.starts_with("inbox") {
-                if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                if unread(&path) {
                     orphan(&path, format!("{number}.{name}"))?;
+                } else if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    let _ = files::remove(&path, false);
                 }
             } else {
                 drop_ours(&path);
@@ -804,6 +812,33 @@ fn reserve(env: &Env, name: &str, draft: bool) -> Result<File> {
     Ok(lock)
 }
 
+/// The name a `start` still running asked for an agent of `row`'s tool in `row`'s folder: the
+/// service shows it before the start registers it. Two such starts there name neither.
+// ponytail: a start killed before `register` leaves its file; a later process with its pid
+// could lend the name until a register corrects it.
+pub(super) fn starting(state: &Path, row: &Session) -> Option<String> {
+    let mut found = None;
+    for entry in fs::read_dir(state.join("folder/names")).ok()?.flatten() {
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let mut lines = text.splitn(3, '\n');
+        let (Some(pid), Some(kind), Some(dir)) = (lines.next(), lines.next(), lines.next()) else {
+            continue;
+        };
+        let alive = pid
+            .parse::<i32>()
+            .is_ok_and(|p| unsafe { libc::kill(p, 0) } == 0);
+        if alive && kind == row.harness && Path::new(dir) == row.dir() {
+            if found.is_some() {
+                return None;
+            }
+            found = entry.file_name().to_str().map(str::to_owned);
+        }
+    }
+    found
+}
+
 pub fn start(env: &Env, start: Start) -> Result<i32> {
     if !start.allow.is_empty() {
         return usage("-a: restricted agents are not part of cones' folder");
@@ -886,6 +921,12 @@ fn begin(
         .launch
         .as_ref()
         .is_some_and(|l| l.name.is_some());
+    if let Some(lock) = &_reservation {
+        // Until `register`, the service names a new agent of this tool here by this.
+        let mut lock = lock;
+        lock.set_len(0)?;
+        write!(lock, "{}\n{kind}\n{}", std::process::id(), dir.display())?;
+    }
     let how = harness::start(kind, &dir, prompt, name.filter(|_| flag), &policy)?;
     if let Some(pickup) = draft {
         inbox::mark_launch(env.state, pickup, None)?;

@@ -74,6 +74,10 @@ CLAUDE = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
 # `done` after each turn while the process stays up for the next, `stopped` once it is stopped;
 # it writes its thinking and its answer as two records that both carry `end_turn`, then
 # `prompt_snapshot`, `last-prompt` and `turn_duration` records after the answer.
+# Started with `--dangerously-skip-permissions` while `CLAUDE_CONFIG_DIR/settings.json` exists
+# without `"crossSessionInbound": "accept"`, it holds every cross-session note as Claude 2.1.353 does:
+# a system record says it is held, and its job needs the user to approve it. Once that setting
+# appears or `$HOME/fake-approve` exists, the held notes are taken in order.
 
 def peer_transcript(cwd, sid):
     key = "".join(c if c.isascii() and c.isalnum() else "-" for c in cwd)
@@ -105,6 +109,17 @@ def peer_slow():
         time.sleep(float((HOME / "slow").read_text()))
 
 
+def peer_holds():
+    try:
+        accept = json.loads((CLAUDE / "settings.json").read_text()).get("crossSessionInbound")
+    except FileNotFoundError:
+        accept = "accept"  # ponytail: Claude holds without the file too; tests opt in with one
+    except ValueError:
+        accept = None
+    return ("--dangerously-skip-permissions" in sys.argv and accept != "accept"
+            and not (HOME / "fake-approve").exists())
+
+
 def peer_received(sid, via, text):
     with open(HOME / "claude-received.jsonl", "a") as log:
         log.write(json.dumps({"session": sid, "via": via, "text": text}) + "\n")
@@ -118,6 +133,7 @@ class PeerSession:
         self.file.touch()
         # Each message with whether it came from the cross-session inbox.
         self.inbox, self.wake = [(prompt, False)] if prompt else [], threading.Condition()
+        self.held = []
         if prompt:
             peer_received(sid, "prompt", prompt)
         # In the fixture's short HOME, which goes with it: macOS bounds a socket path at 104 bytes.
@@ -150,7 +166,20 @@ class PeerSession:
             self.put("user", text, peer=peer)  # it was taken, so it is in the conversation
         os._exit(code)
 
-    def status(self, word):
+    def hold(self, texts):
+        self.held += texts
+        with open(self.file, "a") as f:
+            f.write(json.dumps({
+                "type": "system", "subtype": "informational", "level": "warning",
+                "isMeta": False, "uuid": str(uuid.uuid4()), "sessionId": self.sid,
+                "content": "Held peer message — from an unidentified session; preview: «"
+                           + texts[0].splitlines()[0] + "» — not delivered to Claude ("
+                           + f"{len(self.held)} held). The sender did not attest its permission "
+                           "mode and this session bypasses prompts. Review it below, or set "
+                           '"crossSessionInbound" to "accept".'}) + "\n")
+        self.status("waiting", "approve message from another session")
+
+    def status(self, word, needs=None):
         now = int(time.time() * 1000)
         tmp = self.record.with_suffix(".tmp")
         tmp.write_text(json.dumps({
@@ -159,9 +188,9 @@ class PeerSession:
             "messagingSocketPath": self.sock, "name": self.name, "jobId": self.sid[:8],
             "status": word, "updatedAt": now, "statusUpdatedAt": now}))
         tmp.rename(self.record)
-        self.job(*{"busy": ("working", "active"), "idle": ("done", "idle")}.get(word, ("working", "blocked")))
+        self.job(*{"busy": ("working", "active"), "idle": ("done", "idle")}.get(word, ("working", "blocked")), needs)
 
-    def job(self, state, tempo):
+    def job(self, state, tempo, needs=None):
         if self.kind != "bg":
             return
         folder = CLAUDE / "jobs" / self.sid[:8]
@@ -170,7 +199,7 @@ class PeerSession:
         tmp.write_text(json.dumps({
             "state": state, "tempo": tempo, "inFlight": {"tasks": 0, "queued": 0, "kinds": []},
             "sessionId": self.sid, "cwd": self.cwd, "name": self.name, "template": "bg",
-            "backend": "daemon"}))
+            "backend": "daemon", **({"needs": needs} if needs else {})}))
         tmp.rename(folder / "state.json")
 
     def trailer(self, prompt):
@@ -225,7 +254,10 @@ class PeerSession:
             for text in texts:
                 peer_received(self.sid, "socket", text)
             with self.wake:
-                self.inbox += [(text, True) for text in texts]
+                if texts and peer_holds():
+                    self.hold(texts)
+                else:
+                    self.inbox += [(text, True) for text in texts]
                 self.wake.notify()
 
     def watch(self):
@@ -242,7 +274,10 @@ class PeerSession:
         while True:
             with self.wake:
                 while not self.inbox:
-                    self.wake.wait()
+                    if self.held and not peer_holds():
+                        self.inbox, self.held = [(t, True) for t in self.held], []
+                    else:
+                        self.wake.wait(0.1 if self.held else None)
                 if (HOME / "rest").exists():
                     time.sleep(float((HOME / "rest").read_text()))
                 text, peer = self.inbox.pop(0)

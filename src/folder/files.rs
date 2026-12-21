@@ -368,8 +368,15 @@ fn pass(
         {
             continue;
         }
-        assigned |= agents.number(&row.session_id).is_none();
+        let new = agents.number(&row.session_id).is_none();
+        assigned |= new;
         remember(root, agents, row)?;
+        if new
+            && let Some(name) = super::command::starting(state, row)
+            && let Some(a) = agents.agents.get_mut(&row.session_id)
+        {
+            a.name.get_or_insert(name);
+        }
     }
     // A reader can act on the number the instant its inbox appears.
     if assigned {
@@ -710,6 +717,9 @@ fn files(
         };
         let phase = match &note.phase {
             Phase::Queued | Phase::Delivering { .. } => "being delivered".to_owned(),
+            Phase::Sent { .. } if note.held => {
+                "held: the agent waits for you to approve it".to_owned()
+            }
             Phase::Sent { .. } => "delivered".to_owned(),
             Phase::Unsent { why } => format!("may not have arrived: {}", first_line(why)),
         };

@@ -820,3 +820,52 @@ fn a_codex_start_leaves_one_agent() {
     assert_eq!(map.number("thread"), Some(7475));
     assert_eq!(fs::read_dir(f.agents().join("done")).unwrap().count(), 0);
 }
+
+/// `ps` names a Codex agent by its `-n` name from its first line, also before `start` returns.
+#[test]
+fn a_named_codex_start_is_listed_by_its_name_at_once() {
+    let mut f = Folder::new();
+    enable(&f, "codex");
+    fs::create_dir(f.home().join(".codex")).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_harness.py"),
+        f.home().join(".local/bin/codex"),
+    )
+    .unwrap();
+    f.start_serve();
+    let dir = f.work.to_str().unwrap().to_owned();
+    let args = [
+        "folder",
+        "start",
+        "-t",
+        "codex",
+        "-n",
+        "px",
+        &dir,
+        "reply pong",
+    ];
+    let mut start = f
+        .command(&args)
+        // As outside tests, the start watches the new client for 3 s once it is listed.
+        .env_remove("CONES_TEST_FAST")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Every name `ps` gave it, from its first line until the start has returned.
+    let mut names = std::collections::BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut done = false;
+    while !done || names.is_empty() {
+        for line in f.read("ps").unwrap_or_default().lines().skip(1) {
+            let words: Vec<_> = line.split_whitespace().collect();
+            if words.get(2) == Some(&"codex") {
+                names.insert(words[3].to_owned());
+            }
+        }
+        done |= start.try_wait().unwrap().is_some();
+        assert!(Instant::now() < deadline, "ps did not list it");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(start.wait().unwrap().success());
+    assert_eq!(names.into_iter().collect::<Vec<_>>(), ["px"]);
+}
