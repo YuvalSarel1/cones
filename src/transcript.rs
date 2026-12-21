@@ -1241,6 +1241,19 @@ pub fn turn_end(harness: &str, v: &Value) -> Option<TurnEnd> {
     };
     match harness {
         "claude" if v["isSidechain"] == true => None,
+        // Claude writes each content block as its own record, all with the message's stop
+        // reason, so thinking before the answer does not end the turn.
+        "claude"
+            if v["type"] == "assistant"
+                && v["message"]["content"].as_array().is_some_and(|c| {
+                    !c.is_empty()
+                        && c.iter().all(|b| {
+                            matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                        })
+                }) =>
+        {
+            None
+        }
         "claude" if v["type"] == "assistant" => match v["message"]["stop_reason"].as_str()? {
             _ if v["isApiErrorMessage"] == true => Some(TurnEnd::Failed(
                 first_text(&v["message"]["content"]).unwrap_or_else(|| "API error".into()),

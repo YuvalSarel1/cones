@@ -485,3 +485,19 @@ fn replacement_and_in_place_rewrite_before_wait() {
         assert!(out.contains("no longer tell"), "{out}");
     }
 }
+
+/// Claude Code 2.1.353 writes its thinking and its answer as two records that both end the
+/// turn: `wait` prints the answer, while the turn runs and after it.
+#[test]
+fn waits_past_the_thinking_record() {
+    let f = Folder::serving();
+    let id = f.launch("wait 1\nsay pong");
+    assert_eq!(
+        wait(&f, &["-t", "10", &id]),
+        (0, "pong".into(), String::new())
+    );
+    assert_eq!(
+        wait(&f, &["-t", "10", &id]),
+        (0, "pong".into(), String::new())
+    );
+}

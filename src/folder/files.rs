@@ -364,6 +364,7 @@ fn pass(
     for row in rows {
         if !live.contains_key(row.session_id.as_str())
             && agents.retired.contains_key(&row.session_id)
+            || super::command::unlisted(row) && agents.number(&row.session_id).is_none()
         {
             continue;
         }
@@ -787,7 +788,7 @@ fn log(at: &Path, a: &mut Agent) -> Result<()> {
         }
     }
     a.log = None;
-    let (from, bytes) = tail(&transcript, size, CAP / 2)?;
+    let (from, bytes) = tail(&transcript, size, CAP / 2, &a.harness)?;
     let mut text = render(&a.harness, &bytes);
     if text.len() as u64 > CAP / 2 {
         let mut cut = text.len() - (CAP / 2) as usize;
@@ -846,7 +847,7 @@ fn answer(a: &Agent, sid: &str, seen: &mut Seen) -> Option<String> {
     {
         return Some(text.clone()).filter(|t| !t.is_empty());
     }
-    let (_, bytes) = tail(path, size, 256 << 10).ok()?;
+    let (_, bytes) = tail(path, size, 256 << 10, &a.harness).ok()?;
     let text = transcript::parse(&a.harness, &bytes)
         .messages
         .into_iter()
@@ -869,9 +870,9 @@ fn whole_lines(path: &Path, from: u64, to: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The whole lines in about the last `most` bytes of `path`, and where they start: at least the
-/// last line, however long.
-fn tail(path: &Path, size: u64, mut most: u64) -> io::Result<(u64, Vec<u8>)> {
+/// The whole lines in about the last `most` bytes of `path`, and where they start: at least
+/// back to the last answer, however long.
+fn tail(path: &Path, size: u64, mut most: u64, harness: &str) -> io::Result<(u64, Vec<u8>)> {
     loop {
         let from = size.saturating_sub(most);
         let mut bytes = whole_lines(path, from, size)?;
@@ -884,7 +885,12 @@ fn tail(path: &Path, size: u64, mut most: u64) -> io::Result<(u64, Vec<u8>)> {
             bytes.drain(..line);
             start += line as u64;
         }
-        if !bytes.is_empty() || from == 0 {
+        // Claude writes records after its answer, which alone would show no answer at all.
+        let answered = transcript::parse(harness, &bytes)
+            .messages
+            .iter()
+            .any(|m| m.role == transcript::Role::Assistant && !m.text.trim().is_empty());
+        if answered || from == 0 {
             return Ok((start, bytes));
         }
         most *= 4;

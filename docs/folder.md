@@ -36,7 +36,7 @@ No read ever waits.
 | `4211/inbox` | empty. Append a note and it is picked up within a second; the sender is recorded as unknown |
 | `4211/inbox.unsent` | notes that may not have arrived. Nobody sends them again |
 | `review` | a symlink to the number, for a name or an old number |
-| `done/4198/` | recently finished agents: status, log, result, mail, inbox. A note wakes it |
+| `done/4198/` | recently finished agents: status, log, result, mail, inbox. A note wakes it. A Claude background session that reports `done` stays at its number, `idle`, while its process waits for the next note |
 | `review/` made with `mkdir` | a draft: write `folder`, `tool` and `model`, then a note to `inbox` starts it. Wrong settings show in `status` |
 | `send`, `wait`, `start`, `stop`, `ask`, `fork` | the commands, as two-line scripts |
 

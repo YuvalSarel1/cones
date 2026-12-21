@@ -389,9 +389,19 @@ fn sender(state: &Path, caller: &Caller) -> Result<Sender> {
 }
 
 pub(super) fn live(row: &Session) -> bool {
-    !row.state.left()
+    // A Claude background job reports `done` after each turn while its process idles for the
+    // next; its record without a process is the settled one.
+    (!row.state.left() || row.harness == "claude" && row.state == crate::fleet::State::Done)
         && row.state != crate::fleet::State::Failed
         && !(row.harness == "claude" && row.pid.is_none())
+}
+
+/// A Claude job record written before its process's registry entry: numbered once its pid is.
+pub(super) fn unlisted(row: &Session) -> bool {
+    row.harness == "claude"
+        && row.pid.is_none()
+        && !row.state.left()
+        && row.state != crate::fleet::State::Failed
 }
 
 /// The session an ID names, live or finished: a number, a name, or a session id.
@@ -485,7 +495,9 @@ fn appeared(env: &Env, session: &str, process: Option<u32>) -> Result<Session> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(row) = env.rows()?.into_iter().find(|s| {
-            if matches!(s.harness.as_str(), "pi" | "opencode") && s.native_id.is_none() {
+            if matches!(s.harness.as_str(), "pi" | "opencode") && s.native_id.is_none()
+                || unlisted(s)
+            {
                 return false;
             }
             s.session_id == session

@@ -69,6 +69,11 @@ CLAUDE = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
 # A file `slow` in `$HOME` makes starting and `-p` take that many seconds, `halves` makes it stop
 # for that long in the middle of writing a user line, and `rest` before it takes the next note.
 # `CLAUDE_CONFIG_DIR/sessions/PID.was` names the conversation a process had, also after it died.
+# As Claude Code 2.1.353 does, a background session keeps `jobs/SHORT/state.json`, written
+# before its registry entry, which says
+# `done` after each turn while the process stays up for the next, `stopped` once it is stopped;
+# it writes its thinking and its answer as two records that both carry `end_turn`, then
+# `prompt_snapshot`, `last-prompt` and `turn_duration` records after the answer.
 
 def peer_transcript(cwd, sid):
     key = "".join(c if c.isascii() and c.isalnum() else "-" for c in cwd)
@@ -130,9 +135,13 @@ class PeerSession:
         signal.signal(signal.SIGTERM, lambda *_: self.leave(0))
         with open(HOME / "fixture-daemons", "a") as daemons:
             daemons.write(f"{os.getpid()}\n")
+        # The daemon writes the job record about half a second before the registry entry.
+        self.job("working", "active")
+        time.sleep(0.3)
         self.status("busy" if prompt else "idle")
 
     def leave(self, code):
+        self.job("stopped", "idle")
         for f in (self.record, self.key, pathlib.Path(self.sock)):
             f.unlink(missing_ok=True)
         time.sleep(0.05)  # whoever is already connected gets to finish
@@ -149,11 +158,35 @@ class PeerSession:
             "messagingSocketPath": self.sock, "name": self.name, "jobId": self.sid[:8],
             "status": word, "updatedAt": now, "statusUpdatedAt": now}))
         tmp.rename(self.record)
+        self.job(*{"busy": ("working", "active"), "idle": ("done", "idle")}.get(word, ("working", "blocked")))
 
-    def put(self, kind, content, stop=None):
+    def job(self, state, tempo):
+        if self.kind != "bg":
+            return
+        folder = CLAUDE / "jobs" / self.sid[:8]
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / "state.tmp"
+        tmp.write_text(json.dumps({
+            "state": state, "tempo": tempo, "inFlight": {"tasks": 0, "queued": 0, "kinds": []},
+            "sessionId": self.sid, "cwd": self.cwd, "name": self.name, "template": "bg",
+            "backend": "daemon"}))
+        tmp.rename(folder / "state.json")
+
+    def trailer(self, prompt):
+        """What Claude Code 2.1.353 writes after an answer: none of it is a prompt."""
+        with open(self.file, "a") as f:
+            for record in ({"type": "attachment", "isSidechain": False,
+                            "attachment": {"type": "prompt_snapshot", "systemPrompt": ["fake"]}},
+                           {"type": "last-prompt", "lastPrompt": prompt},
+                           {"type": "system", "subtype": "turn_duration", "durationMs": 1,
+                            "isSidechain": False, "isMeta": False}):
+                f.write(json.dumps({**record, "uuid": str(uuid.uuid4()),
+                                    "sessionId": self.sid}) + "\n")
+
+    def put(self, kind, content, stop=None, mid=None):
         m = {"role": kind, "content": content}
         if kind == "assistant":
-            m.update(id="msg_" + uuid.uuid4().hex, type="message", stop_reason=stop, model="fake")
+            m.update(id=mid or "msg_" + uuid.uuid4().hex, type="message", stop_reason=stop, model="fake")
         line = json.dumps({"type": kind, "uuid": str(uuid.uuid4()), "sessionId": self.sid,
                            "cwd": self.cwd, "isSidechain": False, "userType": "external",
                            "message": m,
@@ -239,7 +272,12 @@ class PeerSession:
                 elif word == "crash":
                     os._exit(1)
             if not cut:
-                self.put("assistant", [{"type": "text", "text": "\n".join(said) or "ok"}], "end_turn")
+                mid = "msg_" + uuid.uuid4().hex
+                self.put("assistant", [{"type": "thinking", "thinking": "the orders say so",
+                                        "signature": "fake"}], "end_turn", mid)
+                self.put("assistant", [{"type": "text", "text": "\n".join(said) or "ok"}],
+                         "end_turn", mid)
+                self.trailer(text)
             self.status("idle")
 
 

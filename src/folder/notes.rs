@@ -368,13 +368,15 @@ fn settle(
                     unclear("delivery interrupted")
                 } else if *ended.get_or_insert_with(|| gone(row, record.source.as_ref(), None)) {
                     unclear("agent ended before reading it")
-                } else if row
-                    .is_some_and(|r| r.state == State::Idle && !super::command::daemon_thread(r))
-                    && record
-                        .note
-                        .at
-                        .elapsed()
-                        .is_ok_and(|age| age >= Duration::from_secs(60))
+                } else if row.is_some_and(|r| {
+                    // A live Claude background job says `done` between turns.
+                    matches!(r.state, State::Idle | State::Done)
+                        && !super::command::daemon_thread(r)
+                }) && record
+                    .note
+                    .at
+                    .elapsed()
+                    .is_ok_and(|age| age >= Duration::from_secs(60))
                 {
                     unclear("agent is idle and has not read it")
                 } else {

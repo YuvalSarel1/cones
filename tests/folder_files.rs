@@ -578,3 +578,33 @@ fn drafts() {
         "a draft that was removed is gone"
     );
 }
+
+/// A Claude background job reports `done` after each turn while its process idles for the
+/// next: it stays in its folder, idle, and takes `send` and inbox notes.
+#[test]
+fn a_finished_turn_keeps_claude_reachable() {
+    let f = Folder::serving();
+    let (id, n) = ready(&f, "say pong");
+    let done = f.claude().join(format!("jobs/{}/state.json", &id[..8]));
+    assert!(fs::read_to_string(done).unwrap().contains("\"done\""));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        f.read(&format!("{n}/status"))
+            .unwrap()
+            .starts_with("idle\n")
+    );
+    assert!(f.read(&format!("done/{n}/status")).is_none());
+    let out = f.cones(&["folder", "send", &n, "say ping"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = f.cones(&["folder", "wait", "-t", "10", &n]);
+    assert_eq!(
+        (stdout(&out), out.status.code()),
+        ("ping".into(), Some(0)),
+        "{}",
+        stderr(&out)
+    );
+    append(&f, &n, "say inbox\n");
+    wait_until("the inbox note's answer", || {
+        f.last_answer(&id).as_deref() == Some("inbox")
+    });
+}
