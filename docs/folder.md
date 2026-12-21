@@ -14,7 +14,8 @@ cones folder uninstall    # take both away; conversations stay
 
 Only `cones folder install` installs anything; the dashboard never does. macOS only: picking a
 note up from an `inbox` needs to know whether anybody still holds the file open for writing,
-which cones asks `proc_pidinfo`. On Linux `install` refuses.
+which cones asks `proc_pidinfo`. On Linux every `cones folder` command refuses; the rest of cones
+works as before.
 
 Install refuses a `~/agents` that is not empty and was not made by cones, such as one made by
 agentsfs, and touches nothing in it. Move it away first.
@@ -41,7 +42,9 @@ No read ever waits.
 
 Every file except `log` and `inbox` is replaced whole, so a reader never sees half of one. Data
 files are mode 0600; folders and the scripts are 0700. Anything in the folder that cones did not
-put there is left alone. The folder can be rebuilt at any time, except a note in an `inbox` that
+put there is left alone, also a file put in place of one of cones' own: that file is then no
+longer updated, and once it is removed cones writes its own again (a script, when the service
+next starts). A symlink put there is replaced, never followed. The folder can be rebuilt at any time, except a note in an `inbox` that
 has not been picked up yet.
 
 ## Commands
@@ -106,15 +109,17 @@ until nobody holds it open for writing.
 
 ## What each harness takes
 
-The folder shows what an agent cannot take instead of hiding it: `status` says so, and a `send` to
-it fails at once with the reason.
+Every agent gets its folder. A command an agent cannot take fails at once with the reason;
+`status` does not list them. `wait` needs a transcript that says where a turn ends, which only
+Claude Code, Codex and pi write.
 
 | Harness | In the folder |
 | --- | --- |
 | Claude Code | everything; `stop` only for background sessions, since a Claude in someone's terminal is read and messaged, not stopped |
-| Codex | everything for daemon threads, which is what `start` makes; a standalone `codex` client is read and waited for only |
-| pi, OpenCode | everything for clients cones owns; others are read only |
-| Grok | read, `wait`, `start`, `fork`, `stop` for owned clients; no `send` or `ask` |
+| Codex | everything for daemon threads, which is what `start` makes; a standalone `codex` client takes no `send`. `stop` interrupts the running turn and closes its background terminals; the thread stays, and a note queued behind the turn then runs |
+| pi | read, `wait`, `ask`, `fork`; `send` and `stop` only for clients cones owns |
+| OpenCode | `ask`, `fork`; `send` and `stop` only for clients cones owns; no `wait`. `log` points to `cones show`, since the conversation is in a database |
+| Grok | `start`, `fork`, `stop` for clients cones owns; no `send`, `ask` or `wait` |
 | Gemini, Cursor Agent, Copilot, Amp, Droid, Kimi | `ps` and `start` only |
 
 ## The service
@@ -129,7 +134,13 @@ State lives in `STATE_DIR/folder/`: `agents.json` maps numbers to sessions, `not
 notes, `taken/` holds inbox files still held open by a writer, `orphans/` holds inbox notes that
 were unread at uninstall.
 
-`cones folder uninstall` boots the service out, moves every `inbox` with text to
-`STATE_DIR/folder/orphans/`, then removes only the files the folder wrote. What is not the
-folder's own stays, and so does `~/agents` when anything is left in it. Agents and their
-conversations are not touched.
+Install and uninstall refuse a `local.cones-folder` LaunchAgent that is not the folder's own: a
+plist with another label or program, or a loaded service with no plist.
+
+`cones folder uninstall` boots the service out and moves every `inbox`, `inbox.unsent` and taken
+inbox file to `STATE_DIR/folder/orphans/`, by rename, so a writer that still holds one keeps
+writing to the moved file and a reinstall delivers none of it. A taken file is named
+`taken.SEQ.SENT.OWNER.TIME`: its first SENT bytes were picked up for session OWNER. Then it
+removes only the files and folders the folder made, as each one's mark says, never through a
+symlink. What is not the folder's own stays, and so does `~/agents` when anything is left in it.
+Agents and their conversations are not touched.

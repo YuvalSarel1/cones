@@ -681,6 +681,8 @@ fn execute(cli: Cli) -> Result<i32> {
         Action::TerminalHost => unreachable!(),
         Action::Folder { task } => {
             use cones::folder::command;
+            // Its no-follow file calls and inbox writer check are macOS's own.
+            ensure!(cfg!(target_os = "macos"), "the agents folder needs macOS");
             let env = command::Env {
                 state: &state,
                 claude: &claude,

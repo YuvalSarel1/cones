@@ -578,3 +578,159 @@ fn opened_by_the_user() {
     assert_eq!(open.len(), 1, "it was closed under the user's hands");
     assert_eq!(f.received(), before);
 }
+
+/// `text` written at `path` in one rename, the way an editor saves: a new file, never cones'.
+fn replace_with(path: &Path, text: &str) {
+    let tmp = path.with_file_name(".mine");
+    fs::write(&tmp, text).unwrap();
+    fs::rename(tmp, path).unwrap();
+}
+
+/// What the files under `orphans/` hold, together.
+fn orphaned(f: &Folder) -> String {
+    let at = f.state().join("folder/orphans");
+    walk(&at)
+        .iter()
+        .filter_map(|p| fs::read_to_string(at.join(p)).ok())
+        .collect()
+}
+
+#[test]
+fn uninstall_takes_nothing_it_did_not_make() {
+    let f = Folder::new();
+    assert!(folder(&f, &["install"]).status.success());
+    let (n, m) = (ready(&f, "say one"), ready(&f, "say two"));
+    wait_until("their folders", || {
+        [&n, &m]
+            .iter()
+            .all(|x| f.agents().join(x).join("log").exists())
+    });
+    // `done` becomes a link to somebody's folder that has an `N/log` and an `N/inbox`.
+    let theirs = f.home().join("theirs");
+    fs::create_dir_all(theirs.join(&n)).unwrap();
+    fs::write(theirs.join(&n).join("log"), "their log").unwrap();
+    fs::write(theirs.join(&n).join("inbox"), "their inbox").unwrap();
+    let done = f.agents().join("done");
+    wait_until("done is a link", || {
+        let _ = fs::remove_dir(&done);
+        std::os::unix::fs::symlink(&theirs, &done).is_ok()
+    });
+    // M's folder becomes one that is not cones'.
+    fs::rename(f.agents().join(&m), f.home().join("moved")).unwrap();
+    fs::create_dir(f.agents().join(&m)).unwrap();
+    fs::write(f.agents().join(&m).join("log"), "my log").unwrap();
+
+    let out = folder(&f, &["uninstall"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mut left = walk(&theirs);
+    left.sort();
+    assert_eq!(left, [n.clone(), format!("{n}/inbox"), format!("{n}/log")]);
+    assert_eq!(
+        [&format!("{n}/log"), &format!("{n}/inbox")]
+            .map(|p| fs::read_to_string(theirs.join(p)).unwrap()),
+        ["their log", "their inbox"]
+    );
+    assert_eq!(f.read(&format!("{m}/log")).as_deref(), Some("my log"));
+    assert!(fs::read_link(&done).is_ok(), "the link stays");
+    assert!(!f.agents().join(&n).exists(), "N's own folder went");
+    assert!(!orphaned(&f).contains("their inbox"));
+}
+
+#[test]
+fn reinstall_delivers_nothing_written_after_uninstall() {
+    let f = Folder::new();
+    assert!(folder(&f, &["install"]).status.success());
+    let n = ready(&f, "say ready");
+    let sid = session(&f, &n);
+    let inbox = f.agents().join(format!("{n}/inbox"));
+    wait_until("its inbox", || inbox.exists());
+    let mut writer = fs::OpenOptions::new().append(true).open(&inbox).unwrap();
+    writer.write_all(b"say first\n").unwrap();
+    wait_until("the first note", || {
+        took(&f, &sid).iter().any(|t| t.contains("say first"))
+    });
+    let out = folder(&f, &["uninstall"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Into the file it took, which the service watched while the writer held it.
+    writer.write_all(b"say late\n").unwrap();
+    drop(writer);
+    assert!(folder(&f, &["install"]).status.success());
+    wait_until("its inbox again", || inbox.exists());
+    fs::write(&inbox, "say after\n").unwrap();
+    wait_until("the note after", || {
+        took(&f, &sid).iter().any(|t| t.contains("say after"))
+    });
+    let got = took(&f, &sid);
+    assert!(!got.iter().any(|t| t.contains("say late")), "{got:?}");
+    assert!(orphaned(&f).contains("say late"));
+}
+
+#[test]
+fn files_put_in_place_of_cones_own_stay() {
+    let mut f = up();
+    let n = ready(&f, "say ready");
+    let log = f.agents().join(format!("{n}/log"));
+    wait_until("its log", || {
+        f.read(&format!("{n}/log"))
+            .is_some_and(|l| l.contains("ready"))
+    });
+    replace_with(&log, "mine");
+    ok(&f, "send", &[&n, "say more"]);
+    ok(&f, "wait", &[&n]);
+    wait_until("a pass after it", || {
+        f.read(&format!("{n}/result")).as_deref() == Some("more\n")
+    });
+    assert_eq!(f.read(&format!("{n}/log")).as_deref(), Some("mine"));
+    fs::remove_file(&log).unwrap();
+    wait_until("cones' log again", || {
+        f.read(&format!("{n}/log"))
+            .is_some_and(|l| l.contains("more"))
+    });
+
+    let send = f.agents().join("send");
+    replace_with(&send, "#!/bin/sh\necho mine\n");
+    f.stop_serve();
+    fs::remove_file(f.agents().join("ps")).unwrap();
+    f.start_serve();
+    wait_until("a restarted service", || f.read("ps").is_some());
+    assert_eq!(f.read("send").as_deref(), Some("#!/bin/sh\necho mine\n"));
+}
+
+#[test]
+fn a_service_that_is_not_the_folders() {
+    let f = Folder::new();
+    let agents = f.home().join("Library/LaunchAgents");
+    fs::create_dir_all(&agents).unwrap();
+    let plist = agents.join("local.cones-folder.plist");
+    let theirs = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+        <key>Label</key><string>local.cones-folder</string><key>ProgramArguments</key>\
+        <array><string>/bin/echo</string></array></dict></plist>\n";
+    fs::write(&plist, theirs).unwrap();
+    for task in ["install", "uninstall"] {
+        refused(&folder(&f, &[task]), 1, "did not install");
+        assert_eq!(fs::read_to_string(&plist).unwrap(), theirs, "{task}");
+    }
+    assert!(
+        !f.home()
+            .join("launchd")
+            .join("local.cones-folder.pid")
+            .exists()
+    );
+
+    // Loaded, with no plist to say whose it is.
+    fs::remove_file(&plist).unwrap();
+    let mut job = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    fs::create_dir_all(f.home().join("launchd")).unwrap();
+    fs::write(
+        f.home().join("launchd/local.cones-folder.pid"),
+        job.id().to_string(),
+    )
+    .unwrap();
+    for task in ["install", "uninstall"] {
+        refused(&folder(&f, &[task]), 1, "did not install");
+        assert!(job.try_wait().unwrap().is_none(), "{task} booted it out");
+    }
+    assert!(!plist.exists());
+    job.kill().unwrap();
+    job.wait().unwrap();
+}

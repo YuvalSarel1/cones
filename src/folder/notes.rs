@@ -14,10 +14,12 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt as _, MetadataExt},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, SystemTime},
 };
 
@@ -465,20 +467,34 @@ fn enqueue(
 
 /// At service start and on subsequent passes, settle interrupted deliveries
 /// and check sent notes against the transcript, including sessions now gone.
+/// A ledger whose every note is final is read again only once its folder changes.
 pub fn recover(state: &Path, rows: &[Session]) -> Result<Vec<Note>> {
+    static SETTLED: Mutex<Option<HashMap<PathBuf, SystemTime>>> = Mutex::new(None);
+    let mut settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+    let settled = settled.get_or_insert_with(HashMap::new);
     let claude = fleet::claude_dir()?;
     let mut changed = Vec::new();
+    let time = |dir: &Path| dir.symlink_metadata().and_then(|m| m.modified()).ok();
     for entry in entries(&state.join("folder/notes"))? {
         if !entry.file_type()?.is_dir() {
             continue;
         }
         let dir = entry.path();
+        if time(&dir).is_some() && settled.get(&dir) == time(&dir).as_ref() {
+            continue;
+        }
         let _lock = lock(&dir)?;
         let mut records = load(&dir)?;
         let row = rows
             .iter()
             .find(|r| entry.file_name() == r.session_id.as_str() && super::command::live(r));
         changed.extend(settle(&dir, state, &claude, row, &mut records)?);
+        let fin =
+            |r: &Record| r.read_through.is_some() || matches!(r.note.phase, Phase::Unsent { .. });
+        match (records.iter().all(fin), time(&dir)) {
+            (true, Some(at)) => settled.insert(dir, at),
+            _ => settled.remove(&dir),
+        };
     }
     Ok(changed)
 }

@@ -149,10 +149,10 @@ pub(super) fn take(dir: &Path, state: &Path, owner: &str, swap: bool) -> io::Res
     let note = at(&state).join(name);
     let inbox = dir.join("inbox");
     if !swap {
-        return rename(&inbox, &note, libc::RENAME_EXCL);
+        return rename(&inbox, &note, files::EXCL);
     }
     open(&note, OpenOptions::new().write(true).create_new(true))?;
-    rename(&note, &inbox, libc::RENAME_SWAP).inspect_err(|_| {
+    rename(&note, &inbox, files::SWAP).inspect_err(|_| {
         let _ = remove(&note, false);
     })
 }
@@ -222,7 +222,7 @@ pub fn taken(root: &Path, state: &Path) -> Result<Vec<Pickup>> {
                 let to = n
                     .path
                     .with_file_name(format!("{}.{range}.{session}", n.seq));
-                rename(&n.path, &to, libc::RENAME_EXCL)?;
+                rename(&n.path, &to, files::EXCL)?;
                 n.path = to;
                 n.owner = session;
             } else if owner(&root.join(name)).as_ref() != Some(&n.owner) {
