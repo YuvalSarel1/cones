@@ -396,18 +396,19 @@ fn config_text(extra: &str) -> String {
 #[test]
 fn yaml_rejects_typos_duplicates_and_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("jobs.yaml");
+    // read_jobs names the file by its canonical path, so /var becomes /private/var on macOS.
+    let path = dir.path().canonicalize().unwrap().join("jobs.yaml");
     fs::write(&path, config_text("    budegt_usd: 1\n")).unwrap();
     assert!(
         config::read_jobs(&path)
             .unwrap_err()
             .to_string()
-            .contains("invalid jobs")
+            .contains(&format!("invalid {}", path.display()))
     );
     fs::write(&path, config_text("    tools: [Read]\n")).unwrap();
     let error = config::read_jobs(&path).unwrap_err().to_string();
     assert!(
-        error.contains("invalid jobs"),
+        error.contains(&format!("invalid {}", path.display())),
         "the old allowlist is an unknown field: {error}"
     );
     fs::write(&path, config_text("    timeout_min: .nan\n")).unwrap();
@@ -1702,6 +1703,102 @@ fn an_agent_learns_the_config_file_from_cones_config_and_checks_its_edit() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The settings file was called jobs.yaml until it held far more than jobs. Without `--config`,
+/// cones uses `~/.cones/config.yaml`, keeps using a `jobs.yaml` that is the only one there,
+/// refuses to guess between both, and a fresh install writes `config.yaml`. `--config` and its
+/// older spelling `--jobs` both name a file outright.
+#[test]
+fn the_settings_file_is_config_yaml_and_an_older_jobs_yaml_keeps_working() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".cones");
+    let (config, jobs) = (dir.join("config.yaml"), dir.join("jobs.yaml"));
+    let cones = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cones"))
+            .env("HOME", home.path())
+            .args(["--state-dir", home.path().join("state").to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let guide = |path: &std::path::Path| format!("one YAML file: {}\n", path.display());
+
+    // A fresh install: the guide names config.yaml and the first setting creates it.
+    let (code, out, err) = cones(&["config"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(&guide(&config)), "{out}");
+    let (code, _, err) = cones(&["config", "set", "highlight", "cyan"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("highlight: cyan")
+    );
+    assert!(!jobs.exists());
+    assert_eq!(
+        cones(&["config", "--check"]).1,
+        format!("{} is valid\n", config.display())
+    );
+
+    // An install from before the rename has only jobs.yaml: it is read and written in place.
+    fs::rename(&config, &jobs).unwrap();
+    let (code, out, err) = cones(&["config"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(&guide(&jobs)), "{out}");
+    let (code, _, err) = cones(&["config", "set", "highlight", "red"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        fs::read_to_string(&jobs)
+            .unwrap()
+            .contains("highlight: red")
+    );
+    assert!(!config.exists());
+
+    // Both present: refused, naming both, and neither file changes.
+    fs::write(&config, "version: 4\njobs: []\nhighlight: green\n").unwrap();
+    let (code, _, err) = cones(&["config", "set", "highlight", "blue"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        err.contains(&config.display().to_string()) && err.contains(&jobs.display().to_string()),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("highlight: green")
+    );
+    assert!(
+        fs::read_to_string(&jobs)
+            .unwrap()
+            .contains("highlight: red")
+    );
+
+    // Either flag picks a file outright, so both present is no longer ambiguous.
+    for (flag, path, colour) in [
+        ("--config", &config, "yellow"),
+        ("--jobs", &jobs, "magenta"),
+    ] {
+        let p = path.to_str().unwrap();
+        let (code, _, err) = cones(&[flag, p, "config", "set", "highlight", colour]);
+        assert_eq!(code, Some(0), "{flag}: {err}");
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains(&format!("highlight: {colour}")),
+            "{flag}"
+        );
+        assert!(
+            cones(&[flag, p, "config"]).1.contains(&guide(path)),
+            "{flag}"
+        );
+    }
 }
 
 #[test]

@@ -265,7 +265,7 @@ pub fn render(
         Value::Array(
             [
                 executable.to_string_lossy().into_owned(),
-                "--jobs".into(),
+                "--config".into(),
                 jobs_file.to_string_lossy().into_owned(),
                 "--state-dir".into(),
                 state.to_string_lossy().into_owned(),
@@ -344,7 +344,7 @@ pub fn render_catchup(exe: &Path, jobs_path: &Path, state: &Path) -> Result<Vec<
         Value::Array(
             [
                 exe.to_string_lossy().into_owned(),
-                "--jobs".into(),
+                "--config".into(),
                 jobs_path.to_string_lossy().into_owned(),
                 "--state-dir".into(),
                 state.to_string_lossy().into_owned(),

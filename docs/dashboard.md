@@ -481,7 +481,7 @@ Ctrl+O opens model, effort and provider controls available for the selected harn
 composer draft intact. It is unavailable where the composer names no harness. Amp and Droid
 have no settings here.
 
-Changes immediately write `defaults` in `jobs.yaml`; closing the picker keeps them. Scheduled
+Changes immediately write `defaults` in the settings file; closing the picker keeps them. Scheduled
 jobs use applicable new defaults on their next run, while running sessions retain their launch
 settings. There is no separate set of interactive launch defaults. Controls match Config;
 Escape, Tab or Ctrl+O closes the picker.
