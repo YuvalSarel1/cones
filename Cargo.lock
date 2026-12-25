@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "cones"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "candle-core",
