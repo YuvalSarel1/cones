@@ -1,14 +1,14 @@
 ---
 name: cones
-description: "What cones can do for an agent: see every coding-agent session on this Mac and read its conversation, message it, start a new one in any folder, hand a folder to a coordinator, and change cones' own settings. Use when a task mentions other agents or sessions, a fork of this conversation or what another agent did, past conversations, starting work in another folder, coordinating parallel work, or cones configuration. Also use it before running Codex, pi, OpenCode or another Claude: start them with `cones launch`, never `codex exec` or `claude -p`, which the owner cannot open from the dashboard."
+description: "What cones can do for an agent: see every coding-agent session on this Mac and its configured hosts and read its conversation, message it, start a new one in any folder, hand a folder to a coordinator, and change cones' own settings. Use when a task mentions other agents or sessions, a fork of this conversation or what another agent did, past conversations, starting work in another folder, coordinating parallel work, or cones configuration. Also use it before running Codex, pi, OpenCode or another Claude: start them with `cones launch`, never `codex exec` or `claude -p`, which the owner cannot open from the dashboard."
 ---
 
 # cones
 
-cones is the control plane for every coding-agent session on this Mac: Claude Code, Codex, pi,
-OpenCode and a few terminal-only launchers. It knows each session from the harnesses' own
-records, and its commands find, read, start, message and stop them. The owner's dashboard is
-built on the same commands, so you can reach as far as the owner does.
+cones manages coding-agent sessions on this Mac and its configured hosts. It supports Claude
+Code, Codex, pi, OpenCode and a few terminal-only launchers. It knows each session from the
+harnesses' own records, and its commands find, read, start, message and stop them. The owner's
+dashboard uses the same commands, so you can reach as far as the owner does.
 
 ## What cones does for you
 
@@ -53,6 +53,14 @@ Reading never touches the session being read: `ls`, `show` and `search` attach, 
 wake nothing. Two commands do call a model: `cones btw` runs one over the session's whole
 context to answer, and `cones compact` has the session's harness summarize it. A note you send
 can also start the recipient's turn.
+
+## The agents folder
+
+If both Macs have the agents folder installed, `cat ~/agents/ps` lists local numbers and then
+`HOST/NUMBER`. Use `~/agents/send home/4198 "run the tests"` and `~/agents/wait home/4198` for
+the answer. `~/agents/start home:~/src/app "fix the flaky test"` prints a new `HOST/NUMBER`.
+Use the full number for `stop`, `ask` and `fork` too. `send all` stays local. Files can lag.
+Check `status` for outages and `inbox.unsent` for uncertain delivery before repeating a note.
 
 ## Finding the commands
 

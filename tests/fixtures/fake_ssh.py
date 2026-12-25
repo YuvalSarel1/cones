@@ -9,6 +9,9 @@
   slow     answer after `go` appears in the root
   bare     run the command where no cones is installed
   old      run it where cones is a release from before remote hosts
+  pause    hold the reply after a folder note was delivered
+  retry    return one short wait, drop the next connection, then answer normally
+  observe  record folder replies for the incremental transfer check
   cut      run it, and drop the connection with nothing at all having come back
   echo     run it where cones records its arguments in `argv.jsonl` and prints `said`
   lost     run it, then drop the connection before anything comes back but the greeting
@@ -29,13 +32,25 @@ script = b"" if tty else sys.stdin.buffer.read()
 with open(root / "ssh.jsonl", "a") as log:
     log.write(json.dumps({"args": sys.argv[1:], "stdin": script.decode()}) + "\n")
 
+if mode == "retry" and b'"Wait":' in script:
+    if not (root / "turn").exists():
+        (root / "turn").touch()
+        # Let the real host answer a zero-length turn without a 30 second sleep.
+        import re
+        script = re.sub(rb'"secs":\d+,"nanos":\d+', b'"secs":0,"nanos":0', script)
+    elif not (root / "dropped").exists():
+        (root / "dropped").touch()
+        mode = "lost"
 if mode == "down":
     sys.exit(print("ssh: connect to host desk.invalid port 22: Operation timed out", file=sys.stderr) or 255)
 if mode == "locked":
     sys.exit(print("me@desk.invalid: Permission denied (publickey,password).", file=sys.stderr) or 255)
 if mode == "hang":
     time.sleep(600)
-while mode == "slow" and not (root / "go").exists():
+if sys.argv[sys.argv.index("--") + 1] == "slow-alias":
+    (root / "sleeping").touch()
+    mode = "slow"
+while mode == "slow" and root.exists() and not (root / "go").exists():
     time.sleep(0.05)
 
 home = root / {"bare": "bare", "old": "old", "echo": "echo"}.get(mode, "desk")
@@ -62,7 +77,16 @@ if tty:
 sys.stdout.write("welcome to desk")
 sys.stdout.flush()
 done = subprocess.run(["/bin/sh", "-c", command], input=script, env=env, cwd=home,
-                      stdout=subprocess.PIPE if mode in ("lost", "cut") else None)
+                      stdout=subprocess.PIPE if mode in ("lost", "cut", "observe") else None)
+if mode == "observe":
+    if b'"Read":' in script:
+        with open(root / "replies", "ab") as replies:
+            replies.write(done.stdout.split(b"cones-remote-ready\n")[-1])
+    sys.stdout.buffer.write(done.stdout)
+if mode == "pause" and b'"Send":' in script:
+    (root / "delivered").touch()
+    while (root / "mode").exists() and (root / "mode").read_text().strip() == "pause":
+        time.sleep(0.05)
 if mode == "cut":
     # What the login shell said still arrives; nothing after it does.
     sys.exit(print("client_loop: send disconnect: Broken pipe", file=sys.stderr) or 255)

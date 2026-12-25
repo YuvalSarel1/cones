@@ -205,7 +205,8 @@ editor does not show it.
 
 [`cones ls`](cli.md#remote-hosts) and the [dashboard](dashboard.md#remote-hosts) then list each
 host's sessions, start new ones there, open them and act on them. Jobs stay with the machine
-that runs them.
+that runs them. To see their agents under `~/agents/NAME/`, run `cones folder install` on both
+Macs and choose a name free in `~/agents`. See [remote agents](folder.md#remote-hosts).
 
 cones asks the host's own `cones` over ssh, so every host needs cones: 0.4.39 or later to be
 listed, and the same version as this machine to be sure of the rest. A host older than this

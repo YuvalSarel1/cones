@@ -1106,6 +1106,14 @@ pub fn hosts(path: &Path) -> Vec<Host> {
     parse(path).ok().and_then(|d| d.hosts).unwrap_or_default()
 }
 
+/// A service must keep the last mirrors if an edit temporarily makes the file invalid.
+pub(crate) fn folder_hosts(path: &Path) -> Result<Vec<Host>> {
+    if !path.try_exists()? {
+        return Ok(vec![]);
+    }
+    Ok(parse(path)?.hosts.unwrap_or_default())
+}
+
 /// One added home: the directory the harness's own home variable would name.
 fn home_path(kind: HarnessKind, home: &str) -> Result<PathBuf> {
     let home = home.trim();

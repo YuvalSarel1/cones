@@ -33,6 +33,8 @@ mod folder_ids;
 #[cfg(target_os = "macos")]
 mod folder_notes;
 #[cfg(target_os = "macos")]
+mod folder_remote;
+#[cfg(target_os = "macos")]
 mod folder_send;
 #[cfg(target_os = "macos")]
 mod folder_wait;

@@ -2,12 +2,11 @@
 
 [README](../README.md) · [Commands](cli.md) · [Harness support](harness.md)
 
-`~/agents` is a plain folder with one entry for every live coding agent on this Mac. Agents and
-people read it with files and act on it with six commands, so any agent that can run a shell
-command can see, message, wait for, start, fork and stop every other one, whatever harness either
-side runs. Nothing is mounted: a background process writes ordinary files.
-Sessions on [remote hosts](config.md#hosts) are not in it; a host can have an agents folder of its
-own.
+`~/agents` is a plain folder with one entry for every live coding agent on this Mac and its
+[configured hosts](config.md#hosts). Agents and people read it with files and act on it with six
+commands. Any agent that can run a shell command can see, message, wait for, start, fork and
+stop every other one, whatever harness either side runs. A background process writes ordinary
+files. Nothing is mounted.
 
 ```sh
 cones folder install      # write ~/agents and the LaunchAgent that keeps it current
@@ -21,6 +20,41 @@ works as before.
 
 Install refuses a `~/agents` that is not empty and was not made by cones, such as one made by
 agentsfs, and touches nothing in it. Move it away first.
+
+## Remote hosts
+
+Run `cones folder install` on both Macs. For a [host](config.md#hosts) named `home`,
+`~/agents/ps` lists this Mac's agents first, then rows like `home/4198`. The host assigns
+its own numbers, so a local `4198` and `home/4198` can be different agents.
+
+```sh
+cat ~/agents/home/4198/status
+tail -f ~/agents/home/4198/log
+~/agents/send home/4198 "rebase when tests pass"
+~/agents/wait home/4198
+~/agents/start home:~/src/app "fix the flaky test"
+```
+
+- A live agent has `status`, `log`, `result`, `mail` and a writable `inbox` here. Each host
+  reports only its own agents. Names, drafts and `done/` stay on their Mac. Choose a host
+  name free in `~/agents`. A conflict is reported in `ps` and the existing entry stays put.
+- Files can lag by a few seconds. Each host is read independently over ssh, normally every
+  five seconds. Only changed files and new log text travel. Reads of these files and local
+  commands never wait for ssh. If a file is unreadable or exceeds 4 MiB, the agent's row in
+  `ps` says which file was skipped. The last copy stays and other files keep updating.
+- If a host goes offline, its files stay and `ps` and `status` show the age of the last answer.
+  Removing a host or uninstalling clears its files and saves unread inboxes and uncertain
+  sends in `STATE_DIR/folder/orphans/`.
+- Give `send`, `wait`, `stop`, `ask` or `fork` the full `HOST/NUMBER`. The first three can mix
+  local and remote numbers. A delivery failure on one machine does not cancel other sends.
+  `start HOST:DIR` resolves `~` and relative paths on that host. Both `start` and `fork`
+  print the new `HOST/NUMBER`. Use it with `wait`. Bare `wait` and `send all` stay local.
+- The host delivers the note and uses its own ledger to answer `wait`. It sees a stable
+  fingerprint of the sending installation and caller in place of a foreign session id.
+  After the first reply, `wait` retries a lost connection for up to a minute within its timeout.
+  An inbox note is anonymous. If the connection breaks during a send, check
+  `~/agents/home/4198/inbox.unsent` and the agent's mail. The note may have arrived.
+  The sending Mac journals it before ssh starts and never sends it again, even after a crash.
 
 ## Files
 
@@ -70,8 +104,8 @@ whose `PATH` has no cones.
 - `all` is every live agent working in or under the current folder, except the caller. A
   closed agent is not opened for it. If cones cannot check which threads a Codex daemon
   holds, the broadcast fails before sending.
-- `send review,4211` reaches an agent once, also when both name the same one. An ID that names
-  nothing refuses the whole send.
+- `send review,4211` reaches an agent once, also when both name the same one. A bad local ID or
+  malformed remote ID refuses the whole send. Each host checks its own numbers.
 - A note to a finished agent reopens its conversation first, as `cones resume` does; it keeps its number.
 - `wait` right after `send` waits for the answer to that note, never the one before it, also when
   the service restarts in between and when two notes have the same text. If it can no longer
@@ -148,8 +182,8 @@ it restarts; only the files and inbox pickup wait for it. One runs at a time, he
 `STATE_DIR/folder/serve.err.log`.
 
 State lives in `STATE_DIR/folder/`: `agents.json` maps numbers to sessions, `notes/` holds the
-notes, `taken/` holds inbox files still held open by a writer, `orphans/` holds inbox notes that
-were unread at uninstall.
+notes, `outgoing/` records remote sends and `origin` identifies this installation. Files in
+`taken/` may still be open for writing. Unread notes go to `orphans/` at uninstall.
 
 Install and uninstall refuse a `local.cones-folder` LaunchAgent that is not the folder's own. Both
 the plist and the service launchd has loaded must run a `cones` binary's `folder serve` on this

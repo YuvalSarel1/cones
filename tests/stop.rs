@@ -162,32 +162,29 @@ impl Fixture {
         path
     }
 
-    fn stop(&self, id: &str) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_cones"))
-            .env("HOME", self.root.path())
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cones"));
+        cmd.env("HOME", self.root.path())
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            // Discovery can find another HOME from an open Codex rollout.
+            .env("CONES_TEST_FLEET", self.root.path())
+            .args(["--state-dir", self.state().to_str().unwrap()]);
+        cmd
+    }
+
+    fn stop(&self, id: &str) -> std::process::Output {
+        self.command()
             // These tests exercise the stop itself; the working-turn guard has its own test.
-            .args([
-                "--state-dir",
-                self.state().to_str().unwrap(),
-                "stop",
-                "--force",
-                id,
-            ])
+            .args(["stop", "--force", id])
             .output()
             .unwrap()
     }
 
     fn cones(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_cones"))
-            .env("HOME", self.root.path())
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME")
-            .args(["--state-dir", self.state().to_str().unwrap()])
-            .args(args)
-            .output()
-            .unwrap()
+        self.command().args(args).output().unwrap()
     }
 
     fn calls(&self) -> String {
@@ -212,17 +209,7 @@ impl Fixture {
     }
 
     fn rows(&self) -> Vec<serde_json::Value> {
-        let out = Command::new(env!("CARGO_BIN_EXE_cones"))
-            .env("HOME", self.root.path())
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .args([
-                "--state-dir",
-                self.state().to_str().unwrap(),
-                "ls",
-                "--json",
-            ])
-            .output()
-            .unwrap();
+        let out = self.cones(&["ls", "--json"]);
         assert!(out.status.success(), "{}", text(&out.stderr));
         text(&out.stdout)
             .lines()
@@ -1389,6 +1376,8 @@ impl Host {
             "shell": true, "record": record, "state": state
         });
         let mut child = Command::new(env!("CARGO_BIN_EXE_cones"))
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
             .arg("__terminal-host")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1740,11 +1729,16 @@ fn rm_closes_every_row_ls_prints_in_one_call_and_reports_each() {
         .lines()
         .map(|l| l.split('\t').next().unwrap().to_owned())
         .collect();
-    let mut rm = Command::new(env!("CARGO_BIN_EXE_cones"))
-        .env("HOME", f.root.path())
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CODEX_HOME")
-        .args(["--state-dir", f.state().to_str().unwrap(), "rm", "-"])
+    // Never feed a foreign id to rm, even if another native client is visible.
+    assert_eq!(order.len(), 4);
+    assert!(
+        order[..3]
+            .iter()
+            .all(|id| [one, two, thread].contains(&id.as_str()))
+    );
+    let mut rm = f
+        .command()
+        .args(["rm", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

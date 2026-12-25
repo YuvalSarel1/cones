@@ -109,6 +109,11 @@ an answer, which is printed as it is.
 When the connection is lost partway, the error says the command may have been done there. cones
 never repeats one by itself.
 
+The [agents folder](folder.md#remote-hosts) uses its own numbers. With the folder installed on
+both Macs, use `cones folder send home/4198 TEXT`, `cones folder wait home/4198` and
+`cones folder start home:~/src/app TEXT`. Its `send`, `wait` and `stop` can mix local and
+remote numbers. Its `send all` stays local.
+
 Every other command that takes a session id, such as `place`, `adopt` and `comms`, refuses a
 `HOST:ID` and does nothing.
 

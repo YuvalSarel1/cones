@@ -1,7 +1,12 @@
 //! Piece 5: `cones folder ...`. Each returns the exit code: 0 done, 1 could not be done,
 //! 2 wrong usage, 3 the folder is not installed, 124 `wait` ran out. Errors are one line on
 //! stderr, `cones: ...`, from `main`.
-use super::{Caller, Outcome, Sender, files, files::MARKER, inbox, notes};
+use super::{
+    Caller, Outcome, Sender, files,
+    files::MARKER,
+    inbox, notes,
+    peer::{self, Request},
+};
 use crate::{config, fleet::Session, harness, launch, relations, tui};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
@@ -91,7 +96,13 @@ fn usage(why: &str) -> Result<i32> {
 
 /// A command needs the folder's files: without `help` it is not installed.
 fn installed() -> Result<Option<i32>> {
-    if root()?.join("help").is_file() {
+    let root = root()?;
+    if root.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && root
+            .join("help")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
         return Ok(None);
     }
     eprintln!("cones: the folder is not installed; run `cones folder install`");
@@ -133,6 +144,12 @@ fn script(env: &Env, name: &str) -> Result<String> {
 fn scripts(env: &Env, root: &Path) -> Result<()> {
     files::claim(root)?;
     let root = root.canonicalize()?;
+    // An incoming ssh command starts with no --jobs or --state-dir. Remember
+    // the same paths the six scripts use, without executing or parsing a script.
+    files::replace_if(
+        &root.join(".cones-settings"),
+        &serde_json::to_vec(&(env.state, env.claude, env.jobs))?,
+    )?;
     for name in COMMANDS {
         let (path, text) = (root.join(name), script(env, name)?);
         if !files::writable(&path) {
@@ -219,6 +236,7 @@ pub fn uninstall(env: &Env) -> Result<i32> {
         path.symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() > 0)
     };
+    peer::prune(&root, &state, &[])?;
     let done = root.join("done");
     let mut dirs = files::list(&root);
     if real(&done) {
@@ -226,6 +244,9 @@ pub fn uninstall(env: &Env) -> Result<i32> {
     }
     for (dir, meta) in dirs {
         let who = files::owner(&dir);
+        if who.as_deref().is_some_and(peer::is_host) {
+            continue;
+        }
         if meta.is_symlink() {
             if who.as_deref() == Some("link") {
                 let _ = files::remove(&dir, false);
@@ -280,7 +301,7 @@ pub fn uninstall(env: &Env) -> Result<i32> {
         }
     }
     let _ = files::remove(&done, true);
-    for name in COMMANDS.iter().chain(&["help", "ps"]) {
+    for name in COMMANDS.iter().chain(&["help", "ps", ".cones-settings"]) {
         drop_ours(&root.join(name));
     }
     if fs::read_dir(&root)?.all(|e| e.is_ok_and(|e| e.file_name() == MARKER)) {
@@ -306,6 +327,7 @@ pub fn serve(env: &Env) -> Result<i32> {
     }
     let root = root()?;
     scripts(env, &root)?;
+    let mut mirrors = peer::Mirrors::default();
     let mut busy = HashSet::new();
     let (tx, rx) = mpsc::channel::<(inbox::Pickup, Result<()>)>();
     thread::scope(|scope| {
@@ -317,7 +339,7 @@ pub fn serve(env: &Env) -> Result<i32> {
                 // after a crash between identifying the conversation and this reply.
                 let result = match result {
                     Ok(()) if inbox::draft_name(&p.session_id).is_none() => {
-                        inbox::handed(env.state, &p.key)
+                        inbox::handed(env.state, &p.key).map(|()| peer::retired(env.state, &p))
                     }
                     other => other,
                 };
@@ -331,10 +353,15 @@ pub fn serve(env: &Env) -> Result<i32> {
                     if let Err(e) = notes::recover(env.state, &rows) {
                         eprintln!("cones: notes: {e:#}");
                     }
-                    if let Err(e) = files::publish_while_serving(&root, env.state, &rows, &busy) {
+                    if let Err(e) = mirrors.tick(&root, env) {
+                        eprintln!("cones: hosts: {e:#}");
+                    }
+                    if let Err(e) =
+                        files::publish_while_serving(&root, env.state, &rows, &busy, &mirrors)
+                    {
                         eprintln!("cones: publishing: {e:#}");
                     }
-                    match inbox::taken(&root, env.state) {
+                    match inbox::take_local_and_remote(&root, env.state, &mirrors.hosts) {
                         Ok(taken) => {
                             let rows = Arc::new(rows);
                             for p in taken {
@@ -359,6 +386,9 @@ pub fn serve(env: &Env) -> Result<i32> {
 }
 
 fn pickup(env: &Env, root: &Path, rows: &[Session], p: &inbox::Pickup) -> Result<()> {
+    if p.session_id.starts_with('@') {
+        return peer::pickup(env, p);
+    }
     let Some(name) = inbox::draft_name(&p.session_id) else {
         if notes::recorded(env.state, &p.session_id, &p.key)? {
             return Ok(());
@@ -486,7 +516,7 @@ pub(super) fn daemon_thread(row: &Session) -> bool {
 }
 
 /// The live row of `session`, reopening a finished conversation for an explicit note.
-fn awake(env: &Env, rows: &[Session], session: &str) -> Result<Session> {
+pub(super) fn awake(env: &Env, rows: &[Session], session: &str) -> Result<Session> {
     if let Some(row) = rows.iter().find(|s| s.session_id == session) {
         if daemon_thread(row) {
             let home = harness::home_of(row, env.claude);
@@ -568,6 +598,8 @@ pub fn send(env: &Env, to: &str, text: &str) -> Result<i32> {
         Caller::Agent(row) => Some(row.session_id.clone()),
         _ => None,
     };
+    let hosts = config::hosts(env.jobs);
+    let mut remote = std::collections::BTreeMap::new();
     let mut targets: Vec<String> = Vec::new();
     if to == "all" {
         let here = std::env::current_dir()?;
@@ -592,14 +624,28 @@ pub fn send(env: &Env, to: &str, text: &str) -> Result<i32> {
         ensure!(!targets.is_empty(), "no other agent works in or under here");
     } else {
         for id in to.split(',') {
-            targets.push(resolve(env, &rows, id)?);
+            if let Some(pair) = peer::split(&hosts, id)? {
+                remote.insert(id, pair);
+            } else {
+                targets.push(resolve(env, &rows, id)?);
+            }
         }
     }
     targets.sort();
     targets.dedup();
     let from = sender(env.state, &caller)?;
+    let who = (!remote.is_empty())
+        .then(|| peer::identity(env.state, &from))
+        .transpose()?;
     let failed = thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
+        for (id, (host, n)) in remote {
+            let (tx, who) = (tx.clone(), who.as_deref().unwrap());
+            scope.spawn(move || {
+                let sent = peer::send(env.state, host, n, who, text, None).map(|_| id.to_owned());
+                let _ = tx.send((id, sent));
+            });
+        }
         for session in &targets {
             let (tx, rows, from) = (tx.clone(), &rows, from.clone());
             scope.spawn(move || {
@@ -616,7 +662,7 @@ pub fn send(env: &Env, to: &str, text: &str) -> Result<i32> {
                     notes::submit(env.state, env.claude, &row, from, text)?;
                     Ok(label(env, &row))
                 });
-                tx.send((session, sent)).unwrap();
+                tx.send((session.as_str(), sent)).unwrap();
             });
         }
         drop(tx);
@@ -666,7 +712,13 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
     // Each session with the number it is shown by.
     let mut targets = Vec::new();
     let mut gone = Vec::new();
+    let hosts = config::hosts(env.jobs);
+    let mut remote = std::collections::BTreeMap::new();
     for id in ids {
+        if let Some(pair) = peer::split(&hosts, id)? {
+            remote.insert(id, pair);
+            continue;
+        }
         let session = resolve(env, &rows, id)?;
         targets.push((shown(&session, id.clone()), session));
     }
@@ -719,7 +771,10 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
         );
     }
     let from = sender(env.state, &caller)?;
-    let several = targets.len() + gone.len() > 1;
+    let who = (!remote.is_empty())
+        .then(|| peer::identity(env.state, &from))
+        .transpose()?;
+    let several = targets.len() + gone.len() + remote.len() > 1;
     let mut code = i32::from(!gone.is_empty());
     for number in gone {
         if several {
@@ -729,6 +784,13 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
     }
     thread::scope(|scope| -> Result<()> {
         let (tx, rx) = mpsc::channel();
+        for (id, (host, n)) in remote {
+            let (tx, who) = (tx.clone(), who.as_deref().unwrap());
+            scope.spawn(move || {
+                let result = peer::wait(env.state, host, n, who, deadline);
+                let _ = tx.send((id, result));
+            });
+        }
         for (number, session) in &targets {
             let row = rows.iter().find(|s| s.session_id == *session);
             let from = &from;
@@ -736,13 +798,22 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
             scope.spawn(move || {
                 let _ = tx.send((
                     number,
-                    session,
-                    super::answer(env, session, from, row, deadline),
+                    super::answer(env, session, from, row, deadline).map(|answer| {
+                        (
+                            row.and_then(|s| s.title.clone()).unwrap_or_default(),
+                            answer,
+                        )
+                    }),
                 ));
             });
         }
         drop(tx);
-        for (number, session, outcome) in rx {
+        for (number, result) in rx {
+            let name = result
+                .as_ref()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default();
+            let outcome = result.map(|(_, o)| o);
             let (text, ok) = match outcome {
                 Ok(Outcome::RanOut) => {
                     code = code.max(124);
@@ -759,16 +830,11 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
                 ),
                 Err(e) => {
                     eprintln!("cones: {number}: {e:#}");
-                    code = code.max(1);
+                    code = code.max(if e.is::<peer::Missing>() { 3 } else { 1 });
                     continue;
                 }
             };
             if several {
-                let name = rows
-                    .iter()
-                    .find(|s| s.session_id == *session)
-                    .and_then(|r| r.title.as_deref())
-                    .unwrap_or("");
                 println!("== {number} {name}");
             }
             println!("{}", text.trim_end());
@@ -859,13 +925,37 @@ pub fn start(env: &Env, start: Start) -> Result<i32> {
     if let Some(code) = installed()? {
         return Ok(code);
     }
+    let hosts = config::hosts(env.jobs);
+    if let Some((host, dir)) = start
+        .dir
+        .to_str()
+        .and_then(|s| s.split_once(':'))
+        .filter(|(h, _)| !hosts.is_empty() && !h.contains('/'))
+    {
+        let host = crate::remote::find(&hosts, host)?;
+        ensure!(!dir.is_empty(), "{}: missing directory", host.name);
+        identified(&env.rows()?)?;
+        let number = peer::act(
+            env,
+            host,
+            Request::Start {
+                dir: dir.into(),
+                tool: start.tool.map(str::to_owned),
+                model: start.model.map(str::to_owned),
+                name: start.name.map(str::to_owned),
+                text: start.text.unwrap_or_default().into(),
+            },
+        )?;
+        println!("{number}");
+        return Ok(0);
+    }
     let number = begin(
         env,
         start.tool,
         start.model,
         start.name,
         None,
-        start.dir,
+        &crate::expand_path(start.dir, &std::env::current_dir()?)?,
         start.text.unwrap_or_default(),
     )?;
     println!("{number}");
@@ -874,7 +964,7 @@ pub fn start(env: &Env, start: Start) -> Result<i32> {
 
 /// Start an agent, listed beneath its caller when that is an agent, once the folder can name
 /// it by number.
-fn begin(
+pub(super) fn begin(
     env: &Env,
     tool: Option<&str>,
     model: Option<&str>,
@@ -972,34 +1062,66 @@ pub fn stop(env: &Env, ids: &[String]) -> Result<i32> {
         return Ok(code);
     }
     let rows = env.rows()?;
-    let mut failed = false;
-    for id in ids {
-        let stopped = resolve(env, &rows, id).and_then(|session| {
-            let row = rows
-                .iter()
-                .find(|s| s.session_id == session)
-                .with_context(|| format!("{id} is not a live session"))?;
-            let outcome = crate::stop::session(env.state, env.claude, row.native())?;
-            Ok(if daemon_thread(row) {
-                outcome
-            } else {
-                format!("stopped {}\n", label(env, row))
-            })
-        });
-        match stopped {
-            Ok(line) => print!("{line}"),
-            Err(e) => {
-                eprintln!("cones: {id}: {e:#}");
-                failed = true;
+    let hosts = config::hosts(env.jobs);
+    thread::scope(|scope| {
+        let mut failed = false;
+        let mut remote = Vec::new();
+        for id in ids {
+            match peer::split(&hosts, id) {
+                Ok(Some((host, n))) => {
+                    remote.push(scope.spawn(move || peer::act(env, host, Request::Stop(n))));
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("cones: {id}: {e:#}");
+                    failed = true;
+                    continue;
+                }
+                Ok(None) => {}
+            }
+            let stopped = resolve(env, &rows, id).and_then(|session| {
+                let row = rows
+                    .iter()
+                    .find(|s| s.session_id == session)
+                    .with_context(|| format!("{id} is not a live session"))?;
+                let outcome = crate::stop::session(env.state, env.claude, row.native())?;
+                Ok(if daemon_thread(row) {
+                    outcome
+                } else {
+                    format!("stopped {}\n", label(env, row))
+                })
+            });
+            match stopped {
+                Ok(line) => print!("{line}"),
+                Err(e) => {
+                    eprintln!("cones: {id}: {e:#}");
+                    failed = true;
+                }
             }
         }
-    }
-    Ok(i32::from(failed))
+        for task in remote {
+            match task.join().unwrap() {
+                Ok(line) => print!("{line}"),
+                Err(e) => {
+                    eprintln!("cones: {e:#}");
+                    failed = true;
+                }
+            }
+        }
+        Ok(i32::from(failed))
+    })
 }
 
 pub fn ask(env: &Env, id: &str, text: &str) -> Result<i32> {
     if let Some(code) = installed()? {
         return Ok(code);
+    }
+    if let Some((host, n)) = peer::split(&config::hosts(env.jobs), id)? {
+        print!(
+            "{}",
+            peer::act(env, host, Request::Ask(n, text.to_owned()))?
+        );
+        return Ok(0);
     }
     let session = resolve(env, &env.rows()?, id)?;
     let entry = entry(env, &session)?;
@@ -1013,17 +1135,66 @@ pub fn fork(env: &Env, name: Option<&str>, id: &str, text: Option<&str>) -> Resu
     if let Some(code) = installed()? {
         return Ok(code);
     }
-    let _reservation = name.map(|n| reserve(env, n, false)).transpose()?;
     let rows = env.rows()?;
     let from = sender(env.state, &identified(&rows)?)?;
+    if let Some((host, n)) = peer::split(&config::hosts(env.jobs), id)? {
+        let number = peer::act(
+            env,
+            host,
+            Request::Fork(
+                n,
+                peer::identity(env.state, &from)?,
+                name.map(str::to_owned),
+                text.map(str::to_owned),
+            ),
+        )?;
+        println!("{number}");
+        return Ok(0);
+    }
     let session = resolve(env, &rows, id)?;
-    let entry = entry(env, &session)?;
+    let number = copy(env, name, &session, text, from)?;
+    println!("{number}");
+    Ok(0)
+}
+
+pub(super) fn copy(
+    env: &Env,
+    name: Option<&str>,
+    session: &str,
+    text: Option<&str>,
+    from: Sender,
+) -> Result<u32> {
+    let _reservation = name.map(|n| reserve(env, n, false)).transpose()?;
+    let entry = entry(env, session)?;
     let started = launch::fork(env.state, env.claude, &config::policy(env.jobs)?, &entry)?;
     let row = appeared(env, &started.id, started.pid)?;
     let number = files::register(env.state, &row, name)?;
     if let Some(text) = text {
         notes::submit(env.state, env.claude, &row, from, text)?;
     }
-    println!("{number}");
-    Ok(0)
+    Ok(number)
+}
+
+pub fn exchange(json: &str) -> Result<i32> {
+    if let Some(code) = installed()? {
+        return Ok(code);
+    }
+    let path = root()?.canonicalize()?.join(".cones-settings");
+    ensure!(
+        files::owner(&path).as_deref() == Some(files::FILE),
+        "restart the folder with cones folder install"
+    );
+    let (state, claude, jobs): (PathBuf, PathBuf, PathBuf) =
+        serde_json::from_slice(&files::read(&path, 64 << 10)?)?;
+    config::policy(&jobs)?;
+    harness::spec::configure_homes(&config::homes(&jobs));
+    crate::fleet::configure_titles(config::original_titles(&jobs));
+    peer::exchange(
+        &Env {
+            state: &state,
+            claude: &claude,
+            jobs: &jobs,
+        },
+        json,
+    )
 }

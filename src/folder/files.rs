@@ -46,7 +46,7 @@ const FILES: [&str; 5] = ["status", "log", "result", "mail", UNSENT];
 pub(super) const UNSENT: &str = "inbox.unsent";
 
 const HELP: &str = "\
-Every coding agent cones sees on this Mac is a folder here, named by its number. Use the shell:
+Each agent has a numbered folder. Local numbers come first in ps, then HOST/NUMBER.
 
   cat ~/agents/ps                               who is here
   cat ~/agents/4211/status                      what it is doing; `log` and `result` are there too
@@ -61,12 +61,19 @@ ends the moment the answer is there and prints it. Files never wait: while an ag
 
   ~/agents/send 4211 \"run the tests\" && ~/agents/wait 4211       ask for something, get the answer
   ~/agents/start ~/code/app \"fix the login\"     a new agent; prints its number, for `wait`
-  ~/agents/wait                                 waits for all the agents you started
+  ~/agents/wait                                 waits for local agents you started
   ~/agents/wait -t 600 4211 4305                waits for these, 600 seconds at most
   ~/agents/ask 4211 \"why that fix?\"             asks a copy, without interrupting the agent
   ~/agents/fork 4211 \"try it another way\"       a second agent that knows all the first one knows
-  ~/agents/send all \"pull before you push\"      everyone working in or under your current folder
+  ~/agents/send all \"pull before you push\"      local agents in or under your current folder
   ~/agents/stop 4211                            ends it; its conversation stays
+
+On a host in the settings, run cones folder install there too. Files such as home/4198/status
+can lag by a few seconds. If ps says unreachable, check the age before trusting them.
+  ~/agents/start home:~/src/app \"fix the flaky test\"
+  ~/agents/send home/4198 \"rebase when tests pass\" && ~/agents/wait home/4198
+Use HOST/NUMBER for ask, fork and stop too. If a connection breaks during delivery, check
+HOST/NUMBER/inbox.unsent and mail before sending again.
 
 A long wait? Run it in the background, if you can, and end your turn: its exit wakes you.
 `wait` exits with 0 when done; 1 if the agent failed, is gone, was interrupted or needs its user;
@@ -325,7 +332,7 @@ fn stat_of(m: &Metadata) -> Stat {
 }
 
 pub fn publish(root: &Path, state: &Path, rows: &[Session]) -> Result<()> {
-    publish_while_serving(root, state, rows, &HashSet::new())
+    publish_while_serving(root, state, rows, &HashSet::new(), &Default::default())
 }
 
 pub(super) fn publish_while_serving(
@@ -333,13 +340,14 @@ pub(super) fn publish_while_serving(
     state: &Path,
     rows: &[Session],
     in_flight: &HashSet<String>,
+    mirrors: &super::peer::Mirrors,
 ) -> Result<()> {
     claim(root)?;
     let root = root.canonicalize()?;
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(Seen::default);
     update(state, |agents| {
-        pass(&root, state, rows, agents, seen, in_flight)
+        pass(&root, state, rows, agents, seen, in_flight, mirrors)
     })
 }
 
@@ -350,6 +358,7 @@ fn pass(
     agents: &mut Agents,
     seen: &mut Seen,
     in_flight: &HashSet<String>,
+    mirrors: &super::peer::Mirrors,
 ) -> Result<()> {
     let now = SystemTime::now();
     match fs::DirBuilder::new().mode(0o700).create(root.join("done")) {
@@ -478,6 +487,14 @@ fn pass(
                 let _ = remove(&path, false);
             }
         } else if meta.is_dir() && fits(&name) {
+            if mirrors
+                .hosts
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case(&name))
+                || who.as_deref().is_some_and(super::peer::is_host)
+            {
+                continue;
+            }
             // A launcher still answering is not an interrupted draft.
             if who.as_ref().is_some_and(|id| in_flight.contains(id)) {
                 continue;
@@ -488,7 +505,9 @@ fn pass(
             }
         } else if meta.is_dir() && name.bytes().all(|b| b.is_ascii_digit()) {
             // Ours, for an agent the folder no longer knows: from before a restart.
-            if let Some(sid) = who.filter(|s| !agents.agents.contains_key(s)) {
+            if let Some(sid) =
+                who.filter(|s| !super::peer::is_host(s) && !agents.agents.contains_key(s))
+            {
                 evacuate(&path, state, &sid);
             }
         }
@@ -516,9 +535,10 @@ fn pass(
         }
     }
 
-    let mut table = format!(
-        "{:<8}{:<11}{:<8}{:<26}{:<9}FOLDER\n",
-        "NUMBER", "STATE", "TOOL", "NAME", "PARENT"
+    let width = mirrors.width();
+    let mut table = ps_row(
+        width,
+        ["NUMBER", "STATE", "TOOL", "NAME", "PARENT", "FOLDER"],
     );
     for row in rows
         .iter()
@@ -533,19 +553,22 @@ fn pass(
             .take(24)
             .collect();
         let parent = a.parent.as_ref().and_then(|p| numbers.get(p));
-        table += &format!(
-            "{:<8}{:<11}{:<8}{:<26}{:<9}{}\n",
-            a.number.unwrap_or_default(),
-            word(&row.state, row.last.as_deref())
-                .split(':')
-                .next()
-                .unwrap_or_default(),
-            a.harness,
-            name,
-            parent.map(u32::to_string).unwrap_or_default(),
-            a.cwd.display()
+        table += &ps_row(
+            width,
+            [
+                &a.number.unwrap_or_default().to_string(),
+                word(&row.state, row.last.as_deref())
+                    .split(':')
+                    .next()
+                    .unwrap_or_default(),
+                &a.harness,
+                &name,
+                &parent.map(u32::to_string).unwrap_or_default(),
+                &a.cwd.display().to_string(),
+            ],
         );
     }
+    table += &mirrors.table;
     let stale = seen
         .ps
         .is_none_or(|at| now.duration_since(at).unwrap_or_default() >= PS_EVERY);
@@ -644,6 +667,14 @@ fn evacuate(path: &Path, state: &Path, owner: &str) {
         }
     }
     let _ = remove(path, true);
+}
+
+pub(super) fn ps_row(
+    width: usize,
+    [number, state, tool, name, parent, folder]: [&str; 6],
+) -> String {
+    let p = width.max(9);
+    format!("{number:<width$}{state:<11}{tool:<8}{name:<26}{parent:<p$}{folder}\n")
 }
 
 /// What `status` says first: the agent's state in the folder's words.
@@ -1016,7 +1047,7 @@ fn put(seen: &mut Seen, path: &Path, text: &[u8], end: &str, mode: u32) -> Resul
 }
 
 /// `put` for a file no pass compares: written when it is not already this.
-fn replace_if(path: &Path, text: &[u8]) -> Result<()> {
+pub(super) fn replace_if(path: &Path, text: &[u8]) -> Result<()> {
     if writable(path) && read(path, text.len() as u64 + 1).ok().as_deref() != Some(text) {
         replace(path, text, 0o600)?;
     }
@@ -1027,7 +1058,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// A name beside `dir`'s own that nothing else uses: a dot hides it, the pid and a count make it
 /// ours alone.
-fn temporary(dir: &Path) -> PathBuf {
+pub(super) fn temporary(dir: &Path) -> PathBuf {
     dir.join(format!(
         ".t{}-{}",
         std::process::id(),
@@ -1205,7 +1236,7 @@ fn value(_: &Path) -> Option<String> {
 }
 
 /// Say that we made this, and for whom, with its inode, as a copy gets the attributes too.
-fn mark(path: &Path, owner: &str) -> io::Result<()> {
+pub(super) fn mark(path: &Path, owner: &str) -> io::Result<()> {
     let text = format!("{} {owner}", path.symlink_metadata()?.ino());
     attribute(path, text.as_bytes())
 }

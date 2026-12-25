@@ -11,6 +11,7 @@ pub mod command;
 pub mod files;
 pub mod inbox;
 pub mod notes;
+mod peer;
 
 pub use answer::answer;
 pub use caller::{caller, deliver_once};
@@ -74,7 +75,7 @@ pub enum Phase {
 }
 
 /// How the turn that answers a note ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Answer(String),
     Interrupted,

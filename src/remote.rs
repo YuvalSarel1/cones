@@ -31,15 +31,15 @@ const OLDER: &str =
 /// list each other do not ask in circles, and its `rm` takes only a session or a run.
 pub const NO_HOSTS: &str = "CONES_NO_HOSTS";
 /// How long a read may take, longer than ssh needs to notice a dead shared connection.
-const READ: Duration = Duration::from_secs(15);
+pub(crate) const READ: Duration = Duration::from_secs(15);
 /// A start waits for the harness to name its session.
-const START: Duration = Duration::from_secs(120);
+pub(crate) const START: Duration = Duration::from_secs(120);
 /// Any other command. Compaction takes up to ten minutes and a side question has no limit of
 /// its own; a dead link is noticed long before this.
-const ACT: Duration = Duration::from_secs(30 * 60);
+pub(crate) const ACT: Duration = Duration::from_secs(30 * 60);
 /// Seconds between the end of one read and the next, doubling to `REST_MAX` while they fail.
-const REST: Duration = Duration::from_secs(5);
-const REST_MAX: Duration = Duration::from_secs(60);
+pub(crate) const REST: Duration = Duration::from_secs(5);
+pub(crate) const REST_MAX: Duration = Duration::from_secs(60);
 /// After a login was refused: asking every minute can lock an account, and only the owner can
 /// fix it.
 const REFUSED: Duration = Duration::from_secs(600);
@@ -845,11 +845,7 @@ impl Watch {
                     self.next = Instant::now() + REST;
                 }
                 Err(f) => {
-                    let refused = ["Permission denied (", "Too many authentication failures"];
-                    let rest = match refused.iter().any(|r| f.why.contains(r)) {
-                        true => REFUSED,
-                        false => (REST * 2u32.pow(self.failed.min(4))).min(REST_MAX),
-                    };
+                    let rest = rest(&f.why, self.failed);
                     self.failure = Some(f);
                     self.next = Instant::now() + rest;
                     self.failed += 1;
@@ -942,4 +938,49 @@ pub fn check(host: &Host) -> Result<()> {
         host.ssh
     );
     Ok(())
+}
+
+/// One folder request, including the distinction a sender needs on a lost connection.
+/// A release which can list sessions can still predate the folder protocol.
+pub(crate) fn folder(
+    state: &Path,
+    host: &Host,
+    request: &str,
+    limit: Duration,
+) -> Result<Option<String>, (Failure, bool)> {
+    let args = ["folder".into(), "__exchange".into(), request.into()];
+    let upgrade = "update cones there (brew update && brew upgrade cones)";
+    let answer = ask(state, host, &args, within(limit)).map_err(|(mut f, reached)| {
+        f.why = output::clean(&f.why);
+        if !reached && !f.unreachable {
+            f.why.push_str(&format!("; {upgrade}"));
+        }
+        (f, reached)
+    })?;
+    match answer.code {
+        0 => Ok(Some(answer.stdout)),
+        2 => Err((
+            failure(
+                false,
+                format!("cones there is too old for remote folders; {upgrade}"),
+            ),
+            false,
+        )),
+        3 => Ok(None),
+        _ => Err((failure(false, told(&answer)), true)),
+    }
+}
+
+pub(crate) fn refused(why: &str) -> bool {
+    ["Permission denied (", "Too many authentication failures"]
+        .iter()
+        .any(|r| why.contains(r))
+}
+
+pub(crate) fn rest(why: &str, failed: u32) -> Duration {
+    if refused(why) {
+        REFUSED
+    } else {
+        (REST * 2u32.pow(failed.min(4))).min(REST_MAX)
+    }
 }

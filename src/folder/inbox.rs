@@ -152,6 +152,9 @@ pub(super) fn take(dir: &Path, state: &Path, owner: &str, swap: bool) -> io::Res
         return rename(&inbox, &note, files::EXCL);
     }
     open(&note, OpenOptions::new().write(true).create_new(true))?;
+    if owner.starts_with('@') {
+        files::mark(&note, files::FILE)?;
+    }
     rename(&note, &inbox, files::SWAP).inspect_err(|_| {
         let _ = remove(&note, false);
     })
@@ -176,11 +179,25 @@ pub(super) fn taken_for(state: &Path, owner: &str) -> bool {
 /// only in whole lines while one still writes. The caller submits them in this order and
 /// stops at an agent's first failure, so no note overtakes another.
 pub fn taken(root: &Path, state: &Path) -> Result<Vec<Pickup>> {
+    take_local_and_remote(root, state, &[])
+}
+
+pub(super) fn take_local_and_remote(
+    root: &Path,
+    state: &Path,
+    hosts: &[crate::config::Host],
+) -> Result<Vec<Pickup>> {
     let (root, state) = (root.canonicalize()?, state.canonicalize()?);
     for (dir, meta) in list(&root).into_iter().chain(list(&root.join("done"))) {
         let Some(who) = owner(&dir).filter(|o| meta.is_dir() && o != "link") else {
             continue;
         };
+        if super::peer::is_host(&who)
+            || draft_name(&who)
+                .is_some_and(|name| hosts.iter().any(|h| h.name.eq_ignore_ascii_case(name)))
+        {
+            continue;
+        }
         let inbox = dir.join("inbox").symlink_metadata();
         if !inbox.is_ok_and(|m| m.is_file() && m.len() > 0) {
             continue;
@@ -208,6 +225,9 @@ pub fn taken(root: &Path, state: &Path) -> Result<Vec<Pickup>> {
     let mut held = HashSet::new();
     for mut n in notes {
         if let Some(name) = draft_name(&n.owner) {
+            if hosts.iter().any(|h| h.name.eq_ignore_ascii_case(name)) {
+                continue;
+            }
             if let Some(started) = launch(&state, &n.owner)? {
                 let Some(session) = started.session else {
                     continue;

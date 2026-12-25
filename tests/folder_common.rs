@@ -98,6 +98,14 @@ impl Folder {
     }
 
     fn environment(&self, command: &mut Command) {
+        if self.home().join(".local/bin/ssh").exists() {
+            command
+                .env(
+                    "PATH",
+                    format!("{}/.local/bin:/usr/bin:/bin", self.home().display()),
+                )
+                .env("FAKE_SSH", self.home());
+        }
         command
             .env("HOME", self.home())
             .env("CONES_TEST_FAST", "1")

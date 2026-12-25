@@ -448,6 +448,8 @@ enum Action {
 
 #[derive(Subcommand)]
 enum FolderTask {
+    #[command(hide = true, name = "__exchange")]
+    Exchange { request: String },
     /// Write `~/agents` and the LaunchAgent that keeps it current.
     Install,
     /// Take `~/agents` and its LaunchAgent away, keeping any unread inbox.
@@ -711,6 +713,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 jobs: &jobs_path,
             };
             match task {
+                FolderTask::Exchange { request } => command::exchange(&request),
                 FolderTask::Install => command::install(&env),
                 FolderTask::Uninstall => command::uninstall(&env),
                 FolderTask::Serve => command::serve(&env),
@@ -735,7 +738,7 @@ fn execute(cli: Cli) -> Result<i32> {
                         name: name.as_deref(),
                         limits: &limits,
                         allow: &allow,
-                        dir: &cones::expand_path(&dir, &cwd)?,
+                        dir: &dir,
                         text: folder_text(text)?.as_deref(),
                     },
                 ),
