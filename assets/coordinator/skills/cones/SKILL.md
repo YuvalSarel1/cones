@@ -10,11 +10,29 @@ Code, Codex, pi, OpenCode and a few terminal-only launchers. It knows each sessi
 harnesses' own records, and its commands find, read, start, message and stop them. The owner's
 dashboard uses the same commands, so you can reach as far as the owner does.
 
+## Start with the agents folder
+
+If `~/agents/ps` exists, use it for every agent that is running now, here or on another Mac:
+each one is a numbered folder of plain files, so reading one needs no command and no ssh.
+
+```sh
+cat ~/agents/ps                       # who is running; other Macs' agents are HOST/NUMBER
+tail ~/agents/home/4198/log           # its conversation; `result` is its last answer
+~/agents/send home/4198 "run the tests" && ~/agents/wait home/4198
+~/agents/start home:~/src/app "fix the flaky test"    # prints the new HOST/NUMBER
+```
+
+`stop`, `ask` and `fork` take the same number. `send all` stays local. Files can lag by a few
+seconds. Check `status` for outages and `inbox.unsent` for uncertain delivery before repeating
+a note. `~/agents/help` has the rest. Use the commands below for finished sessions, history,
+scripts that need JSON, and wherever the folder is not installed.
+
 ## What cones does for you
 
 1. **Know what is running and what ran.** Every live session and supervised run, its folder,
    state and model, and the conversation of any of them, finished or archived ones included.
-   Start with `cones ls --dir PATH --json`, then `cones show ID` or `cones search QUERY`.
+   For live ones read [the folder](#start-with-the-agents-folder); otherwise `cones ls --dir PATH
+   --json`, then `cones show ID` or `cones search QUERY`.
    Native agent lists such as ListAgents show only Claude peers, so a fork on another harness,
    or one that finished, is not there; see [Finding a fork](#finding-a-fork-of-your-conversation).
 2. **Talk to it.** Send a note to a live session in a folder, read the replies, and wait until a
@@ -53,14 +71,6 @@ Reading never touches the session being read: `ls`, `show` and `search` attach, 
 wake nothing. Two commands do call a model: `cones btw` runs one over the session's whole
 context to answer, and `cones compact` has the session's harness summarize it. A note you send
 can also start the recipient's turn.
-
-## The agents folder
-
-If both Macs have the agents folder installed, `cat ~/agents/ps` lists local numbers and then
-`HOST/NUMBER`. Use `~/agents/send home/4198 "run the tests"` and `~/agents/wait home/4198` for
-the answer. `~/agents/start home:~/src/app "fix the flaky test"` prints a new `HOST/NUMBER`.
-Use the full number for `stop`, `ask` and `fork` too. `send all` stays local. Files can lag.
-Check `status` for outages and `inbox.unsent` for uncertain delivery before repeating a note.
 
 ## Finding the commands
 
