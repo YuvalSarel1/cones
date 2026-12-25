@@ -1,5 +1,6 @@
 //! Detached `cones launch` against disposable homes and fixture launch targets.
 //! No model is contacted and no native home outside the fixture is read or written.
+use crate::wait_until;
 use serde_json::Value;
 use std::{
     fs,
@@ -27,10 +28,8 @@ impl Fixture {
         for dir in ["state", "claude", "pi", "work", ".local/bin"] {
             fs::create_dir_all(path.join(dir)).unwrap();
         }
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_harness.py");
         for name in ["claude", "pi", "codex", "kimi"] {
-            let target = path.join(".local/bin").join(name);
-            std::os::unix::fs::symlink(&fixture, &target).unwrap();
+            crate::install_fixture("fake_harness.py", path.join(".local/bin").join(name));
         }
         let jobs = path.join("jobs.yaml");
         // Only the two harnesses under test are offered, so no other native home is scanned
@@ -84,8 +83,7 @@ impl Fixture {
         )
         .unwrap();
         fs::set_permissions(&loader, fs::Permissions::from_mode(0o755)).unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_harness.py");
-        std::os::unix::fs::symlink(fixture, native.join("copilot")).unwrap();
+        crate::install_fixture("fake_harness.py", native.join("copilot"));
         std::os::unix::fs::symlink(&loader, f.path().join(".local/bin/copilot")).unwrap();
         f
     }
@@ -245,17 +243,6 @@ fn stderr(out: &Output) -> String {
 
 fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
-}
-
-fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if ready() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("{what} did not happen within 10s");
 }
 
 #[test]
@@ -1575,11 +1562,7 @@ fn resume_and_fork_reopen_a_conversation_detached_and_record_the_fork_s_parent()
 fn copilot_and_cursor_conversations_resume_by_their_native_id() {
     for (harness, key) in [("copilot", "copilot"), ("cursor-agent", "cursor")] {
         let f = Fixture::offering(key);
-        std::os::unix::fs::symlink(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_harness.py"),
-            f.path().join(".local/bin").join(harness),
-        )
-        .unwrap();
+        crate::install_fixture("fake_harness.py", f.path().join(".local/bin").join(harness));
         let id = "58585858-1111-4111-8111-111111111111";
         let at = "2026-10-17T09:00:00.000Z";
         let (transcript, lines) = if harness == "copilot" {
@@ -1914,8 +1897,7 @@ fn a_codex_job_runs_on_the_daemon_of_the_default_provider() {
 fn a_codex_job_past_its_timeout_ends_its_thread() {
     let f = Fixture::codex();
     let calls = crate::stop::codex_daemon_in(&f.codex_home(), &[]);
-    // Six seconds, past which the worker removes the thread.
-    f.codex_job("slow", 0.1);
+    f.codex_job("slow", 0.05);
     let out = f.run_job("slow").wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(124), "{}", stderr(&out));
     let thread = f.codex_threads()[0].clone();

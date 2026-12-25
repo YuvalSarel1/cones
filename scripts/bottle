@@ -9,13 +9,16 @@ set -euo pipefail
 v=${1:?usage: scripts/bottle VERSION}
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 repo=YuvalSarel1/cones
-work=$(mktemp -d "${TMPDIR:-/tmp}/cones-bottle.XXXXXX")
-trap 'git worktree remove --force "$work/src" 2>/dev/null; rm -rf "$work"' EXIT
-
-git worktree add --quiet --detach "$work/src" "v$v"
-cargo build --release --locked --manifest-path "$work/src/Cargo.toml" --target-dir "$work/target"
+# A fixed checkout path keeps Cargo's dependency build warm across tags.
+state=${CONES_CHECK_STATE_DIR:-$HOME/.cones}
+src=$state/bottle-src
+target=$state/bottle-target
+git worktree add --quiet --detach "$src" "v$v"
+trap 'git worktree remove --force "$src"' EXIT
+cargo build --release --locked --manifest-path "$src/Cargo.toml" --target-dir "$target"
+work=$src/target
 mkdir -p "$work/cones/$v/bin"
-cp "$work/target/release/cones" "$work/cones/$v/bin/"
+cp "$target/release/cones" "$work/cones/$v/bin/"
 bottle=cones-$v.arm64_big_sur.bottle.tar.gz
 tar -C "$work" -czf "$work/$bottle" cones
 gh release upload "v$v" "$work/$bottle" --repo "$repo" --clobber

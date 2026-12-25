@@ -41,9 +41,8 @@ impl Fixture {
         ] {
             fs::create_dir_all(path.join(dir)).unwrap();
         }
-        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_btw.py");
         for name in ["claude", "codex", "pi", "opencode"] {
-            std::os::unix::fs::symlink(&fake, path.join(".local/bin").join(name)).unwrap();
+            crate::install_fixture("fake_btw.py", path.join(".local/bin").join(name));
         }
         // The default settings skip permission prompts, which a side question must not take.
         let jobs = path.join("jobs.yaml");

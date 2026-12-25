@@ -4,23 +4,10 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
-
-/// Answers `stop` and records the id and the native home it was given, so a stop sent to the
-/// wrong home is visible in the wrong home's log.
-const FAKE: &str = r#"#!/bin/sh
-if [ "$1" = stop ] && [ "$2" = --help ]; then
-    echo "Usage: claude stop <id>"
-    exit 0
-fi
-home=${CLAUDE_CONFIG_DIR:?a stop must name the native home of its session}
-printf '%s\n' "$* $home" >> "$home/calls.log"
-echo "stopped $2"
-"#;
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -35,8 +22,7 @@ impl Fixture {
             .unwrap();
         let bin = root.path().join(".local/bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::write(bin.join("claude"), FAKE).unwrap();
-        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::install_fixture("fake_claude_stop.sh", bin.join("claude"));
         for dir in [".claude/sessions", "state"] {
             fs::create_dir_all(root.path().join(dir)).unwrap();
         }
@@ -72,12 +58,9 @@ impl Fixture {
     fn stand_in(&mut self, harness: &str, args: &[&str], env: &[(&str, &Path)]) -> u32 {
         let program = self.path().join("standin").join(harness);
         fs::create_dir_all(program.parent().unwrap()).unwrap();
-        fs::write(
-            &program,
-            "#!/usr/bin/python3\nimport time\ntime.sleep(600)\n",
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        if !program.exists() {
+            crate::install_fixture("idle_client.py", &program);
+        }
         let mut command = Command::new(&program);
         command
             .args(args)

@@ -35,7 +35,8 @@ pub struct Env<'a> {
 
 impl Env<'_> {
     pub(super) fn rows(&self) -> Result<Vec<Session>> {
-        let mut rows = tui::sessions(self.claude, self.state, &config::defaults(self.jobs))?;
+        let mut rows =
+            tui::read_fleet(self.claude, self.state, None, &config::defaults(self.jobs))?;
         // The dashboard follows a client through /new and /resume. The folder, its
         // held inboxes and its ledger follow the conversation instead.
         for row in &mut rows {
@@ -332,6 +333,7 @@ pub fn serve(env: &Env) -> Result<i32> {
         env!("CARGO_PKG_VERSION"),
     )?;
     let mut mirrors = peer::Mirrors::default();
+    let tick = super::poll(TICK);
     let mut busy = HashSet::new();
     let (tx, rx) = mpsc::channel::<(inbox::Pickup, Result<()>)>();
     thread::scope(|scope| {
@@ -384,7 +386,7 @@ pub fn serve(env: &Env) -> Result<i32> {
                 }
                 Err(e) => eprintln!("cones: listing agents: {e:#}"),
             }
-            thread::sleep(TICK);
+            thread::sleep(tick);
         }
     })
 }

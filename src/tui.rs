@@ -480,7 +480,7 @@ impl Data {
             fleet_rows_observed(
                 claude,
                 state,
-                &runs,
+                Some(&runs),
                 &offered,
                 diagnostics.as_mut(),
                 log,
@@ -4064,6 +4064,16 @@ pub fn fleet_rows(
     runs: &[Run],
     offered: &config::Policy,
 ) -> Result<Vec<Session>> {
+    read_fleet(claude, state, Some(runs), offered)
+}
+
+/// The agents folder needs every conversation, without ledger grouping or process usage.
+pub(crate) fn read_fleet(
+    claude: &Path,
+    state: &Path,
+    runs: Option<&[Run]>,
+    offered: &config::Policy,
+) -> Result<Vec<Session>> {
     let mut rows = fleet_rows_observed(claude, state, runs, offered, None, None, None)?.0;
     let hosts: Vec<_> = terminal_host::records(state)
         .into_iter()
@@ -4141,50 +4151,59 @@ fn merge_hosts(rows: &mut Vec<Session>, hosts: &[terminal_host::Record]) {
 fn fleet_rows_observed(
     claude: &Path,
     state: &Path,
-    runs: &[Run],
+    runs: Option<&[Run]>,
     offered: &config::Policy,
     mut diagnostics: Option<&mut LoadDiagnostics>,
     log: Option<&Diagnostics>,
     operation: Option<&DiagnosticOperation>,
 ) -> Result<(Vec<Session>, Vec<Session>)> {
     let owned: HashSet<&str> = runs
+        .unwrap_or_default()
         .iter()
         .filter_map(|r| r.started.session_id.as_deref())
         .collect();
-    let live = fleet::all_observed(claude, offered, |harness, home, elapsed, result| {
-        if let Some(d) = &mut diagnostics {
-            d.phases.insert(
-                format!("discovery.{harness}"),
-                elapsed.as_secs_f64() * 1000.0,
-            );
-            if let Ok(rows) = result {
-                let source =
-                    if harness::by_name(harness).is_some_and(|s| s.discovery.registry.is_some()) {
+    let live = fleet::all_observed(
+        claude,
+        offered,
+        runs.is_some(),
+        |harness, home, elapsed, result| {
+            if let Some(d) = &mut diagnostics {
+                d.phases.insert(
+                    format!("discovery.{harness}"),
+                    elapsed.as_secs_f64() * 1000.0,
+                );
+                if let Ok(rows) = result {
+                    let source = if harness::by_name(harness)
+                        .is_some_and(|s| s.discovery.registry.is_some())
+                    {
                         "registry"
                     } else {
                         "process_table"
                     };
-                for row in rows {
-                    d.sources.insert(
-                        format!("{harness}:{}", row.session_id),
-                        json!({
-                            "reader": source, "native_home": home.to_string_lossy(),
-                        }),
-                    );
+                    for row in rows {
+                        d.sources.insert(
+                            format!("{harness}:{}", row.session_id),
+                            json!({
+                                "reader": source, "native_home": home.to_string_lossy(),
+                            }),
+                        );
+                    }
                 }
             }
-        }
-        if let (Some(log), Err(error)) = (log, result) {
-            log.event(
-                "error",
-                "discovery.failed",
-                json!({
-                    "operation_id": operation.map(|o| &o.id),
-                    "harness": harness, "native_home": home.to_string_lossy(), "error": format!("{error:#}"),
-                }),
-            );
-        }
-    })?;
+            if let (Some(log), Err(error)) = (log, result) {
+                log.event(
+                    "error",
+                    "discovery.failed",
+                    json!({
+                        "operation_id": operation.map(|o| &o.id),
+                        "harness": harness,
+                        "native_home": home.to_string_lossy(),
+                        "error": format!("{error:#}"),
+                    }),
+                );
+            }
+        },
+    )?;
     let mut out = Vec::new();
     let mut collapsed = Vec::new();
     for s in live {
@@ -4235,13 +4254,15 @@ fn fleet_rows_observed(
         }
         out.extend(rows);
     }
-    // A session a run owns is drawn as that run's row, so it is measured like any other.
-    let usage = fleet::pass_usage(out.iter().chain(&collapsed).filter_map(|s| s.pid));
-    for s in out.iter_mut().chain(&mut collapsed) {
-        // A row that already named the process running it, as a daemon-held Codex thread does,
-        // keeps that read.
-        if let Some(u) = s.pid.and_then(|pid| usage.get(&pid)) {
-            s.usage = Some(*u);
+    if runs.is_some() {
+        // A session a run owns is drawn as that run's row, so it is measured like any other.
+        let usage = fleet::pass_usage(out.iter().chain(&collapsed).filter_map(|s| s.pid));
+        for s in out.iter_mut().chain(&mut collapsed) {
+            // A row that already named the process running it, as a daemon-held Codex thread does,
+            // keeps that read.
+            if let Some(u) = s.pid.and_then(|pid| usage.get(&pid)) {
+                s.usage = Some(*u);
+            }
         }
     }
     // The coordinator's claim is cones' own record, not a harness's, so the mark is applied

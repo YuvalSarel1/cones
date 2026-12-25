@@ -734,16 +734,13 @@ fn a_held_note_is_held_until_its_user_approves_it() {
     assert!(calls.contains("--dangerously-skip-permissions"), "{calls}");
     let out = f.cones(&["folder", "send", &n, "say held"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    wait_until("mail says the note is held", || {
+    wait_until("held mail and a request for approval", || {
         f.read(&format!("{n}/mail")).is_some_and(|m| {
             m.contains(", held: the agent waits for you to approve it\nsay held\n")
-        })
+        }) && f
+            .read(&format!("{n}/status"))
+            .is_some_and(|s| s.starts_with("needs you: approve message from another session"))
     });
-    assert!(
-        f.read(&format!("{n}/status"))
-            .unwrap()
-            .starts_with("needs you: approve message from another session"),
-    );
     let out = f.cones(&["folder", "wait", &n]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let notes = journal(&f, &id);

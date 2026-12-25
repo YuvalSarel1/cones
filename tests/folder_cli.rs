@@ -350,6 +350,15 @@ fn both_forms() {
     assert_eq!(ok(&f, "wait", &[&n]), "two");
     for script in ["send", "wait", "start", "stop", "ask", "fork"] {
         let text = f.read(script).unwrap();
+        assert!(text.starts_with("#!/bin/sh\n"), "{script}");
+        let out = Command::new(f.agents().join(script))
+            .env_clear()
+            .env("HOME", f.home())
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}: {}", stderr(&out));
+        assert!(stdout(&out).contains(&format!("folder {script}")));
         assert!(
             text.lines().count() <= 3,
             "{script} is more than a thin script"
@@ -634,7 +643,7 @@ fn closed_while_down() {
         .output()
         .unwrap();
     refused(&out, 1, "no other agent");
-    std::thread::sleep(Duration::from_secs(2));
+    f.pass();
     assert_eq!(f.received(), before, "`send all` reached a closed agent");
     let open = fs::read_dir(f.claude().join("sessions"))
         .unwrap()
@@ -659,7 +668,7 @@ fn opened_by_the_user() {
     let out = f.cones(&["resume", &session(&f, &n)]);
     assert!(out.status.success(), "{}", stderr(&out));
     let before = f.received();
-    std::thread::sleep(Duration::from_secs(3));
+    f.pass();
     let open: Vec<String> = fs::read_dir(f.claude().join("sessions"))
         .unwrap()
         .filter_map(|e| {

@@ -1,7 +1,12 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
+
+fn copy_scripts(dir: &std::path::Path) {
+    fs::create_dir_all(dir).unwrap();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+    fs::copy(src.join("check"), dir.join("check")).unwrap();
+}
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -10,22 +15,21 @@ struct Fixture {
 impl Fixture {
     fn new(cargo: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cargo");
-        fs::write(&path, format!("#!/bin/bash\n{cargo}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let node = dir.path().join("node");
-        fs::write(
-            &node,
-            format!("#!/bin/bash\nset -- reporting \"$@\"\n{cargo}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.path().join("stage.sh"), cargo).unwrap();
+        for name in ["cargo", "node"] {
+            crate::install_fixture("fake_check.sh", dir.path().join(name));
+        }
         Self { dir }
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/check"));
+        self.command_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+    }
+
+    fn command_in(&self, checkout: &std::path::Path) -> Command {
+        let mut command = Command::new("python3");
         command
+            .arg(checkout.join("scripts/check"))
             .current_dir(self.dir.path())
             .env(
                 "PATH",
@@ -44,31 +48,15 @@ impl Fixture {
 
     /// Runs a copy of the wrapper from this fixture's own checkout, sharing only `queue`.
     fn start(&self, queue: &std::path::Path) -> Running {
-        // Distinct checkouts, sharing only the queue. No real Cargo or native CLI.
-        let scripts = self.dir.path().join("checkout/scripts");
-        fs::create_dir_all(&scripts).unwrap();
-        for name in ["check", "check_queue.py"] {
-            fs::copy(
-                format!("{}/scripts/{name}", env!("CARGO_MANIFEST_DIR")),
-                scripts.join(name),
-            )
-            .unwrap();
-        }
+        let checkout = self.dir.path().join("checkout");
+        copy_scripts(&checkout.join("scripts"));
         let log = fs::File::create(self.dir.path().join("console")).unwrap();
-        let command = self.command();
-        // Command's program cannot be replaced; run the copied wrapper via Bash.
-        let mut copied = Command::new("/bin/bash");
+        let mut copied = self.command_in(&checkout);
         copied
-            .arg(scripts.join("check"))
             .arg("test")
-            .envs(command.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
             .env("CONES_CHECK_STATE_DIR", queue)
-            .env_remove("CONES_CHECK_CI")
-            .env_remove("RUST_TEST_THREADS")
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        // Keep the fixture cwd independent of whichever checkout starts the gate.
-        copied.current_dir(self.dir.path());
         Running(copied.spawn().unwrap())
     }
 
@@ -118,17 +106,6 @@ impl Drop for Running {
     }
 }
 
-fn until(mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ready() {
-        assert!(
-            Instant::now() < deadline,
-            "fixture did not reach its barrier"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[test]
 fn checkouts_share_one_slot_and_cancellation_or_supervisor_death_cannot_overlap_cargo() {
     use fs2::FileExt;
@@ -141,7 +118,7 @@ fn checkouts_share_one_slot_and_cancellation_or_supervisor_death_cannot_overlap_
         );
         let second = Fixture::new("touch \"$TMPDIR/entered\"\n");
         let mut a = first.start(queue.path());
-        until(|| first.has("entered"));
+        crate::wait_until("check fixture barrier", || first.has("entered"));
         let mut b = second.start(queue.path());
         second.until_waiting();
         assert!(!second.dir.path().join("entered").exists());
@@ -160,7 +137,10 @@ fn checkouts_share_one_slot_and_cancellation_or_supervisor_death_cannot_overlap_
                     "{}",
                     fs::read_to_string(first.dir.path().join("console")).unwrap()
                 );
-                until(|| unsafe { libc::kill(cargo, 0) } != 0);
+                crate::wait_until(
+                    "check fixture barrier",
+                    || unsafe { libc::kill(cargo, 0) } != 0,
+                );
             }
             "crash" => {
                 a.0.kill().unwrap();
@@ -182,12 +162,17 @@ fn checkouts_share_one_slot_and_cancellation_or_supervisor_death_cannot_overlap_
             }
             _ => unreachable!(),
         }
-        until(|| second.dir.path().join("entered").exists());
+        crate::wait_until("check fixture barrier", || {
+            second.dir.path().join("entered").exists()
+        });
         assert!(b.0.wait().unwrap().success(), "{end}");
         if end == "success" {
             assert!(a.0.wait().unwrap().success());
         }
-        until(|| unsafe { libc::kill(cargo, 0) } != 0);
+        crate::wait_until(
+            "check fixture barrier",
+            || unsafe { libc::kill(cargo, 0) } != 0,
+        );
     }
 }
 
@@ -196,11 +181,11 @@ fn two_builds_overlap_while_further_builds_and_test_runs_wait() {
     let cargo = r#"
 case " $* " in
 *" --no-run "*)
-    python3 -c 'import os, sys; print(os.getpriority(4, 0) if sys.platform == "darwin" else int(os.nice(0) > 0))' > "$TMPDIR/build.priority"
+    python3 -S -c 'import os, sys; print(os.getpriority(4, 0) if sys.platform == "darwin" else int(os.nice(0) > 0))' > "$TMPDIR/build.priority"
     touch "$TMPDIR/built"
     while [ ! -f "$TMPDIR/release" ]; do sleep 0.02; done ;;
 *)
-    python3 -c 'import os, sys; print(os.getpriority(4, 0) if sys.platform == "darwin" else int(os.nice(0) > 0))' > "$TMPDIR/test.priority"
+    python3 -S -c 'import os, sys; print(os.getpriority(4, 0) if sys.platform == "darwin" else int(os.nice(0) > 0))' > "$TMPDIR/test.priority"
     touch "$TMPDIR/tested" ;;
 esac
 "#;
@@ -229,7 +214,7 @@ esac
     let queue = tempfile::tempdir().unwrap();
     let [a, b, c] = [(); 3].map(|_| Fixture::new(cargo));
     let (first, second) = (a.start(queue.path()), b.start(queue.path()));
-    until(|| a.has("built") && b.has("built"));
+    crate::wait_until("check fixture barrier", || a.has("built") && b.has("built"));
     let third = c.start(queue.path());
     c.until_waiting();
     assert!(!c.has("built"), "a third build waits for a slot");
@@ -239,7 +224,7 @@ esac
     let queue = tempfile::tempdir().unwrap();
     let [a, b, c] = [(); 3].map(|_| Fixture::new(cargo));
     let (first, second) = (a.start(queue.path()), b.start(queue.path()));
-    until(|| a.has("built") && b.has("built"));
+    crate::wait_until("check fixture barrier", || a.has("built") && b.has("built"));
     release(&a);
     a.until_waiting();
     assert!(!a.has("tested"), "a test run waits for every build");
@@ -251,7 +236,7 @@ esac
         "new builds cannot starve a waiting test run"
     );
     release(&b);
-    until(|| c.has("built"));
+    crate::wait_until("check fixture barrier", || c.has("built"));
     assert!(a.has("tested"), "the waiting test run went first");
     release(&c);
     finish(vec![(&a, first), (&b, second), (&c, third)]);
@@ -276,7 +261,7 @@ fn a_cancelled_waiter_never_starts_and_native_overrides_do_not_reach_tests() {
             .spawn()
             .unwrap(),
     );
-    until(|| {
+    crate::wait_until("check fixture barrier", || {
         fs::read_to_string(fixture.dir.path().join("console"))
             .unwrap()
             .contains("waiting")
@@ -302,7 +287,7 @@ fn ci_runs_tests_on_three_background_threads_and_a_backgrounded_gate_tests_norma
     let fixture = Fixture::new(
         r#"
 if [ "$2" != --no-run ]; then
-    python3 -c 'import os, sys; print(os.getpriority(4, 0) if sys.platform == "darwin" else int(os.nice(0) > 0))' > "$TMPDIR/$1.priority"
+    python3 -S -c 'import os, sys; print(os.getpriority(4, 0) if sys.platform == "darwin" else int(os.nice(0) > 0))' > "$TMPDIR/$1.priority"
     echo "$RUST_TEST_THREADS" > "$TMPDIR/$1.threads"
 fi
 "#,
@@ -328,7 +313,9 @@ fi
         return;
     }
     let mut background = Command::new("/usr/sbin/taskpolicy");
-    background.arg("-b").arg(fixture.command().get_program());
+    background
+        .arg("-b")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/check"));
     background.args(["test"]).current_dir(fixture.dir.path());
     background.envs(
         fixture
@@ -353,7 +340,7 @@ fn successful_checks_keep_full_logs_and_only_print_suite_summaries() {
 printf '%s\n' "$*" >> "$TMPDIR/$1.args"
 if [ "$1" = test ] && [ "$2" != --no-run ]; then
     echo '     Running unittests src/lib.rs (target/debug/deps/cones-123)' >&2
-    for ((i = 0; i < 10000; i++)); do echo "test case_$i ... ok"; done
+    awk 'BEGIN {for (i = 0; i < 10000; i++) print "test case_" i " ... ok"}'
     echo 'test result: ok. 10000 passed; 0 failed'
     echo '     Running tests/core.rs (target/debug/deps/core-456)' >&2
     echo 'test result: ok. 2 passed; 0 failed'
@@ -414,7 +401,7 @@ fn failures_preserve_status_and_logs_bound_output_and_stop_the_gate() {
 echo ran >> "$TMPDIR/$1.ran"
 if [ "$1" = {stage} ]; then
     echo 'early diagnostic' >&2
-    for ((i = 0; i < 20000; i++)); do printf 'verbose output '; done
+    printf '%300000s' 'verbose output'
     printf '\nfinal diagnostic\n' >&2
     exit 37
 fi
@@ -469,7 +456,7 @@ fn installing_head_builds_a_detached_worktree_in_the_background_and_removes_it()
     let fixture = Fixture::new(
         r#"
 printf '%s\n' "$@" > "$TMPDIR/args"
-python3 -c 'import os, sys; print("priority", os.getpriority(4, 0) if sys.platform == "darwin" else int(os.nice(0) > 0))' >> "$TMPDIR/args"
+python3 -S -c 'import os, sys; print("priority", os.getpriority(4, 0) if sys.platform == "darwin" else int(os.nice(0) > 0))' >> "$TMPDIR/args"
 test -f "$4/Cargo.toml" && printf 'package\n' >> "$TMPDIR/args"
 git -C "$4" rev-parse HEAD >> "$TMPDIR/args"
 "#,
@@ -523,28 +510,13 @@ if [[ -n ${CARGO_TARGET_DIR-} ]]; then mkdir -p "$CARGO_TARGET_DIR"; fi
 "#,
     );
     let gate = |name: &str| {
-        let scripts = fixture.dir.path().join(name).join("scripts");
-        fs::create_dir_all(&scripts).unwrap();
-        // A linked worktree's .git is a file.
-        fs::write(
-            scripts.parent().unwrap().join(".git"),
-            "gitdir: elsewhere\n",
-        )
-        .unwrap();
-        for file in ["check", "check_queue.py"] {
-            fs::copy(
-                format!("{}/scripts/{file}", env!("CARGO_MANIFEST_DIR")),
-                scripts.join(file),
-            )
-            .unwrap();
-        }
-        let command = fixture.command();
-        let output = Command::new("/bin/bash")
-            .arg(scripts.join("check"))
+        let checkout = fixture.dir.path().join(name);
+        copy_scripts(&checkout.join("scripts"));
+        fs::write(checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+        let output = fixture
+            .command_in(&checkout)
             .args(["test", "--lib"])
-            .envs(command.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
             .env_remove("CARGO_TARGET_DIR")
-            .current_dir(fixture.dir.path())
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -588,8 +560,7 @@ printf '%s|%s|%s|%s\n' "$PWD" "$(git rev-parse --short HEAD)" "${CARGO_TARGET_DI
 "#,
     );
     let dir = fixture.dir.path();
-    fs::write(dir.join("rustc"), "#!/bin/bash\necho rustc 1.0\n").unwrap();
-    fs::set_permissions(dir.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
+    crate::install_fixture("fake_check.sh", dir.join("rustc"));
     let git = |cwd: &std::path::Path, args: &[&str]| {
         let output = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
@@ -601,14 +572,13 @@ printf '%s|%s|%s|%s\n' "$PWD" "$(git rev-parse --short HEAD)" "${CARGO_TARGET_DI
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     };
     let repo = dir.join("repo");
-    fs::create_dir_all(repo.join("scripts")).unwrap();
-    for file in ["check", "check_queue.py"] {
-        fs::copy(
-            format!("{}/scripts/{file}", env!("CARGO_MANIFEST_DIR")),
-            repo.join("scripts").join(file),
-        )
-        .unwrap();
-    }
+    let release = |dir: &std::path::Path, patch: u32| {
+        let package = format!("name = \"cones\"\nversion = \"1.2.{patch}\"\n");
+        fs::write(dir.join("Cargo.toml"), format!("[package]\n{package}")).unwrap();
+        fs::write(dir.join("Cargo.lock"), format!("[[package]]\n{package}")).unwrap();
+    };
+    copy_scripts(&repo.join("scripts"));
+    release(&repo, 3);
     fs::write(repo.join(".gitignore"), "__pycache__/\n").unwrap();
     git(&repo, &["init", "-q"]);
     git(&repo, &["add", "."]);
@@ -625,15 +595,12 @@ printf '%s|%s|%s|%s\n' "$PWD" "$(git rev-parse --short HEAD)" "${CARGO_TARGET_DI
         ],
     );
     let gate = |args: &[&str]| {
-        let command = fixture.command();
-        let output = Command::new("/bin/bash")
-            .arg(worktree.join("scripts/check"))
+        let output = fixture
+            .command_in(&worktree)
             .args(args)
-            .envs(command.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CONES_CHECK_FORCE")
             .env("CONES_CHECK_BASE", "HEAD")
-            .current_dir(dir)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -708,6 +675,17 @@ printf '%s|%s|%s|%s\n' "$PWD" "$(git rev-parse --short HEAD)" "${CARGO_TARGET_DI
         ran,
         format!("{prefix}test --no-run --lib\n{prefix}test --lib\n")
     );
+    assert_eq!(gate(&[]).0, "");
+    assert!(gate(&["ci"]).0.ends_with("test --all-targets\n"));
+    release(&worktree, 4);
+    git(&worktree, &["commit", "-qam", "three"]);
+    assert_eq!(gate(&["ci"]).0, "");
+    assert_eq!(gate(&[]).0, "");
+    fs::write(worktree.join("scripts/extra"), "four").unwrap();
+    let (ran, _) = gate(&["changed"]);
+    assert!(ran.ends_with("test --test integration -- check_script::\n"));
+    assert!(gate(&[]).0.ends_with("test --all-targets\n"));
+    assert!(gate(&["ci"]).0.ends_with("test --all-targets\n"));
 }
 
 /// A fixture daemon that outlives its test, as `/bin/sleep 600` stand-ins did, once kept the
@@ -789,58 +767,48 @@ fn changed_runs_the_modules_a_diff_reaches_and_the_full_gate_otherwise() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
     };
+    let fixture = Fixture::new(r#"echo "$*" >> "$TMPDIR/cargo.calls""#);
+    let checkout = fixture.dir.path().join("checkout");
+    copy_scripts(&checkout.join("scripts"));
+    fs::create_dir_all(checkout.join("tests/fixtures")).unwrap();
+    fs::create_dir_all(checkout.join("src")).unwrap();
+    for (file, text) in [
+        ("tests/stop.rs", "// runs fake_stop.py\n"),
+        ("tests/core.rs", "use crate::stop::helper;\n"),
+        ("tests/notes.rs", "// unrelated\n"),
+        ("tests/fixtures/fake_stop.py", "\n"),
+        ("tests/fixtures/unnamed.py", "\n"),
+        ("src/lib.rs", "\n"),
+        ("scripts/bottle", "\n"),
+    ] {
+        fs::write(checkout.join(file), text).unwrap();
+    }
+    git(&checkout, &["init", "-q"]);
+    git(&checkout, &["add", "."]);
+    git(&checkout, &["commit", "-qm", "base"]);
+    git(&checkout, &["checkout", "-qb", "work"]);
     for (changed, expected) in [
         ("tests/stop.rs", "--test integration -- core_cli:: stop::"),
         (
             "tests/fixtures/fake_stop.py",
-            "--test integration -- stop::",
+            "--test integration -- core_cli:: stop::",
         ),
         ("scripts/bottle", "--test integration -- check_script::"),
         ("tests/fixtures/unnamed.py", "--all-targets"),
         ("src/lib.rs", "--all-targets"),
     ] {
-        let fixture = Fixture::new(r#"echo "$*" >> "$TMPDIR/cargo.calls""#);
-        let checkout = fixture.dir.path().join("checkout");
-        fs::create_dir_all(checkout.join("scripts")).unwrap();
-        fs::create_dir_all(checkout.join("tests/fixtures")).unwrap();
-        fs::create_dir_all(checkout.join("src")).unwrap();
-        for name in ["check", "check_queue.py"] {
-            fs::copy(
-                format!("{}/scripts/{name}", env!("CARGO_MANIFEST_DIR")),
-                checkout.join("scripts").join(name),
-            )
-            .unwrap();
-        }
-        for (file, text) in [
-            ("tests/stop.rs", "// runs fake_stop.py\n"),
-            ("tests/core.rs", "use crate::stop::helper;\n"),
-            ("tests/notes.rs", "// unrelated\n"),
-            ("tests/fixtures/fake_stop.py", "\n"),
-            ("tests/fixtures/unnamed.py", "\n"),
-            ("src/lib.rs", "\n"),
-            ("scripts/bottle", "\n"),
-        ] {
-            fs::write(checkout.join(file), text).unwrap();
-        }
-        git(&checkout, &["init", "-q"]);
-        git(&checkout, &["add", "."]);
-        git(&checkout, &["commit", "-qm", "base"]);
-        git(&checkout, &["checkout", "-qb", "work"]);
+        let original = fs::read(checkout.join(changed)).unwrap();
         fs::write(checkout.join(changed), "// changed\n").unwrap();
-        let mut command = Command::new("/bin/bash");
-        command
-            .arg(checkout.join("scripts/check"))
+        let output = fixture
+            .command_in(&checkout)
             .arg("changed")
-            .envs(
-                fixture
-                    .command()
-                    .get_envs()
-                    .filter_map(|(k, v)| v.map(|v| (k, v))),
-            )
-            .current_dir(&checkout);
-        let output = command.output().unwrap();
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{changed}: {output:?}");
-        let calls = fs::read_to_string(fixture.dir.path().join("cargo.calls")).unwrap();
+        fs::write(checkout.join(changed), original).unwrap();
+        let log = fixture.dir.path().join("cargo.calls");
+        let calls = fs::read_to_string(&log).unwrap();
+        fs::remove_file(log).unwrap();
         assert!(
             calls.lines().any(|l| l == format!("test {expected}")),
             "{changed} ran:\n{calls}"

@@ -58,3 +58,11 @@ path = "tests/cost.rs"
 # CPU-seconds per test dashboard.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Repeated CLI startup, process timestamps and terminal frames in the E2E suites.
+[profile.test.package]
+clap_builder = { opt-level = 2 }
+unsafe-libyaml = { opt-level = 2 }
+chrono = { opt-level = 2 }
+ratatui-core = { opt-level = 2 }
+vt100 = { opt-level = 2 }

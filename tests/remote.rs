@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::symlink,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Output,
     time::{Duration, Instant},
 };
@@ -41,7 +41,6 @@ impl Pair {
     fn with(test: &str, harnesses: &[&str]) -> Self {
         let here = Dashboard::new(test, harnesses);
         here.install("claude", "fake_harness.py");
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         for dir in [
             "bin",
             "bare",
@@ -53,18 +52,15 @@ impl Pair {
         ] {
             fs::create_dir_all(here.path(dir)).unwrap();
         }
-        symlink(fixtures.join("fake_ssh.py"), here.path("bin/ssh")).unwrap();
+        crate::install_fixture("fake_ssh.py", here.path("bin/ssh"));
         symlink(
             env!("CARGO_BIN_EXE_cones"),
             here.path("desk/.local/bin/cones"),
         )
         .unwrap();
+        let bin = here.path("desk/.local/bin");
         for harness in harnesses {
-            symlink(
-                fixtures.join("fake_harness.py"),
-                here.path("desk/.local/bin").join(harness),
-            )
-            .unwrap();
+            crate::install_fixture("fake_harness.py", bin.join(harness));
         }
         for (file, text) in [
             ("old/.local/bin/cones", "#!/bin/sh\necho cones 0.4.10\n"),
@@ -122,6 +118,8 @@ impl Pair {
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         self.here.env = vec![
             ("PATH", leak(self.path.clone())),
+            // A local preview attaches to the existing session, just as it does on desk.
+            ("FAKE_NATIVE", "1"),
             (
                 "FAKE_SSH",
                 leak(self.here.root.path().display().to_string()),
@@ -638,14 +636,7 @@ fn the_dashboard_lists_starts_and_acts_on_remote_sessions() {
     pair.here.capture("both-machines");
 
     // Up from the menu wraps to the last row, which is the remote one.
-    pair.here.press("up", b"\x1b[A");
-    for _ in 0..12 {
-        if pair.here.screen().contains("agent on desk") {
-            break;
-        }
-        pair.here.press("up", b"\x1b[A");
-    }
-    pair.here.wait_text("Type to start a new agent on desk");
+    pair.here.up_to("Type to start a new agent on desk");
     pair.here.capture("selected");
     for (name, key, says) in [
         (
@@ -667,9 +658,8 @@ fn the_dashboard_lists_starts_and_acts_on_remote_sessions() {
         pair.here
             .wait_for("a clear line", |s| !s.contains("from here yet"));
     }
-    // The dashboard's peek adds a row of the fake Claude's own; ours is still there.
-    assert!(pair.registry("home").contains(&here));
-    assert_eq!(pair.registry("desk").len(), 1);
+    assert_eq!(pair.registry("home"), [here.as_str()]);
+    assert_eq!(pair.registry("desk"), [there.as_str()]);
 
     // The session itself in the pane, typed into and left running.
     pair.here.press("enter", b"\r");
@@ -696,6 +686,7 @@ fn the_dashboard_lists_starts_and_acts_on_remote_sessions() {
     pair.here.press("enter", b"\r");
     pair.here.wait_text(&format!("attached to {}", &there[..8]));
     pair.here.press("ctrl+z", b"\x1a");
+    pair.here.wait_text("Type to start a new agent on desk");
 
     pair.here.typed("it's $(touch PWNED) work");
     pair.here.wait_text("start claude on desk");
@@ -743,16 +734,11 @@ fn the_dashboard_lists_starts_and_acts_on_remote_sessions() {
     pair.here.press("ctrl+x", b"\x18");
     pair.here.wait_text("desk · 1 session");
     assert_eq!(pair.registry("desk").len(), 1);
-    assert!(pair.registry("home").contains(&here));
+    assert_eq!(pair.registry("home"), [here.as_str()]);
 
     // A folder there with no session yet is added by HOST:PATH and started in.
     fs::create_dir_all(pair.here.path("desk/fresh")).unwrap();
-    for _ in 0..14 {
-        if pair.here.screen().contains("enter add folder") {
-            break;
-        }
-        pair.here.press("up", b"\x1b[A");
-    }
+    pair.here.up_to("enter add folder");
     pair.here.typed("desk:~/fresh");
     pair.here.press("enter", b"\r");
     pair.here.wait_text("desk:~/fresh added");
@@ -781,12 +767,7 @@ fn a_client_in_a_cones_terminal_there_opens_here_and_outlives_the_pane() {
     let there = there.trim().to_owned();
     pair.start("20000");
     pair.here.wait_text("desk · 1 session");
-    for _ in 0..12 {
-        if pair.here.screen().contains("agent on desk") {
-            break;
-        }
-        pair.here.press("up", b"\x1b[A");
-    }
+    pair.here.up_to("agent on desk");
     pair.here.press("enter", b"\r");
     pair.here.wait_text("pi fixture ready");
     // ssh gave the launch no terminal to describe, and the client still draws in color.

@@ -3,7 +3,7 @@
 //! docs/folder.md.
 
 use serde::{Deserialize, Serialize};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub mod answer;
 pub mod caller;
@@ -18,6 +18,15 @@ pub use caller::{caller, deliver_once};
 pub use files::publish;
 pub use inbox::taken;
 pub use notes::{notes, recover, submit};
+
+/// Poll disposable folders more often without changing command deadlines.
+fn poll(interval: Duration) -> Duration {
+    if cfg!(debug_assertions) && std::env::var_os("CONES_TEST_FAST").is_some() {
+        interval / 5
+    } else {
+        interval
+    }
+}
 
 /// An agent's folder number: its process id, or 100000 and up for one with no process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

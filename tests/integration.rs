@@ -51,3 +51,20 @@ mod show_screen;
 mod stop;
 mod terminals;
 mod transcript;
+
+/// Give each disposable home its own launch path while sharing the fixture executable.
+fn install_fixture(name: &str, at: impl AsRef<std::path::Path>) {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::os::unix::fs::symlink(src.join(name), at).unwrap();
+}
+
+/// A minute guards against failure under load. Passing tests return at the event.
+pub(crate) fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

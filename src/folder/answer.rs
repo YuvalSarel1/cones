@@ -46,6 +46,7 @@ pub fn answer(
     }
     let mut row = initial.cloned();
     let mut walk: Option<Walk> = None;
+    let poll = super::poll(POLL);
     let mut look = Instant::now() + crate::coordinator::beat();
     let mut check_recipient = true;
     loop {
@@ -129,8 +130,8 @@ pub fn answer(
         // Inspect the initial snapshot even with no budget left, so answers
         // already there are printed alongside a target that times out.
         std::thread::sleep(match deadline {
-            Some(d) => POLL.min(d.saturating_duration_since(Instant::now())),
-            None => POLL,
+            Some(d) => poll.min(d.saturating_duration_since(Instant::now())),
+            None => poll,
         });
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(Outcome::RanOut);

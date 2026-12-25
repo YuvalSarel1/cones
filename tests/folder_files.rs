@@ -175,27 +175,32 @@ fn files_never_wait() {
 fn result_says_how_to_wait() {
     let f = Folder::serving();
     let (_, n) = ready(&f, "say before");
-    append(&f, &n, "wait 2\nsay after\n");
+    append(&f, &n, "hold reply\nsay after\n");
     let wait = f.agents().canonicalize().unwrap().join("wait");
     let hint = format!(
         "working: to wait for the answer run: {} {n}\n",
         wait.display()
     );
-    wait_until("the hint in result", || {
+    wait_until("the hint and working status", || {
         f.read(&format!("{n}/result")).as_deref() == Some(hint.as_str())
+            && f.read(&format!("{n}/status"))
+                .is_some_and(|s| s.starts_with("working"))
     });
-    assert!(
-        f.read(&format!("{n}/status"))
-            .unwrap()
-            .starts_with("working")
-    );
-    // The hint works from any folder. Needs piece 5's `wait` script.
-    let out = Command::new(&wait)
+    // The hint works from any folder, while the answer is still pending.
+    let chosen = f.home().join("chosen");
+    let child = Command::new(&wait)
         .arg(&n)
         .current_dir("/")
         .env("HOME", f.home())
-        .output()
+        .env("CONES_TEST_WAITING", &chosen)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    wait_until("wait to choose the note", || chosen.exists());
+    f.release("reply");
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "after", "{}", stderr(&out));
 }
 
@@ -407,6 +412,7 @@ fn a_writer_who_holds_on() {
         got(&f, "say hold-meanwhile.")
     });
     write(&f, &mut held, "after a restart");
+    f.answered(&id, "hold-after a restart.");
     let out = f.cones(&["stop", &id]);
     assert!(out.status.success(), "{}", stderr(&out));
     let pid: i32 = n.parse().unwrap();
@@ -717,9 +723,8 @@ fn drafts() {
 fn a_finished_turn_keeps_claude_reachable() {
     let f = Folder::serving();
     let (id, n) = ready(&f, "say pong");
-    let done = f.claude().join(format!("jobs/{}/state.json", &id[..8]));
-    assert!(fs::read_to_string(done).unwrap().contains("\"done\""));
-    std::thread::sleep(Duration::from_secs(2));
+    f.answered(&id, "pong");
+    f.pass();
     assert!(
         f.read(&format!("{n}/status"))
             .unwrap()

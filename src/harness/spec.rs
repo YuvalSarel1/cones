@@ -286,54 +286,51 @@ impl Discovery {
     /// The same filter for a harness whose sessions come from a registry: its clients still
     /// say which home they run against, under the harness's own name.
     pub fn clients<'a>(&self, program: &str, ps: &'a str) -> Vec<crate::fleet::ProcessLine<'a>> {
-        crate::fleet::process_lines(ps)
-            .into_iter()
-            .filter(|line| {
-                if self.process_title.as_deref() == Some(line.command.trim()) {
-                    return true;
-                }
-                let mut words = line.command.split_whitespace();
-                let first = words.next().unwrap_or("");
-                let executable = Path::new(first)
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .unwrap_or("");
-                let native = |name: &str| name == program;
-                let alias = self.aliases.iter().any(|name| name == executable)
-                    && Path::new(first)
-                        .canonicalize()
-                        .ok()
-                        .and_then(|p| p.file_name().map(OsStr::to_owned))
-                        .is_some_and(|name| name == program);
-                // The `/usr/bin/python3` shim re-executes a framework build named `Python`.
-                let python = executable
-                    .to_ascii_lowercase()
-                    .strip_prefix("python")
-                    .is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
-                let matches = if native(executable) || alias {
-                    true
-                } else if matches!(executable, "node" | "bun") || python {
-                    words.next().is_some_and(|script| {
-                        Path::new(script)
-                            .file_name()
-                            .and_then(OsStr::to_str)
-                            .is_some_and(native)
-                            || self
-                                .entrypoints
-                                .iter()
-                                .any(|suffix| Path::new(script).ends_with(suffix))
-                    })
-                } else {
-                    false
-                };
-                matches
-                    && !words.next().is_some_and(|arg| {
-                        self.exclude_subcommands
+        crate::fleet::matching_processes(ps, |command| {
+            if self.process_title.as_deref() == Some(command.trim()) {
+                return true;
+            }
+            let mut words = command.split_whitespace();
+            let first = words.next().unwrap_or("");
+            let executable = Path::new(first)
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("");
+            let native = |name: &str| name == program;
+            let alias = self.aliases.iter().any(|name| name == executable)
+                && Path::new(first)
+                    .canonicalize()
+                    .ok()
+                    .and_then(|p| p.file_name().map(OsStr::to_owned))
+                    .is_some_and(|name| name == program);
+            // The `/usr/bin/python3` shim re-executes a framework build named `Python`.
+            let python = executable
+                .to_ascii_lowercase()
+                .strip_prefix("python")
+                .is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+            let matches = if native(executable) || alias {
+                true
+            } else if matches!(executable, "node" | "bun") || python {
+                words.next().is_some_and(|script| {
+                    Path::new(script)
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(native)
+                        || self
+                            .entrypoints
                             .iter()
-                            .any(|excluded| excluded == arg)
-                    })
-            })
-            .collect()
+                            .any(|suffix| Path::new(script).ends_with(suffix))
+                })
+            } else {
+                false
+            };
+            matches
+                && !words.next().is_some_and(|arg| {
+                    self.exclude_subcommands
+                        .iter()
+                        .any(|excluded| excluded == arg)
+                })
+        })
     }
 }
 

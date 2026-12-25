@@ -152,7 +152,7 @@ pub(super) fn wait(
                         .is_some_and(|f| f.unreachable && !remote::refused(&f.why)) =>
             {
                 let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-                std::thread::sleep(remote::REST.min(left.unwrap_or(Duration::MAX)));
+                std::thread::sleep(super::poll(remote::REST).min(left.unwrap_or(Duration::MAX)));
                 continue;
             }
             other => other?,
@@ -800,7 +800,7 @@ impl Watch {
             self.pending = None;
             match reply {
                 Ok((old, snapshot)) => {
-                    self.next = Instant::now() + remote::REST;
+                    self.next = Instant::now() + super::poll(remote::REST);
                     self.error = None;
                     self.failed = 0;
                     self.answered = Some(std::time::SystemTime::now());
@@ -828,7 +828,7 @@ impl Watch {
                         .chars()
                         .take(512)
                         .collect::<String>();
-                    self.next = Instant::now() + remote::rest(&why, self.failed);
+                    self.next = Instant::now() + super::poll(remote::rest(&why, self.failed));
                     self.failed += 1;
                     self.error = Some(why);
                 }

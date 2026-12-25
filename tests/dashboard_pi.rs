@@ -9,12 +9,9 @@
 //! same process, ctrl+\ for fullscreen and for the pane, a pi outliving the dashboard and
 //! keeping its draft, and ctrl+x twice stopping it until the process is gone.
 use crate::dashboard::*;
+use crate::wait_until;
 use serde_json::Value;
-use std::{
-    fs,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path, time::Duration};
 
 const LIST_FOOTER: &str = "enter return · ctrl+x stop · ? shortcuts";
 const PANE_FOOTER: &str = "tab back · ctrl+\\ full screen";
@@ -34,24 +31,6 @@ fn pi_dashboard(test: &str) -> Dashboard {
     d
 }
 
-fn json_files(dir: &Path) -> Vec<Value> {
-    let mut out: Vec<_> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .map(|p| serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap())
-        .collect();
-    out.sort_by_key(|v: &Value| v["pid"].as_u64().or(v["session"]["pid"].as_u64()));
-    out
-}
-
-/// The host records cones keeps for the processes it owns.
-fn hosted(d: &Dashboard) -> Vec<Value> {
-    json_files(&d.path("state/terminals"))
-}
-
 /// What each fixture pi that ever started recorded about itself.
 fn clients(d: &Dashboard) -> Vec<Value> {
     json_files(&d.home().join("pi-fixture"))
@@ -59,14 +38,6 @@ fn clients(d: &Dashboard) -> Vec<Value> {
 
 fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
-}
-
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// The selected row in the list: the one carrying the `▌` mark.
@@ -314,7 +285,7 @@ fn ctrl_backslash_switches_fullscreen_and_the_pane_and_left_or_tab_return_from_a
     for _ in 0.."draft".len() {
         d.press("backspace", b"\x7f");
     }
-    d.wait_for("the empty editor", |s| !s.contains("│  draft"));
+    d.wait_text(PANE_FOOTER);
     d.press("tab", b"\t");
     let screen = d.wait_text(LIST_FOOTER);
     d.capture("tab-returns");
@@ -478,17 +449,7 @@ fn a_scripted_launch_leaves_no_empty_folder() {
     d.capture("launched");
 
     // The owner starts a session of their own beside the last launch.
-    for _ in 0..12 {
-        if selected(&d.screen()).contains("test scripted-c") {
-            break;
-        }
-        d.press("down", b"\x1b[B");
-    }
-    assert!(
-        selected(&d.screen()).contains("test scripted-c"),
-        "{}",
-        d.screen()
-    );
+    d.select_down("test scripted-c");
     let prompt = "owner was here";
     d.typed(prompt);
     d.wait_text(&format!("π pi › {prompt}"));
@@ -618,17 +579,7 @@ fn a_launch_from_an_agent_is_listed_beneath_it() {
     assert_eq!(at(&other.display().to_string()), None, "{screen}");
     assert!(!screen.contains("no sessions here"), "{screen}");
     // An agent started from the launch's row starts in the folder it is listed under.
-    for _ in 0..4 {
-        if selected(&d.screen()).contains("write the docs") {
-            break;
-        }
-        d.press("down", b"\x1b[B");
-    }
-    assert!(
-        selected(&d.screen()).contains("write the docs"),
-        "{}",
-        d.screen()
-    );
+    d.select_down("write the docs");
     let prompt = "start beside the launcher";
     d.typed(prompt);
     d.wait_text(&format!("π pi › {prompt}"));
@@ -667,12 +618,7 @@ fn a_launch_from_an_agent_is_listed_beneath_it() {
     // that works there stays beneath its launcher.
     d.start();
     d.wait_for("the launch beneath its launcher", |s| s.contains(elsewhere));
-    for _ in 0..8 {
-        if selected(&d.screen()).contains("+ add folder") {
-            break;
-        }
-        d.press("down", b"\x1b[B");
-    }
+    d.select_down("+ add folder");
     d.typed(other.to_str().unwrap());
     d.press("enter", b"\r");
     let screen = d.wait_for("the opened folder's own row", |s| {

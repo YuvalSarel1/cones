@@ -5,7 +5,6 @@ use serde_json::json;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::Path,
     process::Stdio,
     time::{Duration, Instant, SystemTime},
 };
@@ -239,11 +238,7 @@ fn a_codex_draft_gets_a_number_and_retires_its_prompt() {
     enable(&f, "codex");
     let home = f.home().join(".codex");
     fs::create_dir(&home).unwrap();
-    std::os::unix::fs::symlink(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_harness.py"),
-        f.home().join(".local/bin/codex"),
-    )
-    .unwrap();
+    crate::install_fixture("fake_harness.py", f.home().join(".local/bin/codex"));
     f.start_serve();
     let draft = f.agents().join("review");
     fs::create_dir(&draft).unwrap();
@@ -723,8 +718,7 @@ fn resumed_claude_keeps_its_number_and_stops_the_job() {
     .unwrap();
     let bin = f.home().join(".local/bin/claude");
     fs::remove_file(&bin).unwrap();
-    fs::write(&bin, crate::stop::FAKE).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::install_fixture("fake_claude_stop.sh", bin);
     let stop = f.script("stop", &[resumed]);
     assert!(stop.status.success(), "{stop:?}");
     let n = std::process::id();
@@ -827,11 +821,7 @@ fn a_named_codex_start_is_listed_by_its_name_at_once() {
     let mut f = Folder::new();
     enable(&f, "codex");
     fs::create_dir(f.home().join(".codex")).unwrap();
-    std::os::unix::fs::symlink(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_harness.py"),
-        f.home().join(".local/bin/codex"),
-    )
-    .unwrap();
+    crate::install_fixture("fake_harness.py", f.home().join(".local/bin/codex"));
     f.start_serve();
     let dir = f.work.to_str().unwrap().to_owned();
     let args = [

@@ -3,12 +3,12 @@
 //! `tests/fixtures/fake_claude_fleet.py` (`$HOME/fake-peer`) on the launch path, and
 //! `cones folder serve` for the test's lifetime. Nothing outside the fixture is read or
 //! written: no real `~/.cones`, `~/.claude`, `~/agents` or LaunchAgent label.
+pub(crate) use crate::wait_until;
 use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    time::{Duration, Instant},
 };
 
 pub struct Folder {
@@ -39,9 +39,7 @@ impl Folder {
         for dir in ["state", "claude", "work", ".local/bin"] {
             fs::create_dir_all(path.join(dir)).unwrap();
         }
-        let fake =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_claude_fleet.py");
-        std::os::unix::fs::symlink(fake, path.join(".local/bin/claude")).unwrap();
+        crate::install_fixture("fake_claude_fleet.py", path.join(".local/bin/claude"));
         fs::write(path.join("fake-peer"), "").unwrap();
         // Claude alone is offered, so no other native home is scanned and the machine's own
         // sessions cannot reach these assertions.
@@ -150,8 +148,13 @@ impl Folder {
 
     /// `~/agents/SCRIPT ARGS`, as an agent or the user runs it: the script names cones itself.
     pub fn script(&self, script: &str, args: &[&str]) -> Output {
-        let mut command = Command::new(self.agents().join(script));
-        command.args(args).current_dir(&self.work);
+        // The install test exercises direct execution. Run the same files with their
+        // interpreter here so each fresh copy needs no executable startup scan.
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg(self.agents().join(script))
+            .args(args)
+            .current_dir(&self.work);
         self.environment(&mut command);
         command.output().unwrap()
     }
@@ -207,6 +210,17 @@ impl Folder {
                     .as_str()
                     .map(str::to_owned)
             })
+    }
+
+    /// The daemon writes the answer before marking the job done. A prior turn's
+    /// idle status alone doesn't mean this message has been processed.
+    pub fn answered(&self, id: &str, answer: &str) {
+        let job = self.claude().join(format!("jobs/{}/state.json", &id[..8]));
+        wait_until(&format!("the completed answer {answer:?}"), || {
+            self.last_answer(id).as_deref() == Some(answer)
+                && fs::read(&job)
+                    .is_ok_and(|b| serde_json::from_slice::<Value>(&b).unwrap()["state"] == "done")
+        });
     }
 
     /// The fake's `hold NAME` order has started its turn and is holding it.
@@ -274,19 +288,6 @@ pub fn stdout(out: &Output) -> String {
 
 pub fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_owned()
-}
-
-/// Poll every 25 ms until `ready`. The minute is a failure guard for a loaded machine: a
-/// passing test returns as soon as the event happens.
-pub fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < deadline {
-        if ready() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("{what} did not happen within 60s");
 }
 
 #[test]

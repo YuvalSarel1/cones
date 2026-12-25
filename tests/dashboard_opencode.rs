@@ -4,22 +4,13 @@
 //! `ctrl+q` drives the same controls as the CLI. The fixture's log is the artifact: notes,
 //! side-question calls, compaction and the interrupt before the host's stop. No model is called.
 use crate::dashboard::*;
+use crate::wait_until;
 use serde_json::Value;
 use std::{
     fs,
     process::Command,
     time::{Duration, Instant},
 };
-
-fn hosted(d: &Dashboard) -> Vec<Value> {
-    fs::read_dir(d.path("state/terminals"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .map(|e| serde_json::from_str(&fs::read_to_string(e.path()).unwrap()).unwrap())
-        .collect()
-}
 
 fn log(d: &Dashboard, pid: u32) -> Vec<Value> {
     fs::read_to_string(d.home().join(format!("reporter-fixture/{pid}.jsonl")))
@@ -96,27 +87,10 @@ fn launch(d: &mut Dashboard, mode: &str) -> u32 {
     }
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 fn select(d: &mut Dashboard, title: &str) {
     // The title is the reporter's, so the row has its native identity once it shows.
     d.wait_text(&format!("└─ {title}"));
-    for _ in 0..5 {
-        if d.screen()
-            .lines()
-            .any(|l| l.starts_with("▌ ") && l.contains(title))
-        {
-            return;
-        }
-        d.press("down", b"\x1b[B");
-    }
-    panic!("{title} was not selected:\n{}", d.screen());
+    d.select_down(title);
 }
 
 /// The selected OpenCode receives a note through `ctrl+q`, compacts through the same menu,

@@ -33,11 +33,7 @@ impl Fixture {
         for dir in ["state", ".claude", "work", ".local/bin"] {
             fs::create_dir_all(path.join(dir)).unwrap();
         }
-        std::os::unix::fs::symlink(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_grok.py"),
-            path.join(".local/bin/grok"),
-        )
-        .unwrap();
+        crate::install_fixture("fake_grok.py", path.join(".local/bin/grok"));
         let jobs = path.join("jobs.yaml");
         // Only grok is offered, so the machine's own clients of the others cannot reach these
         // assertions.
@@ -515,11 +511,7 @@ impl Fixture {
         let f = Self::new();
         let grok = f.root.path().join(".local/bin/grok");
         fs::remove_file(&grok).unwrap();
-        std::os::unix::fs::symlink(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_grok2.py"),
-            grok,
-        )
-        .unwrap();
+        crate::install_fixture("fake_grok2.py", grok);
         let prices = cones::cost::Catalog::parse(
             br#"{"xai":{"models":{"grok-4.7":{"cost":{"input":2,"output":6,"cache_read":0.5,
                 "tiers":[{"tier":{"type":"context","size":200000},

@@ -516,7 +516,7 @@ pub fn pass_table(ps: &str) -> Result<Rc<String>> {
 
 /// pid to argv from a table this pass already holds, so naming a client's home costs no
 /// second `ps`. An unreadable table leaves the map empty, which keeps every pid.
-fn pass_argv(ps: &str) -> HashMap<u32, (String, DateTime<Utc>)> {
+fn pass_argv<T>(ps: &str, read: impl Fn(String, DateTime<Utc>) -> T) -> HashMap<u32, T> {
     let Ok(table) = pass_table(ps) else {
         return HashMap::new();
     };
@@ -526,7 +526,7 @@ fn pass_argv(ps: &str) -> HashMap<u32, (String, DateTime<Utc>)> {
         .map(|line| {
             (
                 line.pid,
-                (line.command.trim_start().to_owned(), line.started),
+                read(line.command.trim_start().to_owned(), line.started),
             )
         })
         .collect()
@@ -564,6 +564,9 @@ pub fn own_home_processes(
     of: &Path,
     pids: &[u32],
 ) -> HashSet<u32> {
+    if pids.is_empty() {
+        return HashSet::new();
+    }
     let home = &crate::harness::spec(kind).home;
     let Ok(read) = claude_dir().map(|dir| home.all(&dir)) else {
         return pids.iter().copied().collect();
@@ -574,7 +577,7 @@ pub fn own_home_processes(
     // A home outside the set, which only a caller naming its own root passes, is read alone.
     let alone = !read.contains(of);
     // argv comes from the table this pass already read; only the environment needs its own.
-    let argv = pass_argv(ps);
+    let argv = pass_argv(ps, |cmd, start| (cmd, start));
     // A process keeps the environment it started with, so the home it names is read once per
     // process and command line. A re-exec keeps the pid and start but changes the command line.
     type Known =
@@ -644,8 +647,10 @@ pub fn detect_homes(ps: &str, kinds: &[crate::config::HarnessKind]) {
         .map(|&kind| crate::harness::spec(kind))
         .filter(|spec| spec.home.detects())
         .collect();
-    let (Some(user), false, Ok(table)) = (dirs::home_dir(), kinds.is_empty(), pass_table(ps))
-    else {
+    if kinds.is_empty() {
+        return;
+    }
+    let (Some(user), Ok(table)) = (dirs::home_dir(), pass_table(ps)) else {
         return;
     };
     let live: Vec<_> = kinds
@@ -653,29 +658,33 @@ pub fn detect_homes(ps: &str, kinds: &[crate::config::HarnessKind]) {
         .flat_map(|spec| {
             let program = spec.discovery.process.as_deref().unwrap_or(&spec.name);
             let clients = spec.discovery.clients(program, &table);
-            clients.into_iter().map(|p| (spec.kind, p.pid, p.started))
+            clients
+                .into_iter()
+                .map(|p| ((spec.kind, p.pid, p.started), p.command.trim_start()))
         })
         .collect();
+    let present = |key: &_| live.iter().any(|(id, _)| id == key);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(HashSet::new);
-    seen.retain(|key| !kinds.iter().any(|spec| spec.kind == key.0) || live.contains(key));
+    seen.retain(|key| !kinds.iter().any(|spec| spec.kind == key.0) || present(key));
     let mut unnamed = UNNAMED.lock().unwrap_or_else(|e| e.into_inner());
     let unnamed = unnamed.get_or_insert_with(HashSet::new);
-    unnamed.retain(|key| live.contains(key));
-    let new: Vec<_> = live.iter().filter(|key| !seen.contains(key)).collect();
+    unnamed.retain(present);
+    let new: Vec<_> = live.iter().filter(|(key, _)| !seen.contains(key)).collect();
+    if new.is_empty() && unnamed.is_empty() {
+        return;
+    }
     let list = new
         .iter()
-        .map(|key| key.1.to_string())
+        .map(|(key, _)| key.1.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let argv = pass_argv(ps);
     let with_environment = environments(ps, &list).unwrap_or_default();
     let fleet = std::env::var("CONES_TEST_FLEET").ok();
-    for key in new {
-        let env = argv.get(&key.1).and_then(|(argv, _)| {
-            let full = with_environment.get(&key.1)?;
-            environment(full, argv)
-        });
+    for (key, argv) in new {
+        let env = with_environment
+            .get(&key.1)
+            .and_then(|full| environment(full, argv));
         // A young process may still be the shim that hides its environment, and a pid that
         // changed between the reads says nothing: both are asked again. One hidden for good
         // names no home.
@@ -734,14 +743,18 @@ const ENVIRONMENT: &str = "eww";
 /// pid to command line and environment for the listed pids, or `None` when `ps` could not run.
 /// `ps` exits nonzero when a pid has gone; the others are still printed.
 fn environments(ps: &str, list: &str) -> Option<HashMap<u32, String>> {
+    commands(ps, list, ENVIRONMENT, crate::observe::op::PROCESS_ENV)
+}
+
+fn commands(ps: &str, list: &str, flags: &str, op: &'static str) -> Option<HashMap<u32, String>> {
     if list.is_empty() {
         return Some(HashMap::new());
     }
     let out = crate::observe::spawn(
-        crate::observe::op::PROCESS_ENV,
+        op,
         Command::new(ps)
             .env("LC_ALL", PS_LOCALE)
-            .args([ENVIRONMENT, "-p", list, "-o", "pid=,command="])
+            .args([flags, "-p", list, "-o", "pid=,command="])
             .stdin(Stdio::null()),
     )
     .ok()?;
@@ -806,6 +819,11 @@ fn probing(pid: u32) -> bool {
 }
 
 pub fn process_lines(ps: &str) -> Vec<ProcessLine<'_>> {
+    matching_processes(ps, |_| true)
+}
+
+/// Reject unrelated programs before parsing their timestamps for each harness.
+pub(crate) fn matching_processes(ps: &str, accepts: impl Fn(&str) -> bool) -> Vec<ProcessLine<'_>> {
     ps.lines()
         .filter_map(|line| {
             let mut rest = line;
@@ -814,16 +832,16 @@ pub fn process_lines(ps: &str) -> Vec<ProcessLine<'_>> {
                 rest = after;
                 Some(field)
             };
-            let pid = field()?.parse().ok().filter(|pid| !probing(*pid))?;
-            let (ppid, cpu, rss) = (field()?.parse().ok()?, field()?.parse().ok()?, field()?);
-            // ps prints resident size in kibibytes.
-            let rss = rss.parse::<u64>().ok()? * 1024;
+            let (pid, ppid, cpu, rss) = (field()?, field()?, field()?, field()?);
             let (start, command) = rest.trim_start().split_at_checked(24)?;
+            if !accepts(command) {
+                return None;
+            }
             Some(ProcessLine {
-                pid,
-                ppid,
-                cpu,
-                rss,
+                pid: pid.parse().ok().filter(|pid| !probing(*pid))?,
+                ppid: ppid.parse().ok()?,
+                cpu: cpu.parse().ok()?,
+                rss: rss.parse::<u64>().ok()? * 1024,
                 started: chrono::NaiveDateTime::parse_from_str(start, "%a %b %e %H:%M:%S %Y")
                     .ok()?
                     .and_utc(),
@@ -1920,6 +1938,10 @@ pub fn usage(pids: impl Iterator<Item = u32>) -> HashMap<u32, Usage> {
 /// Usage for the listed pids from the table this observation pass already read for discovery,
 /// so the cpu column costs no second listing of every process.
 pub fn pass_usage(pids: impl Iterator<Item = u32>) -> HashMap<u32, Usage> {
+    let mut pids = pids.peekable();
+    if pids.peek().is_none() {
+        return HashMap::new();
+    }
     pass_table("/bin/ps").map_or_else(|_| HashMap::new(), |table| usage_in(&table, pids))
 }
 
@@ -2024,13 +2046,19 @@ pub fn alive(pid: u32) -> bool {
 
 /// Every harness, for callers with no configuration to consult.
 pub fn all(claude: &Path) -> Result<Vec<Session>> {
-    all_observed(claude, &crate::config::Policy::default(), |_, _, _, _| {})
+    all_observed(
+        claude,
+        &crate::config::Policy::default(),
+        false,
+        |_, _, _, _| {},
+    )
 }
 
 /// A harness config does not offer is not scanned at all, so its native home is never read.
 pub(crate) fn all_observed(
     claude: &Path,
     offered: &crate::config::Policy,
+    measure: bool,
     mut observe: impl FnMut(&str, &Path, std::time::Duration, &Result<Vec<Session>>),
 ) -> Result<Vec<Session>> {
     // The shared fleet boundary is where an observation pass begins: what the adapters below
@@ -2038,20 +2066,19 @@ pub(crate) fn all_observed(
     crate::observe::reset();
     let mut out = Vec::new();
     let mut argv = None;
-    // Only the machine's own fleet looks for clients of other homes: a caller naming its own
-    // root reads that root.
+    let kinds: Vec<_> = crate::harness::known()
+        .iter()
+        .copied()
+        .filter(|&kind| offered.enabled_for(kind))
+        .collect();
+    // Only the machine's own fleet looks for clients of other homes.
     if claude_dir().is_ok_and(|own| own == claude) {
-        let offered: Vec<_> = crate::harness::known()
-            .iter()
-            .copied()
-            .filter(|&kind| offered.enabled_for(kind))
-            .collect();
-        detect_homes("/bin/ps", &offered);
+        detect_homes("/bin/ps", &kinds);
     }
-    for &kind in crate::harness::known() {
-        if !offered.enabled_for(kind) {
-            continue;
-        }
+    // A pinned registry already names every pid. Without CPU/RSS columns or
+    // process-based discovery there is no reason to list the whole machine.
+    let single = kinds.len() == 1 && !measure;
+    for kind in kinds {
         let spec = crate::harness::spec(kind);
         // Each home is its own pass over the harness. Saved daemon threads are supplied
         // separately by the dashboard.
@@ -2077,42 +2104,46 @@ pub(crate) fn all_observed(
             .launch
             .as_ref()
             .map_or(&[][..], |l| &l.skip_permissions[..]);
+        if single && spec.discovery.registry.is_some() && !spec.home.detects() {
+            let list = found
+                .iter()
+                .filter_map(|s| s.pid)
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            argv = Some(
+                commands("/bin/ps", &list, "-ww", crate::observe::op::PROCESS_TABLE)
+                    .unwrap_or_default(),
+            );
+        }
+        let codex = kind == crate::config::HarnessKind::Codex;
         for mut s in found {
-            if !spec.discovery.unsaved.is_empty()
-                && let Some(pid) = s.pid
-            {
-                let argv = argv.get_or_insert_with(|| pass_argv("/bin/ps"));
-                let unsaved = argv.get(&pid).is_some_and(|(command, _)| {
-                    spec.discovery
-                        .unsaved
-                        .iter()
-                        .any(|flag| launched_with(command, std::slice::from_ref(flag)))
-                });
-                if unsaved {
-                    continue;
-                }
+            let need_argv = !spec.discovery.unsaved.is_empty()
+                || (s.bypass.is_none() && !skip.is_empty())
+                || (codex && s.model.is_none());
+            let command = s.pid.filter(|_| need_argv).and_then(|pid| {
+                argv.get_or_insert_with(|| pass_argv("/bin/ps", |cmd, _| cmd))
+                    .get(&pid)
+            });
+            if command.is_some_and(|command| {
+                spec.discovery
+                    .unsaved
+                    .iter()
+                    .any(|flag| launched_with(command, std::slice::from_ref(flag)))
+            }) {
+                continue;
             }
             identify(&mut s);
             // A harness that reports no mode still shows the skip flag it was launched with.
             // Without the flag the mode is unknown, not prompting: its own config may skip them.
             if s.bypass.is_none()
                 && !skip.is_empty()
-                && let Some(pid) = s.pid
+                && command.is_some_and(|command| launched_with(command, skip))
             {
-                let argv = argv.get_or_insert_with(|| pass_argv("/bin/ps"));
-                s.bypass = argv
-                    .get(&pid)
-                    .is_some_and(|(command, _)| launched_with(command, skip))
-                    .then_some(true);
+                s.bypass = Some(true);
             }
-            if s.model.is_none()
-                && kind == crate::config::HarnessKind::Codex
-                && let Some(pid) = s.pid
-            {
-                let argv = argv.get_or_insert_with(|| pass_argv("/bin/ps"));
-                s.model = argv
-                    .get(&pid)
-                    .and_then(|(command, _)| crate::codex::launched_model(command));
+            if codex && s.model.is_none() {
+                s.model = command.and_then(|command| crate::codex::launched_model(command));
             }
             out.push(s);
         }
@@ -3508,7 +3539,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let pi = dir.path().join("pi");
-        fs::write(&pi, "#!/usr/bin/python3\nimport time\ntime.sleep(3)\n").unwrap();
+        let hold = dir.path().join("pi.wait");
+        fs::write(&hold, "").unwrap();
+        fs::write(
+            &pi,
+            "#!/usr/bin/python3\nimport os,time\nwhile os.path.exists(__file__+'.wait'): time.sleep(.01)\n",
+        )
+        .unwrap();
         fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
         let discovery = &crate::harness::spec(crate::config::HarnessKind::Pi).discovery;
         // Both run against the tempdir as HOME, so the machine's own fleet never lists them.
@@ -3547,9 +3584,9 @@ mod tests {
             "the probe cones started is not a session, while the same client started by \
              anyone else is"
         );
+        fs::remove_file(hold).unwrap();
         assert!(probe.join().unwrap().status.success());
-        session.kill().unwrap();
-        session.wait().unwrap();
+        assert!(session.wait().unwrap().success());
     }
 
     // The signal itself is covered end to end by the runner suite, which spawns a

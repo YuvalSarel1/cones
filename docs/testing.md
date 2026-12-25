@@ -18,12 +18,11 @@ the supervisor keeps the slot occupied while Cargo runs. The lock files under
 `check.lock` shared and test runs hold it exclusively, which is how older copies of
 the wrapper, which hold it exclusively for a whole gate, still queue with this one.
 
-`scripts/check ci` runs every test target the way CI's loaded runner does: three
-test threads, on the efficiency cores under background QoS. A quiet local gate
-hides timing assumptions that a GitHub macOS runner breaks; this mode exposes them
-before a push. Run the full loaded suite before release. During development,
-[select the affected modules](#checks-a-diff-reaches) for a timing change
-or to reproduce a failure seen only in CI. A test whose timing window a loaded machine can miss
+A release requires one full `scripts/check` on the final code. For changes to
+timing tests, also [run the affected modules](#checks-a-diff-reaches) together
+with `scripts/check ci`. It reproduces a loaded macOS runner with three test
+threads at background priority on the efficiency cores. Without filters it
+runs every test target. A test whose timing window a loaded machine can miss
 widens it for its own dashboard, as the split wheel report tests do with
 `CONES_TEST_SPLIT_MS`; one that measures cost asserts a median or a count, never
 a mean. Anything else waits for the event it tests, a published file, a receipt, a
@@ -40,8 +39,11 @@ applications are outside them. There is no FIFO ordering guarantee or hard machi
 CPU limit.
 
 Inside a build, `CARGO_BUILD_JOBS` defaults to the number of efficiency cores
-(`hw.perflevel1.logicalcpu`, at least `2`); `RUST_TEST_THREADS` defaults to the number of performance cores (`hw.perflevel0.logicalcpu`), between `2` and `6`.
-Explicit values take precedence except for the three test threads in `ci`.
+(`hw.perflevel1.logicalcpu`, at least `2`). On Macs with at least four performance
+cores, `RUST_TEST_THREADS` defaults to two threads per performance core, capped
+at 16, to overlap the time tests spend waiting on subprocesses. Other machines use
+the detected core count, between 2 and 6. Explicit values take precedence except
+for the three test threads in `ci`.
 
 A linked worktree with no `target/`
 of its own, such as a fresh detached worktree cut to gate a commit, takes one of two
@@ -57,10 +59,12 @@ the workspace's own path packages fresh by mtime, the gate first runs
 `cargo clean -p cones -p vt100` whenever the slot last built another checkout.
 A set `CARGO_TARGET_DIR` or an existing `target/` opts out.
 
-A full gate that passes on a committed tree records the tree and the `rustc`
-version under `~/.cones/passed`. Running the full gate again on the same tree, say
-after a fast-forward or in another worktree, prints where it passed and returns at
-once. `CONES_CHECK_FORCE=1` runs it anyway.
+The full gate (including a full `changed` run) and unfiltered `ci` record separate
+passes under `~/.cones/passed`. Each keys on the working files, including nonignored
+untracked files, and the Rust compiler. Committing the same files or bumping only
+the matching cones patch version in both Cargo files preserves both passes.
+Dependency changes invalidate them. A full pass also covers `changed`. Focused tests always run.
+Use `CONES_CHECK_FORCE=1` to rerun after an environment change.
 `CONES_CHECK_STATE_DIR` overrides
 the lock directory for isolated fixtures. Fixtures that invoke `scripts/check`
 must use a temporary directory to avoid waiting on their outer gate.
@@ -85,12 +89,13 @@ expected to be excluded, so unrelated live clients cannot change their counts.
 
 ## Checks a diff reaches
 
-`scripts/check changed` runs formatting, the reporter contract and clippy, then the
-integration modules the branch's diff against `main` reaches, untracked files included: a
-changed `tests/<module>.rs`, the modules that name it as `crate::<module>::` or
-`super::<module>::`, the modules that name a changed fixture file, and `check_script::` for
-anything under `scripts/`. Any other change, a change to `tests/integration.rs`,
-`tests/dashboard.rs` or `tests/cost.rs`, or a fixture no module names runs the full suite.
+`scripts/check changed` runs formatting, the reporter contract and Clippy, then the
+integration modules the branch's diff against `main` reaches, including untracked files.
+It starts with changed test modules and modules that name a changed fixture file.
+It follows references through `crate::<module>::` and `super::<module>::`.
+Changes under `scripts/` select `check_script::`. Deleted files, unknown fixtures,
+changes reaching `tests/integration.rs`, `tests/dashboard.rs` or `tests/cost.rs`,
+and other unrecognized changes run the full suite.
 `CONES_CHECK_BASE` names another base branch. The edges are text matches, so a module reached
 some other way waits for the full gate before the merge.
 
@@ -123,7 +128,9 @@ with endpoint scanning its first run of each new binary waits several seconds, s
 saves both.
 
 Integration fixtures set `CONES_TEST_FAST`, which shortens the runner's roster waits and the
-coordinator's watch beat. It changes how long cones waits, never what it decides.
+coordinator's watch beat. Debug builds also poll the folder service every 100 ms
+and transcripts every 40 ms with this flag. Command deadlines stay unchanged.
+Checks omit debug symbols by default. Set `CARGO_PROFILE_DEV_DEBUG=2` to restore them.
 
 The coordinator is part of the binary, so its checks are Cargo's. `cones coordinator`
 covers the claim, the wake gate, mail and delivery; the skill that reads them ships as

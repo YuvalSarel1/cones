@@ -1,174 +1,563 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Shared check slots across checkouts, using the kernel lock available on macOS.
 
-usage() {
-    echo 'Usage: scripts/check [all|changed|fmt|clippy|reporting|stress|install|ci|test [cargo test arguments...]]'
-    echo 'Defaults to fmt, reporting, clippy, and all test targets. Full logs remain in TMPDIR.'
-    echo 'changed runs fmt, clippy and the test modules a diff against main touches, or the full gate.'
-    echo 'ci runs test targets as slowly as a GitHub macOS runner, to catch timing flakes.'
-    echo 'install builds HEAD in a detached worktree and installs it under ~/.local.'
-}
+Compiling and running tests take different leases. Two builds may run at once.
+A test run is exclusive, because wall-clock tests flake
+under load. `check.lock` is the lock every older wrapper takes exclusively for its
+whole gate, so builds hold it shared and test runs hold it exclusively.
+"""
+from contextlib import ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import signal
+import subprocess
+import sys
+import tempfile
+import time
 
-mode=${1:-all}
-if (( $# )); then shift; fi
-case "$mode" in
-    -h|--help) usage; exit 0 ;;
-    all|changed|fmt|clippy|reporting|stress|install)
-        if (( $# )); then usage >&2; exit 2; fi
-        ;;
-    test|ci) ;;
-    *) usage >&2; exit 2 ;;
-esac
+BUILD_SLOTS = 2
+GATE_SLOTS = 2
+TASKPOLICY = "/usr/sbin/taskpolicy"
+# Background QoS on macOS; Linux has none, and a lower CPU priority stands in for it.
+BACKGROUND = [TASKPOLICY, "-b"] if os.path.exists(TASKPOLICY) else ["nice", "-n", "10"]
+PRIO_DARWIN_PROCESS = 4
 
-# The parent supervises this entire gate. A nested fixture invocation has a
-# different parent and must use its own (temporary) queue, not bypass it.
-if [[ ${CONES_CHECK_PARENT:-} != "$PPID" ]]; then
-    exec python3 "$(dirname -- "${BASH_SOURCE[0]}")/check_queue.py" \
-        "${BASH_SOURCE[0]}" "$mode" "$@"
-fi
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-queue=$PWD/scripts/check_queue.py
-log_dir=${CONES_CHECK_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/cones-check.XXXXXX")}
-export CARGO_TERM_COLOR=never
-printf 'Logs: %s\n' "$log_dir"
-exec 3>&1 # where a lease reports its wait
-export CONES_CHECK_CONSOLE_FD=3
+def signal_group(pid, signum):
+    try:
+        os.killpg(pid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can return EPERM for a group with no remaining live members.
+        groups = subprocess.check_output(
+            ["/bin/ps", "-axo", "pgid=,stat="], text=True
+        )
+        if any(
+            len(fields) == 2 and fields[0] == str(pid) and not fields[1].startswith("Z")
+            for fields in (line.split() for line in groups.splitlines())
+        ):
+            raise
 
-# run_check NAME LEASE COMMAND...: LEASE is none, build (two at once) or test
-# (exclusive). Formatting and the reporter contract need no slot.
-run_check() {
-    local name=$1 kind=$2
-    shift 2
-    local log="$log_dir/$name.log"
-    if [[ $name == test || $name == stress || $name == build ]]; then
-        # Fixtures control native homes and dashboard color even in agent shells.
-        # The build drops them too, so the test run reuses what it compiled.
-        set -- env -u NO_COLOR -u CODEX_HOME -u CLAUDE_CONFIG_DIR -u PI_CODING_AGENT_DIR \
-            -u OPENCODE_DB -u OPENCODE_TUI_CONFIG -u XDG_DATA_HOME -u GROK_HOME "$@"
-    fi
-    if [[ $kind != none ]]; then
-        set -- python3 "$queue" lease "$kind" "$name" "$@"
-    fi
-    local started=$SECONDS
-    if "$@" >"$log" 2>&1; then
-        printf '%s: ok (%ss)\n' "$name" "$((SECONDS - started))"
-        if [[ $name == test || $name == stress ]]; then
-            awk '
-                /^[[:space:]]*Running / {
-                    suite = $0
-                    sub(/^[[:space:]]*Running /, "", suite)
-                    sub(/ \(.*/, "", suite)
-                }
-                /^test result:/ { print "  " suite ": " $0 }
-            ' "$log"
-        fi
-    else
-        local status=$?
-        printf '%s: FAILED (exit %s, %ss)\n' "$name" "$status" "$((SECONDS - started))" >&2
-        printf 'Last 80 lines, capped at 12000 bytes:\n' >&2
-        tail -n 80 "$log" | tail -c 12000 >&2
-        printf '\nFull log: %s\n' "$log" >&2
-        exit "$status"
-    fi
-}
 
-# Compile under a build lease, then run what it built under the exclusive one.
-run_tests() {
-    local selection=() argument
-    for argument in "$@"; do
-        if [[ $argument == -- ]]; then break; fi
-        selection+=("$argument")
-    done
-    run_check build build cargo test --no-run ${selection[@]+"${selection[@]}"}
-    run_check test test cargo test "$@"
-}
+def state_dir():
+    root = Path(os.environ.get("CONES_CHECK_STATE_DIR", Path.home() / ".cones"))
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return root
 
-case "$mode" in
-    all)
-        run_check fmt none cargo fmt --check
-        run_check reporting none node --test tests/reporting.mjs
-        run_check clippy build cargo clippy --all-targets -- -D warnings
-        run_tests --all-targets
-        ;;
-    changed)
-        # Integration modules a diff reaches: a module's own file, the modules that name it,
-        # and those that name a changed fixture. Anything else, or a fixture nothing names,
-        # runs the full gate.
-        # ponytail: edges are text matches; a module reached another way waits for the full gate.
-        base=$(git merge-base HEAD "${CONES_CHECK_BASE:-main}")
-        full= filters=()
-        module() { local m=${1##*/}; m=${m%.rs}; [[ $m == core ]] && m=core_cli; echo "$m"; }
-        while IFS= read -r file; do
-            case $file in
-                tests/integration.rs|tests/dashboard.rs|tests/cost.rs|tests/fixtures/*/*) full=1 ;;
-                tests/reporting.mjs) ;;
-                tests/fixtures/*)
-                    users=$(grep -lF -- "${file##*/}" tests/*.rs || true)
-                    if [[ -z $users ]]; then full=1; fi
-                    for user in $users; do filters+=("$(module "$user")::"); done
-                    ;;
-                tests/*.rs)
-                    m=$(module "$file")
-                    filters+=("$m::")
-                    for user in $(grep -lE -- "(crate|super)::$m::" tests/*.rs || true); do
-                        filters+=("$(module "$user")::")
-                    done
-                    ;;
-                scripts/*) filters+=(check_script::) ;;
-                *) full=1 ;;
-            esac
-        done < <({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
-        run_check fmt none cargo fmt --check
-        run_check reporting none node --test tests/reporting.mjs
-        run_check clippy build cargo clippy --all-targets -- -D warnings
-        if [[ -n $full ]]; then
-            printf 'changed: full gate\n'
-            run_tests --all-targets
-        elif (( ${#filters[@]} )); then
-            # shellcheck disable=SC2207 # module names have no spaces
-            filters=($(printf '%s\n' "${filters[@]}" | sort -u))
-            printf 'changed: %s\n' "${filters[*]}"
-            run_tests --test integration -- "${filters[@]}"
-        else
-            printf 'changed: no Cargo tests reached\n'
-        fi
-        ;;
-    ci)
-        # Three test threads on the efficiency cores, as on the runner's three vCPUs.
-        export CONES_CHECK_CI=1
-        if (( $# == 0 )); then set -- --all-targets; fi
-        run_tests "$@"
-        ;;
-    fmt) run_check fmt none cargo fmt --check ;;
-    clippy) run_check clippy build cargo clippy --all-targets -- -D warnings ;;
-    reporting) run_check reporting none node --test tests/reporting.mjs ;;
-    stress)
-        export CONES_STRESS_OUTPUT="$log_dir/resources.json"
-        export CONES_STRESS_OBSERVATION_OUTPUT="$log_dir/observation.json"
-        run_check build build cargo test --no-run --lib
-        run_check stress test cargo test --lib tui::stress:: \
-            -- --ignored --nocapture --test-threads=1
-        printf 'Resources: %s\n' "$CONES_STRESS_OUTPUT"
-        printf 'Observation: %s\n' "$CONES_STRESS_OBSERVATION_OUTPUT"
-        ;;
-    install)
-        # One worktree path, reused: the install target dir keys its cache on it,
-        # so only what HEAD changed is rebuilt.
-        state=${CONES_CHECK_STATE_DIR:-$HOME/.cones}
-        worktree=$state/install-worktree
-        git worktree remove --force "$worktree" >/dev/null 2>&1 || true
-        rm -rf -- "$worktree"
-        git worktree add --detach "$worktree" HEAD >/dev/null
-        trap 'git worktree remove --force "$worktree" >/dev/null 2>&1 || true' EXIT
-        run_check install build cargo install --locked --path "$worktree" --force \
-            --root "${CONES_INSTALL_ROOT:-$HOME/.local}" \
-            --target-dir "$state/install-target"
-        printf 'Installed %s to %s/bin\n' "$(git rev-parse --short HEAD)" \
-            "${CONES_INSTALL_ROOT:-$HOME/.local}"
-        ;;
-    test)
-        if (( $# == 0 )); then set -- --all-targets; fi
-        run_tests "$@"
-        ;;
-esac
+
+def open_lock(path):
+    # Never unlink these inodes: waiters must all lock the same file.
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+
+
+def holder(paths):
+    """The live PID and checkout recorded in the first of these lock files."""
+    for path in paths:
+        try:
+            recorded = json.loads(path.read_text())
+            if recorded["pid"] == os.getpid():
+                continue
+            os.kill(recorded["pid"], 0)
+            return f"PID {recorded['pid']} in {recorded['checkout']}"
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return "another check"
+
+
+def record(fd, checkout=None):
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    os.write(fd, json.dumps({"pid": os.getpid(), "checkout": checkout or os.getcwd()}).encode())
+
+
+def console(message):
+    print(f"check: {message}", flush=True)
+
+
+class Waiter:
+    """Prints who a lease is waiting for, once per holder."""
+
+    def __init__(self):
+        self.waiting_for = None
+
+    def wait(self, description):
+        if description != self.waiting_for:
+            console(f"waiting for {description}")
+            self.waiting_for = description
+        time.sleep(0.1)
+
+
+def take(fd, mode, waiter, paths):
+    while True:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            waiter.wait(holder(paths))
+
+
+def cores(level):
+    try:
+        count = int(subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", f"hw.perflevel{level}.logicalcpu"],
+            text=True, stderr=subprocess.DEVNULL,
+        ))
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        count = os.cpu_count() or 2
+    return max(2, count)
+
+
+def lease(locks, kind, stage, command, env):
+    """Keep locks in the worker until the stage returns, even if its supervisor dies."""
+    def acquire(path):
+        fd = open_lock(path)
+        locks.callback(os.close, fd)
+        return fd
+
+    root = state_dir()
+    requested = time.monotonic()
+    waiter = Waiter()
+    lock_path = root / "check.lock"
+    slot_paths = [root / f"build.{n}.lock" for n in range(BUILD_SLOTS)]
+    turnstile = acquire(root / "turnstile.lock")
+    lock = acquire(lock_path)
+    building = kind == "build"
+    if building:
+        slots = [acquire(path) for path in slot_paths]
+        slot = None
+        while slot is None:
+            for fd in slots:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    slot = fd
+                    break
+                except BlockingIOError:
+                    pass
+            else:
+                waiter.wait(holder(slot_paths))
+        record(slot)
+    # A waiting test run holds the turnstile, so builds cannot starve it.
+    holders = [lock_path, *slot_paths]
+    take(turnstile, fcntl.LOCK_EX, waiter, holders)
+    take(lock, fcntl.LOCK_SH if building else fcntl.LOCK_EX, waiter,
+         [lock_path] if building else holders)
+    fcntl.flock(turnstile, fcntl.LOCK_UN)
+    if building:
+        background = sys.platform != "darwin" or stage not in ("clippy", "build")
+    else:
+        record(lock)
+        background = env.get("CONES_CHECK_CI")
+    if background:
+        command = [*BACKGROUND, *command]
+    elif sys.platform == "darwin":
+        os.setpriority(PRIO_DARWIN_PROCESS, 0, 0)
+    waited = time.monotonic() - requested
+    if waiter.waiting_for is not None:
+        console(f"acquired {kind} slot (PID {os.getpid()})")
+    with (Path(env["CONES_CHECK_LOG_DIR"]) / "leases.jsonl").open("a") as log:
+        log.write(json.dumps({"stage": stage, "kind": kind, "wait_s": waited,
+                              "build_jobs": env.get("CARGO_BUILD_JOBS")}) + "\n")
+    return command
+
+
+def leases(log_dir):
+    try:
+        lines = (log_dir / "leases.jsonl").read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    return [json.loads(line) for line in lines]
+
+
+def git(checkout, *arguments):
+    return subprocess.run(["git", *arguments], cwd=checkout, capture_output=True,
+                          text=True, check=True).stdout
+
+
+def committed(checkout):
+    """Whether the checkout is exactly its HEAD, with nothing untracked."""
+    try:
+        return not git(checkout, "status", "--porcelain", "--untracked-files=all")
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
+
+def gate_checkout(checkout, mode, env):
+    """A warm place to build a worktree that has no target dir of its own.
+
+    A fresh worktree would otherwise compile every dependency. A slot is a
+    worktree under the state dir with its own target dir, held for the whole gate.
+    A committed checkout is gated there at its HEAD: the path never changes, and
+    Git rewrites only the files that differ, so Cargo's mtime freshness stays
+    right and rustc's incremental cache survives. A checkout with uncommitted work
+    builds in place with the slot's target dir; since the workspace's own path
+    packages are judged fresh by mtime, another checkout's artifacts for them
+    could pass for this one's, so they are cleaned whenever the slot changes
+    checkout. Returns the lock descriptor, which the gate and everything it runs
+    inherit, the checkout to run the gate in, and the time spent waiting.
+    """
+    if (mode not in ("all", "changed", "clippy", "test", "ci", "stress") or "CARGO_TARGET_DIR" in env
+            or not (checkout / ".git").is_file() or (checkout / "target").exists()):
+        return None, checkout, 0.0
+    root = state_dir()
+    paths = [root / f"gate.{n}.lock" for n in range(GATE_SLOTS)]
+    fds = [open_lock(path) for path in paths]
+
+    def last_checkout(n):
+        try:
+            return json.loads(paths[n].read_text())["checkout"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    here = committed(checkout)
+    # A slot keeps its incremental build for whoever built there last; an unused
+    # one evicts nobody.
+    ours = lambda n: str(root / f"gate-worktree.{n}") if here else str(checkout)
+    order = sorted(range(GATE_SLOTS), key=lambda n: {ours(n): 0, None: 1}.get(
+        last_checkout(n), 2))
+    requested = time.monotonic()
+    waiter = Waiter()
+    while True:
+        for n in order:
+            try:
+                fcntl.flock(fds[n], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            for other in fds:
+                if other != fds[n]:
+                    os.close(other)
+            target = root / f"gate-target.{n}"
+            build = checkout
+            if here:
+                slot = root / f"gate-worktree.{n}"
+                try:
+                    head = git(checkout, "rev-parse", "HEAD").strip()
+                    if slot.exists():
+                        git(slot, "checkout", "--quiet", "--detach", "--force", head)
+                        git(slot, "clean", "-qfdx")
+                    else:
+                        git(checkout, "worktree", "add", "--quiet", "--detach", str(slot), head)
+                    build = slot
+                except (OSError, subprocess.CalledProcessError) as error:
+                    console(f"gating in place: {slot} cannot take HEAD ({error})")
+            # ponytail: the path packages by name; a new path dependency joins this list.
+            if last_checkout(n) != str(build) and target.exists():
+                subprocess.run(["cargo", "clean", "--quiet", "-p", "cones", "-p", "vt100",
+                                "--target-dir", str(target)], cwd=build, env=env, check=True)
+            record(fds[n], str(build))
+            env["CARGO_TARGET_DIR"] = str(target)
+            if build == checkout:
+                console(f"building in {target}")
+            else:
+                console(f"gating {head[:7]} in {build}")
+            return fds[n], build, time.monotonic() - requested
+        waiter.wait(holder(paths))
+
+
+def passed_stamp(checkout, gate):
+    """Hash working files so a pre-commit pass survives staging and committing."""
+    try:
+        key = hashlib.sha256(gate.encode())
+        key.update(subprocess.check_output(["rustc", "-vV"], cwd=checkout, stderr=subprocess.DEVNULL))
+        # A release changes the package version in both files. Keep every
+        # dependency version and reject a mismatched pair for reuse.
+        files = set(git(checkout, "ls-files", "-co", "--exclude-standard", "-z").split("\0"))
+        manifests = {"Cargo.lock", "Cargo.toml"}
+        version = None
+        for name in sorted(files - {""}):
+            path = checkout / name
+            if path.is_symlink() or path.is_dir():
+                return None
+            if path.is_file():
+                key.update(os.fsencode(name) + b"\0" + bytes([path.stat().st_mode & 0o111]))
+                data = path.read_bytes()
+                if name in manifests and manifests <= files:
+                    package = b"[[package]]" if name == "Cargo.lock" else b"[package]"
+                    prefix = package + b'\nname = "cones"\nversion = "'
+                    number = rb"(0|[1-9]\d*)"
+                    pattern = rb"(?m)^" + re.escape(prefix) + rb"\.".join([number] * 3) + b'"$'
+                    match = re.search(pattern, data)
+                    if not match or (version and version != match.groups()):
+                        return None
+                    version = match.groups()
+                    data = data[:match.start(3)] + b"PATCH" + data[match.end(3):]
+                key.update(hashlib.sha256(data).digest())
+        root = state_dir() / "passed"
+        root.mkdir(exist_ok=True)
+        return root / key.hexdigest()
+    except (OSError, UnicodeError, subprocess.CalledProcessError):
+        return None
+
+
+def changes():
+    """Test modules a diff reaches. Unknown inputs require every target."""
+    base = git(".", "merge-base", "HEAD", os.environ.get("CONES_CHECK_BASE", "main")).strip()
+    files = git(".", "diff", "--name-only", "--no-renames", "-z", base)
+    files += git(".", "ls-files", "-z", "--others", "--exclude-standard")
+    sources = {p: p.read_text() for p in Path("tests").glob("*.rs")}
+    filters = set()
+
+    def module(path):
+        return "core_cli" if path.stem == "core" else path.stem
+
+    pending = {Path(f) for f in files.split("\0") if f and f != "tests/reporting.mjs"}
+    while pending:
+        path = pending.pop()
+        if not path.is_file():
+            return None
+        if path.parts[0] == "scripts":
+            filters.add("check_script::")
+        elif path.parent == Path("tests/fixtures"):
+            users = [p for p, src in sources.items() if path.name in src]
+            if not users:
+                return None
+            pending.update(users)
+        elif path in sources and path.stem not in ("integration", "dashboard", "cost"):
+            name = module(path)
+            if name + "::" in filters:
+                continue
+            filters.add(name + "::")
+            for p, src in sources.items():
+                if f"crate::{name}::" in src or f"super::{name}::" in src:
+                    pending.add(p)
+        else:
+            return None
+    return sorted(filters)
+
+
+def install(run):
+    # A fixed path lets Cargo reuse the previous installation's dependency build.
+    root = Path(os.environ.get("CONES_INSTALL_ROOT", Path.home() / ".local"))
+    worktree = state_dir() / "install-worktree"
+    remove = ["git", "worktree", "remove", "--force", str(worktree)]
+    if worktree.exists():
+        subprocess.run(remove, check=True)
+    git(".", "worktree", "add", "--detach", str(worktree), "HEAD")
+    try:
+        run("install", "cargo", "install", "--locked", "--path", worktree, "--force",
+            "--root", root, "--target-dir", state_dir() / "install-target")
+        print(f"Installed {git(worktree, 'rev-parse', '--short', 'HEAD').strip()} to {root}/bin")
+    finally:
+        subprocess.run(remove, check=True)
+
+
+def execute(mode, args, logs):
+    """One worker holds each lease until the command exits. Cargo inherits no locks."""
+    os.environ["CARGO_TERM_COLOR"] = "never"
+    os.environ.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    if mode not in ("fmt", "reporting"):
+        os.environ.setdefault("CARGO_BUILD_JOBS", str(cores(1)))
+    if mode == "ci":
+        os.environ["CONES_CHECK_CI"] = "1"
+    cancelled = 0
+
+    def cancel(signum, _frame):
+        nonlocal cancelled
+        cancelled = signum
+
+    def run(stage, *command):
+        env = os.environ.copy()
+        if stage in ("build", "test", "stress"):
+            for key in ("NO_COLOR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR",
+                        "OPENCODE_DB", "OPENCODE_TUI_CONFIG", "XDG_DATA_HOME", "GROK_HOME"):
+                env.pop(key, None)
+        log = logs / f"{stage}.log"
+        started = time.monotonic()
+        with ExitStack() as locks, log.open("wb") as output:
+            if stage not in ("fmt", "reporting"):
+                kind = "test" if stage in ("test", "stress") else "build"
+                command = lease(locks, kind, stage, command, env)
+            # Hold the lease while Cargo shuts down on a group signal.
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(signum, cancel)
+            if cancelled:
+                sys.exit(128 + cancelled)
+            status = subprocess.call(command, env=env, stdout=output, stderr=subprocess.STDOUT)
+            if cancelled:
+                sys.exit(128 + cancelled)
+        elapsed = time.monotonic() - started
+        if status:
+            status = status if status > 0 else 128 - status
+            print(f"{stage}: FAILED (exit {status}, {elapsed:.0f}s)\n"
+                  "Last 80 lines, capped at 12000 bytes:", file=sys.stderr)
+            with log.open("rb") as f:
+                f.seek(max(0, log.stat().st_size - 12000))
+                sys.stderr.buffer.write(b"".join(f.readlines()[-80:]))
+            print(f"\nFull log: {log}", file=sys.stderr)
+            sys.exit(status)
+        print(f"{stage}: ok ({elapsed:.0f}s)", flush=True)
+        if stage in ("test", "stress"):
+            suite = ""
+            with log.open(errors="replace") as lines:
+                for line in lines:
+                    if line.lstrip().startswith("Running "):
+                        suite = line.split("Running ", 1)[1].partition(" (")[0].rstrip()
+                    if line.startswith("test result:"):
+                        print(f"  {suite}: {line}", end="")
+
+    for stage, command in (
+        ("fmt", ["cargo", "fmt", "--check"]),
+        ("reporting", ["node", "--test", "tests/reporting.mjs"]),
+        ("clippy", ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]),
+    ):
+        if mode in ("all", "changed", stage):
+            run(stage, *command)
+            if mode == stage:
+                return
+    if mode == "install":
+        return install(run)
+    if mode == "changed":
+        filters = changes()
+        if filters == []:
+            print("changed: no Cargo tests reached")
+            return
+        if filters:
+            print("changed:", *filters)
+            args = ["--test", "integration", "--", *filters]
+        else:
+            print("changed: full gate")
+            (logs / "full").touch()
+    if mode == "stress":
+        os.environ["CONES_STRESS_OUTPUT"] = str(logs / "resources.json")
+        os.environ["CONES_STRESS_OBSERVATION_OUTPUT"] = str(logs / "observation.json")
+        run("build", "cargo", "test", "--no-run", "--lib")
+        run("stress", "cargo", "test", "--lib", "tui::stress::", "--",
+            "--ignored", "--nocapture", "--test-threads=1")
+        print(f"Resources: {logs}/resources.json\nObservation: {logs}/observation.json")
+        return
+    args = args or ["--all-targets"]
+    selection = args[:args.index("--")] if "--" in args else args
+    run("build", "cargo", "test", "--no-run", *selection)
+    run("test", "cargo", "test", *args)
+
+
+USAGE = """Usage: scripts/check [all|changed|fmt|clippy|reporting|stress|install|ci|test [cargo test arguments...]]
+Default: fmt, reporting, clippy, and all test targets. Full logs remain in TMPDIR.
+changed checks the modules a diff against main reaches, or runs the full gate.
+ci reproduces a loaded runner with three background test threads.
+install builds HEAD in a detached worktree and installs it under ~/.local."""
+
+
+def main():
+    mode, *args = sys.argv[1:] or ["all"]
+    if mode in ("-h", "--help"):
+        print(USAGE)
+        return 0
+    if mode not in ("test", "ci") and (args or mode not in (
+            "all", "changed", "clippy", "reporting", "fmt", "install", "stress")):
+        print(USAGE, file=sys.stderr)
+        return 2
+    checkout = Path(__file__).resolve().parent.parent
+    if os.environ.pop("CONES_CHECK_PARENT", "") == str(os.getppid()):
+        return execute(mode, args, Path(os.environ["CONES_CHECK_LOG_DIR"]))
+    started = time.monotonic()
+    cancelled = 0
+
+    def cancel(signum, _frame):
+        nonlocal cancelled
+        cancelled = signum
+
+    stamp = None
+    gate = "loaded" if mode == "ci" else "full"
+    if not args and mode in ("all", "changed", "ci") and not os.environ.get("CONES_CHECK_FORCE"):
+        stamp = passed_stamp(checkout, gate)
+        if stamp and stamp.exists():
+            print(f"check: this tree passed the {gate} gate in {stamp.read_text().strip()}; "
+                  "CONES_CHECK_FORCE=1 runs it again", flush=True)
+            return 0
+    env = os.environ.copy()
+    env["CONES_CHECK_PARENT"] = str(os.getpid())
+    if mode == "ci":
+        # Set this in the supervisor so usage.json reports what the tests use.
+        env["RUST_TEST_THREADS"] = "3"
+    else:
+        # Most E2Es wait on other processes. Larger Macs can overlap those waits.
+        cpus = cores(0)
+        threads = min(16, cpus * 2) if sys.platform == "darwin" and cpus >= 4 else min(6, cpus)
+        env.setdefault("RUST_TEST_THREADS", str(threads))
+    log_dir = Path(tempfile.mkdtemp(prefix="cones-check.", dir=env.get("TMPDIR")))
+    print(f"Logs: {log_dir}", flush=True)
+    env["CONES_CHECK_LOG_DIR"] = str(log_dir)
+    slot, build, waited = gate_checkout(checkout, mode, env)
+    if slot is not None:
+        with open(log_dir / "leases.jsonl", "a") as leases_file:
+            leases_file.write(json.dumps({"stage": "gate target", "kind": "gate",
+                                          "wait_s": waited, "build_jobs": None}) + "\n")
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, cancel)
+    env["PWD"] = str(build)
+    child = subprocess.Popen(
+        [sys.executable, "-S", str(build / "scripts/check"), mode, *args],
+        env=env, cwd=build,
+        start_new_session=True,
+        pass_fds=() if slot is None else (slot,),
+    )
+    # A soak is asked for explicitly and runs as long as it was asked to, with the
+    # five-minute cap left in place for the ordinary stress gate around it. Time
+    # spent waiting for a lease does not count against it.
+    stress_cap = 300 + 2 * float(env.get("CONES_STRESS_SECONDS", 0))
+    stress = mode == "stress"
+    try:
+        while child.poll() is None and not cancelled:
+            if stress and time.monotonic() - started >= stress_cap + sum(
+                entry["wait_s"] for entry in leases(log_dir)
+            ):
+                print(
+                    f"check: stress exceeded {stress_cap:.0f}s; stopping its process group",
+                    flush=True,
+                )
+                cancelled = signal.SIGTERM
+                break
+            time.sleep(0.02)
+        # Only a tree that stayed as it was keys its pass.
+        full = mode != "changed" or (log_dir / "full").exists()
+        if (full and not cancelled and child.returncode == 0 and stamp
+                and stamp == passed_stamp(checkout, gate)):
+            stamp.write_text(f"{checkout}\n")
+        if cancelled:
+            # Interrupt the entire owned gate, not just its shell, and escalate
+            # for children ignoring TERM.
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                signal_group(child.pid, sig)
+                if sig == signal.SIGTERM:
+                    time.sleep(0.2)
+            child.wait()
+            return 128 + cancelled
+        return child.returncode if child.returncode >= 0 else 128 - child.returncode
+    finally:
+        if child.poll() is None:
+            signal_group(child.pid, signal.SIGKILL)
+            child.wait()
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        stages = leases(log_dir)
+        queue_wait = sum(entry["wait_s"] for entry in stages)
+        metrics = {
+            "checkout": str(checkout),
+            "mode": mode,
+            "queue_wait_s": queue_wait,
+            "elapsed_s": time.monotonic() - started - queue_wait,
+            "child_cpu_s": usage.ru_utime + usage.ru_stime,
+            "max_child_rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+            "build_jobs": next(
+                (entry["build_jobs"] for entry in stages if entry["kind"] == "build"),
+                env.get("CARGO_BUILD_JOBS"),
+            ),
+            "test_threads": env["RUST_TEST_THREADS"],
+            "child_exit": child.returncode,
+            "leases": stages,
+            "scope": "waited child resource usage; maximum child RSS is not total tree RSS",
+        }
+        (log_dir / "usage.json").write_text(json.dumps(metrics, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"check: {error}", file=sys.stderr)
+        sys.exit(1)

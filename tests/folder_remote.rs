@@ -18,11 +18,7 @@ fn pair() -> (Folder, Folder) {
             here.home().join(".local/bin/cones"),
         )
         .unwrap();
-        symlink(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ssh.py"),
-            here.home().join(".local/bin/ssh"),
-        )
-        .unwrap();
+        crate::install_fixture("fake_ssh.py", here.home().join(".local/bin/ssh"));
         symlink(here.claude(), here.home().join(".claude")).unwrap();
         mode(here, "ok");
         configure(here, true);

@@ -49,9 +49,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join(".local/bin");
         fs::create_dir_all(&bin).unwrap();
-        let fake = bin.join("claude");
-        fs::write(&fake, include_bytes!("fixtures/fake_claude.py")).unwrap();
-        fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::install_fixture("fake_claude.py", bin.join("claude"));
         let state = dir.path().join("state");
         fs::create_dir_all(&state).unwrap();
         let jobs = dir.path().join("jobs.yaml");
@@ -337,7 +335,7 @@ fn a_session_removed_outside_the_run_ends_it_stopped() {
 }
 #[test]
 fn timeout_kills_descendants_that_ignore_sigterm() {
-    let f = Fixture::new("hang", 0.1);
+    let f = Fixture::new("hang", 0.05);
     assert_eq!(f.output().status.code(), Some(124));
     let r = f.ledger().runs().unwrap().remove(0);
     assert_eq!(r.terminal.unwrap().status, Status::Timeout);

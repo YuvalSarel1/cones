@@ -10,7 +10,7 @@
 //! twice on a running job stopping its run as `stopped` and closing the run's row; and a
 //! running job's row on the session list showing its session's cpu and activity chart.
 //!
-//! The harness is `fake_claude.py`, copied as a real executable into the fixture's
+//! The harness is `fake_claude.py`, linked into the fixture's
 //! `~/.local/bin`, and its `--model` picks the outcome. No model is called.
 //!
 //! Saving and deleting a job also installs schedules through `cones __install`, and that
@@ -23,7 +23,7 @@
 //! and stopped there; whether the scheduler loads a job is not exercised.
 use crate::dashboard::*;
 use serde_json::Value;
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::fs;
 
 const UP: &[u8] = b"\x1b[A";
 const DOWN: &[u8] = b"\x1b[B";
@@ -64,9 +64,7 @@ fn fixture(test: &str, jobs: &str) -> Dashboard {
         "a file, so no systemd unit can be installed\n",
     )
     .unwrap();
-    let claude = d.home().join(".local/bin/claude");
-    fs::write(&claude, include_bytes!("fixtures/fake_claude.py")).unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    d.install("claude", "fake_claude.py");
     let file = fs::read_to_string(d.path("jobs.yaml")).unwrap();
     let list = if jobs.is_empty() {
         "jobs: []\n".to_owned()

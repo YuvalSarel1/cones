@@ -1206,15 +1206,7 @@ fn worktree(test: &str) -> Worktree {
 
 /// Type `path` into `+ add folder` and press Enter.
 fn add_folder(d: &mut Dashboard, path: &str) {
-    for _ in 0..12 {
-        if selected(&d.screen()).contains("+ add folder") {
-            break;
-        }
-        d.press("down", DOWN);
-    }
-    d.wait_for("+ add folder selected", |s| {
-        selected(s).contains("+ add folder")
-    });
+    d.select_down("+ add folder");
     d.typed(path);
     d.press("enter", b"\r");
 }
@@ -1578,19 +1570,13 @@ fn a_session_resumed_from_history_in_a_worktree_opens_no_folder() {
 
     d.press("ctrl+h", b"\x08");
     d.wait_text("Old tree work");
-    for _ in 0..12 {
-        if selected(&d.screen()).contains("Old tree work") {
-            break;
-        }
-        d.press("down", DOWN);
-    }
-    d.wait_for("the history row selected", |s| {
-        selected(s).contains("Old tree work")
-    });
+    d.select_down("Old tree work");
     d.press("enter", b"\r");
     let old_heading = format!("⑂ {}", leaf(Path::new(&cwd)));
     let screen = d.wait_for("the resumed row in the live list", |s| {
-        s.contains("fixture attached to") && s.contains("Old tree work")
+        s.contains("fixture attached to")
+            && s.contains("Old tree work")
+            && heading(s, &old_heading).is_some()
     });
     d.capture("resumed");
     assert!(
@@ -1665,15 +1651,7 @@ fn every_claude_start_follows_the_skip_permissions_setting() {
 
         d.press("ctrl+h", b"\x08");
         d.wait_text("Old tree work");
-        for _ in 0..12 {
-            if selected(&d.screen()).contains("Old tree work") {
-                break;
-            }
-            d.press("down", DOWN);
-        }
-        d.wait_for("the history row selected", |s| {
-            selected(s).contains("Old tree work")
-        });
+        d.select_down("Old tree work");
         d.press("enter", b"\r");
         let resume = started(&d, "the resume", &|c| {
             c.iter().any(|a| a == "--resume") && !c.iter().any(|a| a == "--fork-session")
@@ -1687,15 +1665,7 @@ fn every_claude_start_follows_the_skip_permissions_setting() {
         d.wait_for("the resumed copy listed", |s| {
             s.matches("Fixture title for the launch").count() >= 3
         });
-        for _ in 0..12 {
-            if selected(&d.screen()).contains("Old tree work") {
-                break;
-            }
-            d.press("down", DOWN);
-        }
-        d.wait_for("the old conversation selected", |s| {
-            selected(s).contains("Old tree work")
-        });
+        d.select_down("Old tree work");
         d.press("ctrl+y", CTRL_Y);
         d.wait_text("fork to");
         d.press("enter", b"\r");

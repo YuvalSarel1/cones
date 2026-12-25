@@ -501,18 +501,20 @@ impl Index {
                     )?;
                 }
                 tx.commit()?;
-                self.claim = None;
             }
             Ok(Err(error)) => {
                 worker.busy = false;
                 self.failure = Some(error);
-                self.claim = None;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.failure = Some("embedding worker exited".into());
-                self.claim = None;
             }
-            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+        }
+        // A concurrent fork can hold another descriptor until exec. Release the batch
+        // now so the next reader can claim it immediately after the commit.
+        if let Some(file) = self.claim.take() {
+            fs2::FileExt::unlock(&file)?;
         }
         Ok(())
     }

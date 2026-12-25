@@ -161,9 +161,9 @@ class PeerSession:
         signal.signal(signal.SIGTERM, lambda *_: self.leave(0))
         with open(HOME / "fixture-daemons", "a") as daemons:
             daemons.write(f"{os.getpid()}\n")
-        # The daemon writes the job record about half a second before the registry entry.
+        # The job record appears before the registry entry, as in the daemon.
         self.job("working", "active")
-        time.sleep(0.3)
+        time.sleep(0.03)
         self.status("busy" if prompt else "idle")
 
     def leave(self, code):
@@ -350,6 +350,9 @@ def peer(args):
         for r in peer_records():
             if r["sessionId"].startswith(args[1]) or r.get("jobId") == args[1]:
                 os.kill(r["pid"], signal.SIGTERM)
+                # A caller can reuse the name once this process has left the roster.
+                record = CLAUDE / "sessions" / f"{r['pid']}.json"
+                gate(lambda: not record.exists())
                 return print("stopped")
         sys.exit("no such session")
     if args[:1] == ["attach"] and len(args) == 2:
@@ -537,11 +540,13 @@ entry = json.dumps(entry)
 delay_file = HOME / "registry-delay"
 if delay_file.exists() and os.fork() == 0:
     os.setsid()
+    # Record ownership before closing the launcher's output pipes. Once those
+    # reach EOF the caller can already be tearing down its fixture.
+    with open(HOME / "fixture-daemons", "a") as daemons:
+        daemons.write(f"{os.getpid()}\n")
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(null, fd)
-    with open(HOME / "fixture-daemons", "a") as daemons:
-        daemons.write(f"{os.getpid()}\n")
     # Holds back for the delay, or until the test is gone.
     ends = time.monotonic() + float(delay_file.read_text())
     while time.monotonic() < ends:

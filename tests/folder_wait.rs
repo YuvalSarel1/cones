@@ -459,10 +459,7 @@ fn an_unread_note_never_returns_another_turn() {
     let id = f.launch("say ready");
     let n = number(&f, &id);
     assert_eq!(tell(&f, &n, "say first"), "first");
-    wait_until("idle", || {
-        f.read(&format!("{n}/status"))
-            .is_some_and(|s| s.starts_with("idle"))
-    });
+    f.answered(&id, "first");
     f.stop_serve();
     signal(&n, libc::SIGSTOP);
     send(&f, &n, "say second");
@@ -480,8 +477,7 @@ fn an_unread_note_never_returns_another_turn() {
         .unwrap();
         writeln!(log, "{}", serde_json::json!({"type":"assistant","message":{"content":"another answer","stop_reason":"end_turn"}})).unwrap();
     }
-    let mut child = waiting(&f, &["-t", "8", &n]);
-    std::thread::sleep(Duration::from_millis(500));
+    let mut child = waiting_chosen(&f, &["-t", "8", &n], 1);
     assert!(
         child.try_wait().unwrap().is_none(),
         "matched a terminal or foreign turn"

@@ -303,7 +303,7 @@ pub(super) fn take_local_and_remote(
             }
             continue;
         }
-        let quiet = w.grew.elapsed() > Duration::from_secs(2);
+        let quiet = w.grew.elapsed() > super::poll(Duration::from_secs(2));
         if !(w.closed || quiet || w.first.elapsed() > Duration::from_secs(10)) {
             held.insert(n.owner);
             continue;

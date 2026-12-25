@@ -7,11 +7,8 @@
 //! empty line, Tab and Left staying native with a drafted one, ctrl+z returning either way, Enter re-entering the same
 //! process with its draft, and ctrl+x twice stopping it until the process is gone.
 use crate::dashboard::*;
-use serde_json::Value;
-use std::{
-    fs,
-    time::{Duration, Instant},
-};
+use crate::wait_until;
+use std::time::Duration;
 
 const LIST_FOOTER: &str = "enter return · ctrl+x stop · ? shortcuts";
 const PANE_FOOTER: &str = "← back · ctrl+\\ full screen";
@@ -21,31 +18,12 @@ fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// The list line for the grok session titled `title` in `state`.
 fn row<'a>(screen: &'a str, title: &str, state: &str) -> Option<&'a str> {
     screen.lines().find(|l| {
         let words: Vec<&str> = l.split_whitespace().collect();
         words.contains(&"⊘") && words.contains(&state) && l.contains(title)
     })
-}
-
-fn hosted(d: &Dashboard) -> Vec<Value> {
-    fs::read_dir(d.path("state/terminals"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .map(|p| serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap())
-        .collect()
 }
 
 #[test]

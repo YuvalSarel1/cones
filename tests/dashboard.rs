@@ -6,6 +6,7 @@
 //! `$CARGO_TARGET_TMPDIR/e2e/<test>/`: the numbered screens it asserted on, the keys it
 //! pressed, and the files cones wrote, with the fixture root shown as `$ROOT` so a rerun
 //! produces the same artifact. Flow tests live in `dashboard_*.rs` beside this file.
+use serde_json::Value;
 use std::{
     fmt::Write as _,
     fs,
@@ -19,6 +20,24 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+pub fn json_files(dir: &Path) -> Vec<Value> {
+    let mut out: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .map(|p| serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap())
+        .collect();
+    out.sort_by_key(|v: &Value| v["pid"].as_u64().or(v["session"]["pid"].as_u64()));
+    out
+}
+
+/// The host records cones keeps for the processes it owns.
+pub fn hosted(d: &Dashboard) -> Vec<Value> {
+    json_files(&d.path("state/terminals"))
+}
 
 fn open_folders(root: &Path, dirs: &[PathBuf]) {
     fs::write(
@@ -135,10 +154,7 @@ impl Dashboard {
 
     /// Put `fixture` (a file under tests/fixtures) on the launch path as `name`.
     pub fn install(&self, name: &str, fixture: &str) {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(fixture);
-        std::os::unix::fs::symlink(target, self.path("home/.local/bin").join(name)).unwrap();
+        crate::install_fixture(fixture, self.path("home/.local/bin").join(name));
     }
 
     fn env(&self) -> Vec<(&'static str, PathBuf)> {
@@ -229,11 +245,9 @@ impl Dashboard {
         let mut reader = master.try_clone().unwrap();
         let screen = self.screen.clone();
         let output = self.output.clone();
-        // Ghostty answers the graphics query; the fixture does when it stands in for Ghostty.
-        let mut answers = self
-            .env
-            .contains(&("TERM_PROGRAM", "ghostty"))
-            .then(|| master.try_clone().unwrap());
+        let ghostty = self.env.contains(&("TERM_PROGRAM", "ghostty"));
+        let start = output.lock().unwrap().len();
+        let mut answered = false;
         std::thread::spawn(move || {
             let mut buf = [0; 65536];
             while let Ok(n) = reader.read(&mut buf) {
@@ -241,12 +255,19 @@ impl Dashboard {
                     break;
                 }
                 screen.lock().unwrap().process(&buf[..n]);
-                output.lock().unwrap().extend_from_slice(&buf[..n]);
-                if buf[..n].windows(6).any(|w| w == b"\x1b_Gi=3")
-                    && let Some(mut master) = answers.take()
-                {
-                    use std::io::Write;
-                    master.write_all(b"\x1b_Gi=31;OK\x1b\\").unwrap();
+                let mut output = output.lock().unwrap();
+                output.extend_from_slice(&buf[..n]);
+                // Answer once, after the last probe, even if the PTY split the query.
+                let query = b"\x1b]11;?\x1b\\";
+                let probe = &output[start..];
+                if !answered && probe.windows(query.len()).any(|w| w == query) {
+                    answered = true;
+                    if ghostty && probe.windows(6).any(|w| w == b"\x1b_Gi=3") {
+                        reader.write_all(b"\x1b_Gi=31;OK\x1b\\").unwrap();
+                    }
+                    reader
+                        .write_all(b"\x1b]10;rgb:e4e4/e4e4/e4e4\x07\x1b]11;rgb:1414/1414/1414\x07")
+                        .unwrap();
                 }
             }
         });
@@ -336,7 +357,7 @@ impl Dashboard {
     }
 
     /// Wait until `ready` holds on a settled screen, failing with the last screen. Settled
-    /// means unchanged for 100ms: one action can draw several frames (a notice, then the
+    /// means unchanged across two reads: one action can draw several frames (a notice, then the
     /// reloaded table), and callers assert on more than what they waited for. A working row's
     /// spinner steps every 160ms, so its glyphs do not count as a change; otherwise a loaded
     /// machine can miss every still moment before a 2s ctrl+x mark expires.
@@ -346,15 +367,15 @@ impl Dashboard {
         let mut last = String::new();
         loop {
             let screen = self.screen();
-            if ready(&screen) && still(&screen) == last {
-                return screen;
-            }
             if ready(&screen) {
-                last = still(&screen);
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+                let frame = still(&screen);
+                if frame == last {
+                    return screen;
+                }
+                last = frame;
+            } else {
+                last.clear();
             }
-            last.clear();
             if Instant::now() > deadline {
                 panic!("timed out waiting for {what}; screen:\n{screen}");
             }
@@ -365,6 +386,35 @@ impl Dashboard {
     /// Wait until the screen shows `text`.
     pub fn wait_text(&self, text: &str) -> String {
         self.wait_for(&format!("{text:?}"), |s| s.contains(text))
+    }
+
+    pub fn select_down(&mut self, title: &str) {
+        self.navigate("down", b"\x1b[B", title, |s| {
+            s.lines()
+                .find(|l| l.contains("▌ "))
+                .is_some_and(|l| l.contains(title))
+        });
+    }
+
+    pub fn up_to(&mut self, hint: &str) {
+        self.navigate("up", b"\x1b[A", hint, |s| s.contains(hint));
+    }
+
+    /// Send one arrow at a time so a delayed frame cannot make us overshoot.
+    fn navigate(&mut self, key: &str, bytes: &[u8], what: &str, ready: impl Fn(&str) -> bool) {
+        let at = |s: &str| s.lines().position(|l| l.contains("▌ "));
+        let mut screen = self.screen();
+        for _ in 0..ROWS {
+            if ready(&screen) {
+                return;
+            }
+            let before = at(&screen);
+            self.burst(key, bytes);
+            screen = self.wait_for(what, |s| {
+                ready(s) || at(s).is_some_and(|row| Some(row) != before)
+            });
+        }
+        panic!("no row {what}:\n{screen}");
     }
 
     /// Wait until any file at `rel` satisfies `ready`, then return its contents.
@@ -387,12 +437,9 @@ impl Dashboard {
 
     /// Send raw bytes, recorded by `label` in the artifact's key log.
     pub fn press(&mut self, label: &str, bytes: &[u8]) {
-        let _ = writeln!(self.keys, "{label}");
-        let master = self.master.as_mut().expect("dashboard started");
-        master.write_all(bytes).unwrap();
-        master.flush().unwrap();
+        self.burst(label, bytes);
         // One crossterm event per write; a burst can be read as a paste.
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(15));
     }
 
     /// Send raw bytes with no pause after, so the next write can land within one read window.
@@ -411,9 +458,9 @@ impl Dashboard {
             master
                 .write_all(c.encode_utf8(&mut buf).as_bytes())
                 .unwrap();
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(2));
         }
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(15));
     }
 
     /// Save the screen as the next numbered artifact and return it.
@@ -450,7 +497,7 @@ impl Dashboard {
     /// Ctrl+C twice, then wait for exit.
     pub fn quit(&mut self) {
         self.press("ctrl+c", b"\x03");
-        self.press("ctrl+c", b"\x03");
+        self.burst("ctrl+c", b"\x03");
         self.wait_exit();
     }
 

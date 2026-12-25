@@ -30,11 +30,7 @@ impl Fixture {
         for dir in ["state", "claude", "work", ".local/bin", ".pi/agent"] {
             fs::create_dir_all(path.join(dir)).unwrap();
         }
-        std::os::unix::fs::symlink(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_terminal.py"),
-            path.join(".local/bin/gemini"),
-        )
-        .unwrap();
+        crate::install_fixture("fake_terminal.py", path.join(".local/bin/gemini"));
         let jobs = path.join("jobs.yaml");
         // Only the harness under test is offered, so the machine's own clients of the others
         // cannot reach these assertions.

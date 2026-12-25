@@ -4,12 +4,12 @@
 //! under a disposable HOME. As pi or OpenCode it runs the reporter cones ships, so a note has to
 //! travel the real path: the host record, the reporter's inbox, the native extension call. The
 //! artifact is the fixture's own log of the user messages that call submitted.
+use crate::wait_until;
 use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::{Duration, Instant},
 };
 
 struct Fixture {
@@ -36,10 +36,9 @@ impl Fixture {
         ] {
             fs::create_dir_all(path.join(dir)).unwrap();
         }
-        let client =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_reporter_client.mjs");
+        let bin = path.join(".local/bin");
         for name in ["pi", "opencode", "gemini"] {
-            std::os::unix::fs::symlink(&client, path.join(".local/bin").join(name)).unwrap();
+            crate::install_fixture("fake_reporter_client.mjs", bin.join(name));
         }
         let jobs = path.join("jobs.yaml");
         // Only the harnesses under test are offered, so the machine's own clients of the
@@ -171,18 +170,6 @@ fn fixture_log(home: &Path, pid: u32) -> PathBuf {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_owned()
-}
-
-/// A failure guard for a loaded machine: a passing test returns at the event.
-fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < deadline {
-        if ready() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("{what} did not happen within 60s");
 }
 
 /// A note to a pi or OpenCode client cones launched reaches it as one user message through the

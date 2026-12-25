@@ -11,42 +11,6 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-/// Answers `stop` the way the installed CLI does — idempotently — and records the id and native
-/// home it was given. Every other subcommand fails, so a stop that reached for `rm` cannot pass
-/// quietly; an `allow-rm` marker in the home lets `cones rm` reach it. A `refuse` marker in the
-/// home turns the next stop into a native failure.
-pub(crate) const FAKE: &str = r#"#!/bin/sh
-if [ "$1" = stop ] && [ "$2" = --help ]; then
-    echo "Usage: claude stop <id>"
-    exit 0
-fi
-# The default home is the one `claude rm` gets with no override, as the installed CLI reads it.
-if [ "$1" = rm ] && [ -e "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/allow-rm" ]; then
-    home=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
-    printf '%s\n' "$* $home" >> "$home/calls.log"
-    echo "removed $2"
-    exit 0
-fi
-if [ "$1" = attach ]; then
-    exec /usr/bin/python3 -u "$(dirname "$0")/fake-attach.py" "$2"
-fi
-if [ "$1" = stop ]; then
-    home=${CLAUDE_CONFIG_DIR:?a stop must name the native home of its session}
-else
-    home=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
-fi
-printf '%s\n' "$* $home" >> "$home/calls.log"
-if [ "$1" != stop ]; then
-    echo "cones asked for claude $1, which is not a stop" >&2
-    exit 3
-fi
-if [ -e "$home/refuse" ]; then
-    echo "background session $2 could not be stopped" >&2
-    exit 1
-fi
-echo "stopped $2"
-"#;
-
 /// `claude attach`: an empty editor that echoes what is typed and logs each submitted line to
 /// `typed.log` in the native home. `/rename NAME` appends the two records Claude Code's own
 /// command writes, `custom-title` and then `agent-name`. `/compact` appends the
@@ -84,28 +48,6 @@ while True:
     text = b""
 "#;
 
-/// `codex app-server daemon start` reporting the fixture home's control socket.
-const CODEX: &str = r#"#!/bin/sh
-if [ "$1" = "--help" ]; then
-    echo "fork  fork a previous session"
-    exit 0
-fi
-if [ "$1 $2" = "queue --help" ]; then
-    echo "--thread --message"
-    exit 0
-fi
-if [ "$3 $4 $6" = "queue --thread --message" ]; then
-    echo "$7" >> "$CODEX_HOME/app-server-control/queued"
-    exit 0
-fi
-if [ "$1 $2 $3" = "app-server daemon start" ]; then
-    echo "{\"socketPath\":\"$CODEX_HOME/app-server-control/app-server-control.sock\"}"
-    exit 0
-fi
-echo "cones asked for codex $*" >&2
-exit 3
-"#;
-
 struct Fixture {
     root: tempfile::TempDir,
 }
@@ -118,12 +60,20 @@ impl Fixture {
             .unwrap();
         let bin = root.path().join(".local/bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::write(bin.join("claude"), FAKE).unwrap();
-        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::install_fixture("fake_claude_stop.sh", bin.join("claude"));
         fs::write(bin.join("fake-attach.py"), ATTACH).unwrap();
         fs::create_dir_all(root.path().join(".claude/sessions")).unwrap();
         fs::create_dir_all(root.path().join("state")).unwrap();
         Self { root }
+    }
+
+    fn with_codex() -> Self {
+        let f = Self::new();
+        crate::install_fixture(
+            "fake_codex_control.sh",
+            f.root.path().join(".local/bin/codex"),
+        );
+        f
     }
 
     fn home(&self) -> PathBuf {
@@ -199,12 +149,7 @@ impl Fixture {
     fn pi(&self) -> PathBuf {
         fs::create_dir_all(self.root.path().join(".pi/agent")).unwrap();
         let program = self.root.path().join(".local/bin/pi");
-        fs::write(
-            &program,
-            "#!/usr/bin/python3\nimport time\ntime.sleep(3600)\n",
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::install_fixture("idle_client.py", &program);
         program
     }
 
@@ -1009,10 +954,7 @@ fn a_note_queued_behind_an_interrupted_codex_turn_runs_after_the_stop() {
 /// send fails rather than reporting it delivered.
 #[test]
 fn a_note_sent_after_a_codex_stop_starts_a_turn_or_the_send_fails() {
-    let f = Fixture::new();
-    let bin = f.root.path().join(".local/bin/codex");
-    fs::write(&bin, CODEX).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let f = Fixture::with_codex();
     let id = "019a12fc-17d9-7af2-bc5a-92de2ec06072";
     codex_thread(&f, id);
     let calls = codex_daemon(&f, &[id]);
@@ -1050,10 +992,7 @@ fn a_note_sent_after_a_codex_stop_starts_a_turn_or_the_send_fails() {
     );
 
     let other = "019a12fc-17d9-7af2-bc5a-92de2ec06073";
-    let f = Fixture::new();
-    let bin = f.root.path().join(".local/bin/codex");
-    fs::write(&bin, CODEX).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let f = Fixture::with_codex();
     codex_thread(&f, other);
     let calls = codex_daemon(&f, &[]);
     let out = f.cones(&["send", other, "run the tests again"]);
@@ -1072,10 +1011,7 @@ fn a_note_sent_after_a_codex_stop_starts_a_turn_or_the_send_fails() {
 /// sender is told it waits.
 #[test]
 fn a_note_to_a_busy_codex_thread_lands_in_its_running_turn() {
-    let f = Fixture::new();
-    let bin = f.root.path().join(".local/bin/codex");
-    fs::write(&bin, CODEX).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let f = Fixture::with_codex();
     let id = "019a12fc-17d9-7af2-bc5a-92de2ec06074";
     codex_thread(&f, id);
     let calls = codex_daemon(&f, &[id]);
@@ -1105,10 +1041,7 @@ fn a_note_to_a_busy_codex_thread_lands_in_its_running_turn() {
     );
     assert!(!control.join("queued").exists());
 
-    let f = Fixture::new();
-    let bin = f.root.path().join(".local/bin/codex");
-    fs::write(&bin, CODEX).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let f = Fixture::with_codex();
     codex_thread(&f, id);
     let calls = codex_daemon(&f, &[id]);
     let control = f.root.path().join(".codex/app-server-control");
@@ -1893,10 +1826,7 @@ fn a_manual_title_on_a_running_interactive_claude_session_survives_its_next_turn
 /// reaches nothing.
 #[test]
 fn rename_names_a_codex_thread_through_its_daemon() {
-    let f = Fixture::new();
-    let bin = f.root.path().join(".local/bin/codex");
-    fs::write(&bin, CODEX).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let f = Fixture::with_codex();
     let id = "019a12fc-17d9-7af2-bc5a-92de2ec0606f";
     codex_thread(&f, id);
     let calls = codex_daemon(&f, &[]);
@@ -2005,10 +1935,7 @@ fn compact_refuses_a_claude_session_in_its_own_terminal() {
 /// parent is recorded and the fork is saved, so its row outlives the daemon's hold on it.
 #[test]
 fn fork_asks_the_codex_daemon_for_a_thread_and_records_its_parent() {
-    let f = Fixture::new();
-    let bin = f.root.path().join(".local/bin/codex");
-    fs::write(&bin, CODEX).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let f = Fixture::with_codex();
     let id = "019a12fc-17d9-7af2-bc5a-92de2ec06073";
     codex_thread(&f, id);
     let calls = codex_daemon(&f, &[]);
@@ -2052,10 +1979,7 @@ fn fork_asks_the_codex_daemon_for_a_thread_and_records_its_parent() {
 
 #[test]
 fn compact_compacts_a_codex_thread_through_its_daemon() {
-    let f = Fixture::new();
-    let bin = f.root.path().join(".local/bin/codex");
-    fs::write(&bin, CODEX).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let f = Fixture::with_codex();
     let id = "019a12fc-17d9-7af2-bc5a-92de2ec06072";
     codex_thread(&f, id);
     let calls = codex_daemon(&f, &[]);
