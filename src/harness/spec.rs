@@ -706,6 +706,10 @@ pub struct Launch {
     /// harness has none, and then no `*_skip_permissions` key exists for it.
     #[serde(default)]
     pub skip_permissions: Vec<String>,
+    /// Native arguments that make a session draw images, passed when the terminal around
+    /// cones shows them.
+    #[serde(default)]
+    pub images: Vec<String>,
     /// Env variable that sends this harness to Amazon Bedrock, when it has one.
     /// AWS_PROFILE and AWS_REGION are not declared here: every harness resolves
     /// AWS the same way, so cones passes them to all of them.
@@ -1240,6 +1244,13 @@ impl HarnessSpec {
                         .iter()
                         .all(|a| !a.contains(['{', '\0']) && !a.contains(char::is_whitespace)),
                 "invalid skip_permissions arguments"
+            );
+            ensure!(
+                launch
+                    .images
+                    .iter()
+                    .all(|a| a.starts_with('-') && !a.contains('\0')),
+                "invalid images arguments"
             );
             ensure!(
                 !launch.stdin_prompt || launch.handler == LaunchHandler::Terminal,

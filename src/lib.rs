@@ -8,6 +8,7 @@ pub mod copy;
 pub mod cost;
 pub mod fleet;
 pub mod folder;
+mod graphics;
 pub mod grok;
 pub mod harness;
 pub mod history;

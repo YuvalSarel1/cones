@@ -453,7 +453,14 @@ click; a pane's child gets `FORCE_HYPERLINK=1` unless set, since it cannot see t
 `file://` link when it names an existing file or folder, read from the session's folder or a
 shell's current one; the `:line` suffix is shown inside the link but not passed on. While
 cones reads the mouse, Ghostty takes a link click only with shift added, as cmd+shift+click,
-or after `alt+m`. Cones also names the selected row's folder to the terminal as its working
+or after `alt+m`. Images a client draws with the kitty graphics protocol's virtual
+placements, as Claude Code does, show in the pane when cones runs in Ghostty or kitty outside
+tmux; elsewhere their cells are blank. Claude Code draws none in a background session on its
+own, so a launch, fork or resume from such a terminal passes it
+`CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1` through `--settings`, and other panes get it in their
+environment unless it is already set. A session started before that, or by `cones launch`,
+shows none: Claude keeps the options a background session was started with. Placements at the
+cursor and images named by file path are dropped. Cones also names the selected row's folder to the terminal as its working
 directory with OSC 7, and its own folder again on quit. See
 [diagnostics](cli.md#diagnostics) for delays.
 

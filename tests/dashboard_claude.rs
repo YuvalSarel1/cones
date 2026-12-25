@@ -2708,3 +2708,32 @@ fn a_waiting_job_is_announced_by_its_question_and_a_failure_is_counted() {
     assert!(screen.contains("Type to start a new agent…"), "{screen}");
     d.quit();
 }
+
+/// Claude Code never draws images in a background session on its own, so a launch from a
+/// terminal that shows them asks for them, before the prompt and only there.
+#[test]
+fn a_launch_asks_claude_for_images_only_in_a_terminal_that_draws_them() {
+    const FLAG: &str = r#"--settings={"env":{"CLAUDE_CODE_FORCE_TERMINAL_IMAGES":"1"}}"#;
+    for (test, terminal, asks) in [
+        ("claude-images", "ghostty", true),
+        ("claude-no-images", "Apple_Terminal", false),
+    ] {
+        let mut d = Dashboard::new(test, &["claude"]);
+        d.env.push(("TERM_PROGRAM", terminal));
+        d.env.push(("TMUX", ""));
+        d.install("claude", "fake_claude_fleet.py");
+        d.start();
+        d.wait_text("claude › ");
+        d.typed("draw the chart");
+        d.press("enter", b"\r");
+        d.wait_text("Fixture title for the launch");
+        d.capture("launched");
+        let launch = calls(&d)
+            .into_iter()
+            .find(|c| c.first().map(String::as_str) == Some("--bg"))
+            .expect("a --bg launch");
+        assert_eq!(launch.iter().any(|a| a == FLAG), asks, "{launch:?}");
+        assert_eq!(launch[launch.len() - 2..], ["--", "draw the chart"]);
+        d.quit();
+    }
+}

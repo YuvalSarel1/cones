@@ -229,6 +229,11 @@ impl Dashboard {
         let mut reader = master.try_clone().unwrap();
         let screen = self.screen.clone();
         let output = self.output.clone();
+        // Ghostty answers the graphics query; the fixture does when it stands in for Ghostty.
+        let mut answers = self
+            .env
+            .contains(&("TERM_PROGRAM", "ghostty"))
+            .then(|| master.try_clone().unwrap());
         std::thread::spawn(move || {
             let mut buf = [0; 65536];
             while let Ok(n) = reader.read(&mut buf) {
@@ -237,6 +242,12 @@ impl Dashboard {
                 }
                 screen.lock().unwrap().process(&buf[..n]);
                 output.lock().unwrap().extend_from_slice(&buf[..n]);
+                if buf[..n].windows(6).any(|w| w == b"\x1b_Gi=3")
+                    && let Some(mut master) = answers.take()
+                {
+                    use std::io::Write;
+                    master.write_all(b"\x1b_Gi=31;OK\x1b\\").unwrap();
+                }
             }
         });
         self.child = Some(child);
@@ -274,6 +285,16 @@ impl Dashboard {
         text.split("\x1b]7;")
             .skip(1)
             .filter_map(|rest| rest.split_once("\x1b\\").map(|(url, _)| url.to_owned()))
+            .collect()
+    }
+
+    /// Every graphics command the dashboard wrote, in order, without its escape and end.
+    pub fn graphics(&self) -> Vec<String> {
+        let output = self.output.lock().unwrap();
+        String::from_utf8_lossy(&output)
+            .split("\x1b_G")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("\x1b\\").map(|(c, _)| c.to_owned()))
             .collect()
     }
 

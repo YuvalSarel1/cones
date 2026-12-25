@@ -13,7 +13,11 @@
 //! reaches the outer terminal on the linked text only, through an SGR reset inside it and
 //! with a separator in its target, while a target holding a space is dropped. One wheel report
 //! over the list moves its selection one row, as far as one down arrow. A left drag down the
-//! list copies the rows it covers, stopping at the divider. No harness or model is started.
+//! list copies the rows it covers, stopping at the divider. A kitty graphics image printed in
+//! the pane, split into chunks, reaches a terminal that draws images once, and again after a
+//! restarted dashboard rejoins the shell, with its placeholder cells' color and marks intact; a
+//! placement at the cursor and data named by a file path never do. A terminal that draws no
+//! images gets neither commands nor placeholder glyphs. No harness or model is started.
 use crate::dashboard::*;
 use std::fs;
 
@@ -395,5 +399,87 @@ fn a_drag_over_the_list_copies_the_rows_it_covers() {
         text.contains("alpha") && text.contains("bravo"),
         "{text:?}\n{screen}"
     );
+    d.quit();
+}
+
+/// A script that draws one image the way Claude Code does, in two chunks with a virtual
+/// placement, after two commands a pane must not pass on.
+fn draw_image(d: &Dashboard) {
+    fs::write(
+        d.path("project/image.sh"),
+        concat!(
+            r"printf '\033_Ga=T,f=100,i=9;Q1VSU09S\033\\'; ",
+            r"printf '\033_Ga=T,U=1,t=f,f=100,i=8;L2V0Yy9ob3N0cw==\033\\'; ",
+            r"printf '\033_Ga=T,U=1,q=2,f=100,i=66051,c=2,r=1,p=1,m=1;QUFB\033\\'; ",
+            r"printf '\033_Gm=0,q=2;QkJC\033\\'; ",
+            "printf '\\033[38;2;1;2;3m\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{30d}\\033[39m drawn\\n'\n",
+        ),
+    )
+    .unwrap();
+}
+
+const IMAGE: [&str; 2] = [
+    "a=T,U=1,f=100,i=66051,c=2,r=1,p=1,m=1,q=2;QUFB",
+    "m=0,q=2;QkJC",
+];
+
+#[test]
+fn an_image_in_the_pane_reaches_a_terminal_that_draws_them() {
+    let mut d = Dashboard::new("pane-image", &[]);
+    d.env.push(("TERM_PROGRAM", "ghostty"));
+    d.env.push(("TMUX", ""));
+    fs::write(d.home().join(".zshrc"), format!("PROMPT='{PROMPT} '\n")).unwrap();
+    draw_image(&d);
+    d.start();
+    d.press("enter", ENTER);
+    d.wait_for("a shell in the pane", |s| s.contains(PROMPT));
+    let before = d.graphics().len();
+    d.typed("sh image.sh\r");
+    d.wait_for("the image's cells", |s| s.contains(" drawn"));
+    d.typed("echo force=${CLAUDE_CODE_FORCE_TERMINAL_IMAGES}x\r");
+    d.wait_for("images forced on for Claude", |s| s.contains("force=1x"));
+    d.capture("drawn");
+    assert_eq!(d.graphics()[before..], IMAGE, "sent once, and nothing else");
+    let cell = d
+        .cell_of("\u{10eeee}\u{305}\u{30d}")
+        .expect("the second cell");
+    assert_eq!(
+        cell.fgcolor(),
+        vt100::Color::Rgb(1, 2, 3),
+        "names the image"
+    );
+
+    d.press("ctrl+z", CTRL_Z);
+    d.wait_for("the list", |s| s.contains("? shortcuts"));
+    d.quit();
+    let before = d.graphics().len();
+    d.start();
+    d.press("enter", ENTER);
+    d.wait_for("the shell again", |s| s.contains(" drawn"));
+    d.wait_for("its image", |_| d.graphics().len() >= before + 3);
+    d.capture("rejoined");
+    // The first command is the new dashboard's own query.
+    assert_eq!(d.graphics()[before + 1..], IMAGE);
+    d.press("ctrl+z", CTRL_Z);
+    d.wait_for("the list", |s| s.contains("? shortcuts"));
+    d.quit();
+}
+
+#[test]
+fn a_terminal_without_images_gets_blank_cells() {
+    let mut d = Dashboard::new("pane-image-none", &[]);
+    d.env.push(("TERM_PROGRAM", "Apple_Terminal"));
+    fs::write(d.home().join(".zshrc"), format!("PROMPT='{PROMPT} '\n")).unwrap();
+    draw_image(&d);
+    d.start();
+    d.press("enter", ENTER);
+    d.wait_for("a shell in the pane", |s| s.contains(PROMPT));
+    d.typed("sh image.sh\r");
+    let screen = d.wait_for("the line after the cells", |s| s.contains("   drawn"));
+    d.capture("blank");
+    assert!(!screen.contains('\u{10eeee}'), "{screen}");
+    assert_eq!(d.graphics(), Vec::<String>::new());
+    d.press("ctrl+z", CTRL_Z);
+    d.wait_for("the list", |s| s.contains("? shortcuts"));
     d.quit();
 }

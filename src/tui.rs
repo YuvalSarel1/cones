@@ -10220,6 +10220,9 @@ struct App {
     focus: Option<usize>,
     /// The real terminal's default colors, probed once at start, for viewers that ask.
     colors: viewer::Colors,
+    /// The image revision the terminal holds under each id, and commands for the next frame.
+    pane_images: HashMap<u32, u64>,
+    image_output: Vec<u8>,
     mouse_capture: bool,
     /// The folder last named to the terminal with OSC 7: the selected row's.
     reported_dir: Option<PathBuf>,
@@ -10660,6 +10663,8 @@ impl App {
             viewers: Vec::new(),
             focus: None,
             colors: viewer::Colors::default(),
+            pane_images: HashMap::new(),
+            image_output: Vec::new(),
             mouse_capture: false,
             reported_dir: None,
             mouse_off: false,
@@ -19312,6 +19317,10 @@ impl App {
         open.viewer.resize(pane.height, pane.width);
         let screen = open.viewer.display_screen();
         viewer::render(screen, pane, frame.buffer_mut(), &base);
+        if crate::graphics::supported() {
+            self.image_output
+                .extend(open.viewer.missing_images(&mut self.pane_images));
+        }
         if focused && !screen.hide_cursor() && !open.viewer.scrolled() {
             let (row, mut col) = screen.cursor_position();
             col = col.min(pane.width.saturating_sub(1));
@@ -20125,8 +20134,11 @@ pub fn run(
                             terminal.backend_mut().clear()?;
                             terminal.swap_buffers();
                             app.needs_clear = false;
+                            // Clearing the screen can drop the terminal's images with it.
+                            app.pane_images.clear();
                         }
                         terminal.draw(|f| app.draw(f))?;
+                        crate::graphics::write(terminal.backend_mut(), &mut app.image_output)?;
                         Ok(())
                     })??;
                     let drawn_at = Instant::now();

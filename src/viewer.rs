@@ -5,6 +5,7 @@
 //! history while a fixed prompt occupies the rows below it. Interior regions and
 //! alternate screens add no history. Unscrolled cell access also lets dashboard
 //! layout inspect the live input box without moving the user's history view.
+use crate::graphics::{self, Graphics};
 use ratatui::{
     buffer::{Buffer, CellDiffOption},
     crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
@@ -24,6 +25,18 @@ use std::{
     time::{Duration, Instant},
 };
 pub use vt100::MouseProtocolMode;
+
+/// Tell a Claude Code client that images work here, since a launch hides the outer
+/// `TERM_PROGRAM`. A value the owner exported stays.
+pub(crate) fn show_images(command: &mut Command) {
+    let set = std::env::var_os(graphics::CLAUDE_FORCE).is_some()
+        || command
+            .get_envs()
+            .any(|(key, _)| key == graphics::CLAUDE_FORCE);
+    if graphics::supported() && !set {
+        command.env(graphics::CLAUDE_FORCE, "1");
+    }
+}
 
 const STDERR_TAIL: usize = 16 * 1024;
 /// Input the viewer has not read yet; beyond this it is not reading at all.
@@ -62,7 +75,14 @@ impl Default for Colors {
 pub fn probe_terminal(timeout: Duration) -> (Colors, Option<u16>) {
     let mut out = io::stdout().lock();
     if out
-        .write_all(b"\x1b[>1u\x1b[?u\x1b]10;?\x1b\\\x1b]11;?\x1b\\")
+        .write_all(b"\x1b[>1u\x1b[?u")
+        .and_then(|()| {
+            // Ahead of the colors, so waiting for those collects its answer too.
+            if graphics::known_terminal() {
+                out.write_all(graphics::QUERY)?;
+            }
+            out.write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\")
+        })
         .and_then(|()| out.flush())
         .is_err()
     {
@@ -104,6 +124,7 @@ pub fn probe_terminal(timeout: Duration) -> (Colors, Option<u16>) {
             deadline = Instant::now() + timeout;
         }
     }
+    graphics::probed(&bytes);
     let (fg, bg) = parse_color_replies(&bytes);
     let defaults = Colors::default();
     let colors = Colors {
@@ -223,6 +244,7 @@ pub struct Viewer {
     stderr: Option<ChildStderr>,
     errors: Vec<u8>,
     parser: vt100::Parser<Replies>,
+    graphics: Graphics,
     /// The tail of the last read that ended inside a UTF-8 sequence, fed first next time.
     partial: Vec<u8>,
     pending_input: Vec<u8>,
@@ -343,6 +365,7 @@ impl Viewer {
         {
             command.env("FORCE_HYPERLINK", "1");
         }
+        show_images(&mut command);
         let (mut master, mut slave) = (-1, -1);
         let mut size = winsize(rows, cols);
         let mut normal = normal.copied();
@@ -403,6 +426,7 @@ impl Viewer {
                 SCROLLBACK,
                 Replies::new(colors),
             ),
+            graphics: Graphics::default(),
             partial: Vec::new(),
             pending_input: Vec::new(),
             spawned,
@@ -474,6 +498,7 @@ impl Viewer {
             stderr: None,
             errors: Vec::new(),
             parser: vt100::Parser::new_with_callbacks(24, 80, SCROLLBACK, Replies::new(colors)),
+            graphics: Graphics::default(),
             partial: Vec::new(),
             pending_input: Vec::new(),
             spawned: Instant::now(),
@@ -554,6 +579,7 @@ impl Viewer {
                         rows,
                         cols,
                         bytes,
+                        graphics,
                         reset,
                         alternate,
                         scrolled,
@@ -575,6 +601,7 @@ impl Viewer {
                             b"\x1b[?1049l"
                         });
                     }
+                    self.graphics.filter(graphics.as_bytes());
                     self.parser.process(&bytes);
                     self.parser.callbacks_mut().out.clear();
                     self.parser.callbacks_mut().title = title;
@@ -614,6 +641,14 @@ impl Viewer {
             .map_or_else(|| self.screen(), |p| p.screen())
     }
 
+    /// Image data the displayed screen needs and the terminal around cones does not hold.
+    pub(crate) fn missing_images(
+        &self,
+        loaded: &mut std::collections::HashMap<u32, u64>,
+    ) -> Vec<u8> {
+        self.graphics.missing(self.display_screen(), loaded)
+    }
+
     pub(crate) fn scrolled(&self) -> bool {
         self.screen().scrollback() != 0 || self.remote.as_ref().is_some_and(|r| r.display.is_some())
     }
@@ -621,6 +656,7 @@ impl Viewer {
     pub(crate) fn snapshot(
         &mut self,
         previous: Option<&vt100::Screen>,
+        images_sent: &mut u64,
     ) -> (crate::terminal_host::Snapshot, vt100::Screen) {
         let scrolled = (self.screen().scrollback() > 0).then(|| self.screen().state_formatted());
         let mut live = self.screen().clone();
@@ -633,6 +669,7 @@ impl Viewer {
             rows,
             cols,
             bytes,
+            graphics: self.graphics.since(images_sent),
             reset: previous.is_none(),
             alternate: live.alternate_screen(),
             scrolled,
@@ -732,7 +769,7 @@ impl Viewer {
     /// can discard the following ASCII byte.
     fn ingest(&mut self, read: &[u8]) {
         let mut chunk = std::mem::take(&mut self.partial);
-        chunk.extend_from_slice(read);
+        chunk.extend(self.graphics.filter(read));
         let keep = utf8_tail(&chunk);
         self.partial = chunk.split_off(chunk.len() - keep);
         if chunk.is_empty() {
@@ -999,6 +1036,9 @@ pub fn render(screen: &vt100::Screen, area: Rect, buf: &mut Buffer, base: &Path)
             target.set_diff_option(CellDiffOption::None);
             if cell.is_wide_continuation() {
                 target.set_symbol("");
+            } else if cell.contents().starts_with(graphics::PLACEHOLDER) && !graphics::supported() {
+                // Without images the cell is a missing glyph.
+                target.set_symbol(" ");
             } else if let Some(url) = (cell.has_contents() && !cell.is_wide())
                 .then(|| {
                     screen
@@ -1126,7 +1166,7 @@ pub fn selected_text(screen: &vt100::Screen, from: (u16, u16), to: (u16, u16)) -
             if cell.is_wide_continuation() {
                 continue;
             }
-            if cell.has_contents() {
+            if cell.has_contents() && !cell.contents().starts_with(graphics::PLACEHOLDER) {
                 line.push_str(cell.contents());
             } else {
                 line.push(' ');

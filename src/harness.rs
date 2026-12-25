@@ -398,7 +398,7 @@ pub fn fork(entry: &crate::history::Entry, new_id: Option<&str>, policy: &Policy
     }
     let template = with_flags(
         &spec.operations.fork.as_ref().expect("checked fork").args,
-        skip_permissions(spec.kind, policy),
+        &start_flags(spec.kind, policy),
     );
     let path = executable(&spec.name, &launch_path())
         .with_context(|| format!("{} not found", spec.name))?;
@@ -699,6 +699,17 @@ pub fn skip_permissions(kind: HarnessKind, policy: &Policy) -> &'static [String]
     }
 }
 
+/// The permission flag, and the image flags when the terminal around cones draws images.
+fn start_flags(kind: HarnessKind, policy: &Policy) -> Vec<String> {
+    let mut flags = skip_permissions(kind, policy).to_vec();
+    if let Some(launch) = &spec(kind).launch
+        && crate::graphics::supported()
+    {
+        flags.extend_from_slice(&launch.images);
+    }
+    flags
+}
+
 pub(crate) const OPENCODE_STANDALONE: &str = "--standalone";
 
 /// OpenCode 2 clients share a background service by default, which holds its own database and
@@ -786,7 +797,7 @@ pub fn session_args(
             args.extend([OsString::from(flag), value.into()]);
         }
     }
-    args.extend(skip_permissions(kind, policy).iter().map(OsString::from));
+    args.extend(start_flags(kind, policy).into_iter().map(OsString::from));
     if prompt.is_empty() && (kind.terminal_only() || kind == HarnessKind::Grok) {
         return Ok(args);
     }
@@ -1780,7 +1791,7 @@ pub fn resume_history(
         "session transcript no longer exists; reload history"
     );
     let spec = by_name(&entry.key.harness).context("unknown history harness")?;
-    let flags = skip_permissions(spec.kind, policy);
+    let flags = &start_flags(spec.kind, policy);
     let mut command = match spec.commands.resume_handler {
         spec::Resume::BackgroundThenAttach => {
             claude_resume(&entry.key.home, &entry.key.session_id, &entry.cwd, flags)?
@@ -2197,7 +2208,7 @@ impl Harness for Claude {
             &crate::fleet::claude_dir()?,
             session_id,
             cwd,
-            skip_permissions(HarnessKind::Claude, policy),
+            &start_flags(HarnessKind::Claude, policy),
         )
     }
     fn attach(&self, session_id: &str, cwd: &Path) -> Result<std::process::Command> {

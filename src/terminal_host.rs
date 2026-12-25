@@ -114,6 +114,9 @@ pub(crate) struct Snapshot {
     pub rows: u16,
     pub cols: u16,
     pub bytes: Vec<u8>,
+    /// Images the client sent since the last snapshot, as graphics commands.
+    #[serde(default)]
+    pub graphics: String,
     pub reset: bool,
     pub alternate: bool,
     pub scrolled: Option<Vec<u8>>,
@@ -313,12 +316,22 @@ pub(crate) fn launch(
         what: what.into(),
         notes: None,
     };
+    // The host has no terminal of its own to ask, so the dashboard's answer goes along.
+    let images = (crate::graphics::supported()
+        && std::env::var_os(crate::graphics::CLAUDE_FORCE).is_none())
+    .then(|| {
+        (
+            crate::graphics::CLAUDE_FORCE.as_bytes().to_vec(),
+            Some(b"1".to_vec()),
+        )
+    });
     let launch = Launch {
         program: command.get_program().as_bytes().to_vec(),
         args: command.get_args().map(|a| a.as_bytes().to_vec()).collect(),
         env: command
             .get_envs()
             .map(|(k, v)| (k.as_bytes().to_vec(), v.map(|v| v.as_bytes().to_vec())))
+            .chain(images)
             .collect(),
         cwd: command
             .get_current_dir()
@@ -553,6 +566,7 @@ fn host_loop(
 ) -> io::Result<i32> {
     let mut peers: Vec<Peer> = Vec::new();
     let mut previous = None;
+    let mut images_sent = 0;
     let mut last_report = Instant::now() - Duration::from_secs(1);
     let mut stopped = None;
     let mut ending = false;
@@ -599,6 +613,7 @@ fn host_loop(
                             attached = true;
                             viewer.scroll(-i32::MAX);
                             previous = None;
+                            images_sent = 0;
                             dirty = true;
                             peer.queue(&Reply::Attached(Box::new(record.clone())))?;
                         }
@@ -680,7 +695,7 @@ fn host_loop(
         }
         if dirty || viewer.exited().is_some() {
             if let Some(peer) = peers.iter_mut().find(|p| p.link == Link::Attached) {
-                let (snapshot, live) = viewer.snapshot(previous.as_ref());
+                let (snapshot, live) = viewer.snapshot(previous.as_ref(), &mut images_sent);
                 previous = Some(live);
                 if peer.queue(&Reply::Screen(Box::new(snapshot))).is_err() {
                     peer.link = Link::Closing;
