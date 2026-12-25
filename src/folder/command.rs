@@ -327,6 +327,10 @@ pub fn serve(env: &Env) -> Result<i32> {
     }
     let root = root()?;
     scripts(env, &root)?;
+    fs::write(
+        crate::launchd::folder_version(env.state),
+        env!("CARGO_PKG_VERSION"),
+    )?;
     let mut mirrors = peer::Mirrors::default();
     let mut busy = HashSet::new();
     let (tx, rx) = mpsc::channel::<(inbox::Pickup, Result<()>)>();

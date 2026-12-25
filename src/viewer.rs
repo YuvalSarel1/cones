@@ -365,6 +365,17 @@ impl Viewer {
         {
             command.env("FORCE_HYPERLINK", "1");
         }
+        // Started over ssh or by a service there is no terminal to inherit these from, and a
+        // client that finds none draws without color. The pane is a terminal of its own.
+        let term = command
+            .get_envs()
+            .find(|(key, _)| *key == "TERM")
+            .map_or_else(|| std::env::var_os("TERM"), |(_, v)| v.map(Into::into));
+        if term.is_none_or(|t| t.is_empty() || t == "dumb") {
+            command
+                .env("TERM", "xterm-256color")
+                .env("COLORTERM", "truecolor");
+        }
         show_images(&mut command);
         let (mut master, mut slave) = (-1, -1);
         let mut size = winsize(rows, cols);

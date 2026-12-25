@@ -152,6 +152,59 @@ fn commands_before_install_exit_3_and_wrong_usage_exits_2() {
     assert!(f.received().is_empty());
 }
 
+/// An upgrade replaces the binary and not the running service. Installing again restarts it, and
+/// so does the first dashboard, once.
+#[test]
+fn an_upgrade_restarts_the_service() {
+    let f = Folder::new();
+    let pid = || fs::read_to_string(f.home().join("launchd/local.cones-folder.pid")).unwrap();
+    let serving = f.state().join("folder/serving");
+    let version = || fs::read_to_string(&serving).unwrap_or_default();
+    let install = || {
+        let out = folder(&f, &["install"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        wait_until("the service's version", || {
+            version() == env!("CARGO_PKG_VERSION")
+        });
+        pid()
+    };
+    let first = install();
+    let second = install();
+    assert_ne!(first, second);
+    assert!(!alive(&first) && alive(&second));
+
+    let dashboard = || {
+        let mut child = Command::new("/usr/bin/script")
+            .args(["-q", "/dev/null", env!("CARGO_BIN_EXE_cones")])
+            .args(["--jobs", f.home().join("jobs.yaml").to_str().unwrap()])
+            .args(["--state-dir", f.state().to_str().unwrap()])
+            .env("HOME", f.home())
+            .env("CLAUDE_CONFIG_DIR", f.claude())
+            .env("CONES_TEST_FAST", "1")
+            .env("CONES_TEST_LAUNCHCTL", launchctl())
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // The skill is written right after the service is looked at.
+        let skill = f.state().join("skill");
+        wait_until("the dashboard to start", || skill.exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_dir_all(skill).unwrap();
+    };
+    dashboard();
+    assert_eq!(pid(), second, "the same version is left running");
+    // One that predates the record, as every service before it does.
+    fs::remove_file(&serving).unwrap();
+    dashboard();
+    let third = pid();
+    assert_ne!(third, second);
+    assert!(!alive(&second) && alive(&third));
+    wait_until("the new service", || version() == env!("CARGO_PKG_VERSION"));
+}
+
 #[test]
 fn uninstall() {
     let f = Folder::new();

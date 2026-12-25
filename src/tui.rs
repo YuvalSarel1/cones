@@ -855,7 +855,8 @@ impl Data {
             .collect()
     }
 
-    pub fn summary(&self, frame: usize) -> Line<'static> {
+    /// `elsewhere` is the states of the sessions on other machines, counted with this one's.
+    pub fn summary(&self, frame: usize, elsewhere: &[&str]) -> Line<'static> {
         let sep = || Span::styled("  ", plain());
         let mut spans = Vec::new();
         for (state, title) in [
@@ -866,7 +867,7 @@ impl Data {
             ("idle", "idle"),
             ("done", "done"),
         ] {
-            let n = self.count(state);
+            let n = self.count(state) + elsewhere.iter().filter(|s| **s == state).count();
             // Only Claude reports `shell`, and failures are rare, so these counts stay out of
             // the way until there is one. A failure sits beside input, ahead of what a narrow
             // header clips.
@@ -1624,7 +1625,7 @@ impl Data {
 pub fn list(jobs_path: &Path, state: &Path, claude: &Path) -> Result<String> {
     let data = Data::load(jobs_path, state, claude)?;
     let mut out = String::new();
-    let summary = data.summary(0);
+    let summary = data.summary(0, &[]);
     let width = summary.width() + 16;
     for line in header_lines(summary, width) {
         out += "hdr\t-\t";
@@ -2555,7 +2556,24 @@ fn uncolored(text: &str) -> String {
 /// A row joining or leaving refits every column, so a long value that left does not hold the
 /// columns apart. The naming column always fits the rows listed now. Rows are told apart by
 /// their naming cell.
-pub type Widths = HashMap<Vec<String>, (Vec<String>, Vec<usize>)>;
+#[derive(Default)]
+pub struct Widths {
+    tables: HashMap<Vec<String>, (Vec<String>, Vec<usize>)>,
+    /// What another table with the same columns needs, so the two line up.
+    floor: HashMap<Vec<String>, Vec<usize>>,
+}
+
+impl Widths {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// What each table's own rows need.
+    fn needs(&self) -> HashMap<Vec<String>, Vec<usize>> {
+        let own = self.tables.iter();
+        own.map(|(k, (_, w))| (k.clone(), w.clone())).collect()
+    }
+}
 
 /// Pad each column to its widest cell, two spaces apart; `widths` remembers across frames
 /// except for the `fitted` column.
@@ -2563,6 +2581,7 @@ fn table(
     rows: Vec<Vec<(String, Style)>>,
     widths: &mut Vec<usize>,
     fitted: Option<usize>,
+    floor: &[usize],
 ) -> Vec<Vec<(String, Style)>> {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     widths.resize(widths.len().max(cols), 0);
@@ -2592,6 +2611,11 @@ fn table(
             (*w).max(now)
         };
     }
+    let widths: Vec<usize> = widths
+        .iter()
+        .enumerate()
+        .map(|(c, w)| (*w).max(floor.get(c).copied().unwrap_or(0)))
+        .collect();
     rows.into_iter()
         .map(|r| {
             let n = r.len();
@@ -3293,12 +3317,13 @@ fn columns(
                 .unwrap_or_default()
         })
         .collect();
-    let (seen, remembered) = widths.entry(key).or_default();
+    let floor = widths.floor.get(&key).cloned().unwrap_or_default();
+    let (seen, remembered) = widths.tables.entry(key).or_default();
     if *seen != listed {
         *seen = listed;
         remembered.clear();
     }
-    let mut all = table(all, remembered, named);
+    let mut all = table(all, remembered, named, &floor);
     let mut cells = all.remove(0);
     cells[0].0.insert_str(0, "  ");
     (
@@ -12383,7 +12408,14 @@ impl App {
     /// The counts, marked when they are the last good read rather than a current one. The status
     /// line carries the reason and the next action overwrites it; this stays until a read succeeds.
     fn header_summary(&self) -> Line<'static> {
-        let mut summary = self.data.summary(spinner_frame(self.tick));
+        // An answer too old to trust is not counted, as its rows show no state either.
+        let elsewhere: Vec<&str> = self
+            .remotes
+            .iter()
+            .filter(|w| !w.stale())
+            .flat_map(|w| w.sessions().map(|(_, s)| s.state.as_str()))
+            .collect();
+        let mut summary = self.data.summary(spinner_frame(self.tick), &elsewhere);
         let unread = self
             .attention_observations()
             .iter()
@@ -13076,35 +13108,49 @@ impl App {
             )
             .collect();
         self.data.selected = keep.clone();
-        let in_pane = self.jobs_view && self.split_active();
-        self.rows = if in_pane { vec![] } else { menu_rows() };
-        self.rows.extend(self.data.rows_excluding(
-            self.by_state,
-            self.jobs_view,
-            self.split_active() && self.data.columns_default,
-            &deleting,
-            &self.places,
-            &mut self.widths,
-        ));
-        self.other = if self.jobs_view { menu_rows() } else { vec![] };
-        self.other.extend(self.data.rows_excluding(
-            self.by_state,
-            !self.jobs_view,
-            self.split_active() && self.data.columns_default,
-            &deleting,
-            &self.places,
-            &mut self.widths,
-        ));
+        // The hosts' tables line up with this one: each is at least as wide as the other needs,
+        // so the local one is drawn again when theirs turn out wider than last time.
+        let listed = self.remotes.iter().any(|w| w.sessions().next().is_some());
+        let remotes = loop {
+            let in_pane = self.jobs_view && self.split_active();
+            self.rows = if in_pane { vec![] } else { menu_rows() };
+            self.rows.extend(self.data.rows_excluding(
+                self.by_state,
+                self.jobs_view,
+                self.split_active() && self.data.columns_default,
+                &deleting,
+                &self.places,
+                &mut self.widths,
+            ));
+            self.other = if self.jobs_view { menu_rows() } else { vec![] };
+            self.other.extend(self.data.rows_excluding(
+                self.by_state,
+                !self.jobs_view,
+                self.split_active() && self.data.columns_default,
+                &deleting,
+                &self.places,
+                &mut self.widths,
+            ));
+            self.remote_widths.floor = self.widths.needs();
+            let remotes = remote_rows(
+                &self.remotes,
+                &self.remote_folders,
+                &self.data,
+                self.split_active() && self.data.columns_default,
+                &mut self.remote_widths,
+            );
+            let needs = match listed {
+                true => self.remote_widths.needs(),
+                false => HashMap::new(),
+            };
+            if self.widths.floor == needs {
+                break remotes;
+            }
+            self.widths.floor = needs;
+        };
         if let Some(query) = self.suggested.clone() {
             self.insert_suggestions(&query);
         }
-        let remotes = remote_rows(
-            &self.remotes,
-            &self.remote_folders,
-            &self.data,
-            self.split_active() && self.data.columns_default,
-            &mut self.remote_widths,
-        );
         if self.jobs_view {
             self.other.extend(remotes);
         } else {

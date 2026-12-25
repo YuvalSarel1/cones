@@ -101,6 +101,9 @@ if name in ("pi", "kimi", "copilot", "cursor-agent"):
                          "Would you like to log in to the fixture? [(y)es, (n)o]: ")
     else:
         sys.stdout.write(f"{name} fixture ready: {' '.join(args)}\r\n")
+        if os.environ.get("FAKE_NATIVE"):
+            color = [os.environ.get(k) for k in ("TERM", "COLORTERM")]
+            sys.stdout.write(f"color {color[0]} {color[1]}\r\n")
     sys.stdout.flush()
     if mode == "login":
         # Up long enough for the launch to read the question, well inside its watch window.

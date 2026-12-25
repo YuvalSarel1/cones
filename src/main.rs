@@ -679,6 +679,9 @@ fn execute(cli: Cli) -> Result<i32> {
         if let Err(e) = launchd::relearn_signatures() {
             eprintln!("cones: schedules may not fire: {e:#}");
         }
+        if let Err(e) = launchd::refresh_folder(&state) {
+            eprintln!("cones: the agents folder still runs an older cones: {e:#}");
+        }
         let home = dirs::home_dir().context("missing home directory")?;
         if let Err(e) = cones::harness::install_skill(&state, &claude, &home) {
             eprintln!("cones: the cones skill was not installed: {e:#}");

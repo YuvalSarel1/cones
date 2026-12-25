@@ -621,6 +621,20 @@ fn the_dashboard_lists_starts_and_acts_on_remote_sessions() {
         screen.contains("~/project") || screen.contains("/project"),
         "{screen}"
     );
+    // One count over both machines, and one set of columns.
+    let screen = pair
+        .here
+        .wait_for("both in the header", |s| s.contains("2 idle"));
+    let columns: Vec<Vec<usize>> = screen
+        .lines()
+        .filter(|l| l.contains("title") && l.contains("context") && l.contains("model"))
+        .map(|l| {
+            let at = ["title", "context", "activity", "model", "age"];
+            at.iter().map(|c| l.find(c).unwrap()).collect()
+        })
+        .collect();
+    assert_eq!(columns.len(), 2, "{screen}");
+    assert_eq!(columns[0], columns[1], "{screen}");
     pair.here.capture("both-machines");
 
     // Up from the menu wraps to the last row, which is the remote one.
@@ -775,6 +789,8 @@ fn a_client_in_a_cones_terminal_there_opens_here_and_outlives_the_pane() {
     }
     pair.here.press("enter", b"\r");
     pair.here.wait_text("pi fixture ready");
+    // ssh gave the launch no terminal to describe, and the client still draws in color.
+    pair.here.wait_text("color xterm-256color truecolor");
     pair.here.typed("typed over ssh");
     pair.here.wait_text("typed over ssh");
     pair.here.capture("attached");

@@ -663,12 +663,40 @@ pub fn install_folder(exe: &Path, jobs_path: &Path, state: &Path) -> Result<()> 
     crate::private_dir(&state.join("folder"))?;
     let agents = agents_dir()?;
     fs::create_dir_all(&agents)?;
-    load_agent(
-        &agents,
-        FOLDER,
-        &["out", "err"].map(|s| folder_log(state, s)),
-        &bytes,
-    )
+    let running = loaded(FOLDER)?;
+    let logs = ["out", "err"].map(|s| folder_log(state, s));
+    if running {
+        // Also with nothing to change in the plist: the process may be an older cones.
+        launchctl(&["bootout", &format!("{}/{FOLDER}", domain())])?;
+    }
+    load_agent(&agents, FOLDER, &logs, &bytes)
+}
+
+/// Where the folder's service writes the version it runs.
+pub fn folder_version(state: &Path) -> PathBuf {
+    state.join("folder").join("serving")
+}
+
+/// Restart the folder's service when it is another version than this. An upgrade replaces the
+/// file and not the process, and a service that predates `folder_version` says nothing.
+pub fn refresh_folder(state: &Path) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let plist = agents_dir()?.join(format!("{FOLDER}.plist"));
+    let serving = fs::read_to_string(folder_version(state)).unwrap_or_default();
+    if !plist.exists() || serving == env!("CARGO_PKG_VERSION") {
+        return Ok(());
+    }
+    real_launchd_in_a_test()?;
+    // Another state directory's service is not this dashboard's to restart.
+    if folder_is_ours(&plist, state).is_err() {
+        return Ok(());
+    }
+    if loaded(FOLDER)? {
+        launchctl(&["bootout", &format!("{}/{FOLDER}", domain())])?;
+    }
+    launchctl(&["bootstrap", &domain(), &plist.to_string_lossy()])
 }
 
 /// Boot the folder's service out and remove its plist; nothing when it is not installed.

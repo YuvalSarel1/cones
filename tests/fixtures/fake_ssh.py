@@ -57,8 +57,11 @@ home = root / {"bare": "bare", "old": "old", "echo": "echo"}.get(mode, "desk")
 env = {
     "HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/sh",
     "CLAUDE_CONFIG_DIR": str(home / ".claude"), "CONES_TEST_FAST": "1",
-    "FAKE_NATIVE": "1", "ECHO_ROOT": str(root), "TERM": os.environ.get("TERM", "dumb"),
+    "FAKE_NATIVE": "1", "ECHO_ROOT": str(root),
 }
+if tty:
+    # ssh carries the terminal's name only with a terminal.
+    env["TERM"] = os.environ.get("TERM", "dumb")
 if mode == "bare":
     # The machine running the tests may have a cones of its own in these.
     script = script.replace(b":/opt/homebrew/bin:/usr/local/bin", b"")

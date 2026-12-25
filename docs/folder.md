@@ -13,7 +13,8 @@ cones folder install      # write ~/agents and the LaunchAgent that keeps it cur
 cones folder uninstall    # take both away; conversations stay
 ```
 
-Only `cones folder install` installs anything; the dashboard never does. macOS only: picking a
+Only `cones folder install` installs anything. After an upgrade, installing again or starting the
+dashboard restarts the service on the new version. macOS only: picking a
 note up from an `inbox` needs to know whether anybody still holds the file open for writing,
 which cones asks `proc_pidinfo`. On Linux every `cones folder` command refuses; the rest of cones
 works as before.

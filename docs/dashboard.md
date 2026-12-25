@@ -242,8 +242,9 @@ resumed run retains its row and original ledger outcome while displaying live va
 
 Each of the [`hosts`](config.md#hosts) in the settings file has a section below `+ add folder`: a
 line with its name, then its sessions under `HOST:FOLDER` headings, in the list's own columns.
-Activity and process columns show `-`, and the header's counts, `ctrl+s` grouping and
-unread marks cover this machine alone. Runs that started no session are left to `cones ls`.
+The columns line up with the local ones, and the header counts both, leaving out a host whose
+last answer is old. Activity and process columns show `-`, and `ctrl+s` grouping and unread marks
+cover this machine alone. Runs that started no session are left to `cones ls`.
 
 A host is read in the background, five seconds after its last answer, so a slow or sleeping one
 never holds up the list. `ctrl+r`, or this machine waking, reads it at once. When a read fails,
