@@ -6,6 +6,8 @@
 people read it with files and act on it with six commands, so any agent that can run a shell
 command can see, message, wait for, start, fork and stop every other one, whatever harness either
 side runs. Nothing is mounted: a background process writes ordinary files.
+Sessions on [remote hosts](config.md#hosts) are not in it; a host can have an agents folder of its
+own.
 
 ```sh
 cones folder install      # write ~/agents and the LaunchAgent that keeps it current

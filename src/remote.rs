@@ -1,6 +1,7 @@
 //! Other Macs that run cones, reached over ssh. The remote's own `cones` does the work and
-//! this side only asks: `cones ls --json` for rows, `cones launch` for a start. Nothing is
-//! installed, forwarded or left running there. See docs/config.md for the setting.
+//! this side only asks: `cones ls --json` for rows, `cones launch` for a start, and the same
+//! command with the host's own id for whatever acts on one session. Nothing is installed,
+//! forwarded or left running there. See docs/config.md for the setting.
 //!
 //! The ssh command is the constant `/bin/sh -s` and everything else is a script on stdin, so
 //! the login shell on the far side, whichever it is, never parses a prompt or a path. The
@@ -24,20 +25,32 @@ use std::{
 const OLDEST: &str = "0.4.39";
 /// `cones --version` of every release before it, as sh patterns, so none is asked to start
 /// anything.
-const OLDER: &str = "'cones 0.'[0-3].*|'cones 0.4.'[0-9]|'cones 0.4.'[12][0-9]|'cones 0.4.3'[0-8]";
-/// Set for the remote's `ls`, so two Macs that list each other do not ask in circles.
+const OLDER: &str =
+    r#""cones 0."[0-3].*|"cones 0.4."[0-9]|"cones 0.4."[12][0-9]|"cones 0.4.3"[0-8]"#;
+/// Set for every command run on a remote: its `ls` leaves out its own hosts, so two Macs that
+/// list each other do not ask in circles, and its `rm` takes only a session or a run.
 pub const NO_HOSTS: &str = "CONES_NO_HOSTS";
 /// How long a read may take, longer than ssh needs to notice a dead shared connection.
 const READ: Duration = Duration::from_secs(15);
 /// A start waits for the harness to name its session.
 const START: Duration = Duration::from_secs(120);
+/// Any other command. Compaction takes up to ten minutes and a side question has no limit of
+/// its own; a dead link is noticed long before this.
+const ACT: Duration = Duration::from_secs(30 * 60);
 /// Seconds between the end of one read and the next, doubling to `REST_MAX` while they fail.
 const REST: Duration = Duration::from_secs(5);
 const REST_MAX: Duration = Duration::from_secs(60);
+/// After a login was refused: asking every minute can lock an account, and only the owner can
+/// fix it.
+const REFUSED: Duration = Duration::from_secs(600);
+/// The most of an answer that is read.
+const ANSWER: u64 = 64 * 1024 * 1024;
 /// Rows older than this say so.
 const FRESH: chrono::TimeDelta = chrono::TimeDelta::seconds(20);
 
 /// What the script prints before anything of ours, so a login shell's own output is skipped.
+/// Where cones and the harnesses install, after the few a non-interactive ssh shell has.
+const PATHS: &str = "$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin";
 const HELLO: &str = "cones-remote-hello";
 const READY: &str = "cones-remote-ready";
 
@@ -108,10 +121,27 @@ pub fn find<'a>(hosts: &'a [Host], name: &str) -> Result<&'a Host> {
     })
 }
 
+/// The host `HOST:ID` names, and the id it knows the session by.
+pub fn split<'a, 'b>(hosts: &'a [Host], id: &'b str) -> Option<(&'a Host, &'b str)> {
+    let (name, native) = id.split_once(':')?;
+    Some((hosts.iter().find(|h| h.name == name)?, native))
+}
+
+/// A session or run id as any harness writes one, which no shell or flag parser reads as more.
+fn native(id: &str) -> Result<&str> {
+    ensure!(
+        id.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+        "{id:?} is not a session id"
+    );
+    Ok(id)
+}
+
 /// Refuse an id that names a session on another machine, before anything local is looked up.
 pub fn refuse(hosts: &[Host], id: &str, verb: &str) -> Result<()> {
-    let host = id.split_once(':').map(|(host, _)| host);
-    if let Some(host) = hosts.iter().find(|h| Some(h.name.as_str()) == host) {
+    if let Some((host, _)) = split(hosts, id) {
         bail!(
             "{id} is on {}, and `cones {verb}` does not reach remote hosts yet; run it there",
             host.name
@@ -136,13 +166,13 @@ fn quote(out: &mut Vec<u8>, value: &OsStr) {
 fn script(args: &[OsString]) -> Vec<u8> {
     let mut out = format!(
         "{{\n\
-         PATH=\"$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin\"\n\
+         PATH=\"{PATHS}\"\n\
          export PATH\n\
          printf '\\n%s\\n%s\\n' {HELLO} \"$(cd && pwd -P)\"\n\
          command -v cones >/dev/null 2>&1 || exit 127\n\
          version=$(cones --version </dev/null) || exit 126\n\
          printf '%s\\n' \"$version\"\n\
-         case $version in {OLDER}) exit 125;; esac\n\
+         case $version in {OLDER}) exit 125;; \"cones \"[0-9]*) ;; *) exit 126;; esac\n\
          echo {READY}\n\
          {NO_HOSTS}=1 cones"
     )
@@ -157,23 +187,31 @@ fn script(args: &[OsString]) -> Vec<u8> {
 
 /// A connection kept for the next read, when the socket's path is one ssh can take: short enough
 /// for a Unix socket with the suffix ssh adds, and free of what its option syntax expands.
-fn sharing(state: &Path) -> Vec<String> {
+fn sharing(state: &Path, host: &Host) -> Vec<String> {
     let dir = state.join("ssh");
     let text = dir.to_string_lossy();
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@".contains(c);
-    if text.len() > 42 || !text.chars().all(plain) || crate::private_dir(&dir).is_err() {
-        return vec![];
+    if text.len() > 37 || !text.chars().all(plain) || crate::private_dir(&dir).is_err() {
+        return alone();
     }
+    // `%C` leaves out the alias, and two that differ only in a ProxyCommand are two machines.
+    let alias = host.ssh.bytes().fold(0u16, |h, b| {
+        h.wrapping_mul(251).wrapping_add(u16::from(b) + 1)
+    });
     vec![
         "ControlMaster=auto".into(),
-        format!("ControlPath={text}/%C"),
+        format!("ControlPath={text}/{alias:04x}-%C"),
         "ControlPersist=60".into(),
     ]
 }
 
-fn ssh(state: &Path, host: &Host) -> Command {
-    let mut c = Command::new("ssh");
-    c.arg("-T");
+/// A connection of its own, whatever ~/.ssh/config shares.
+fn alone() -> Vec<String> {
+    vec!["ControlMaster=no".into(), "ControlPath=none".into()]
+}
+
+/// What every ssh here is told, and how it shares a connection.
+fn options(c: &mut Command, sharing: &[String]) {
     for option in [
         // Never a password, passphrase or host key question.
         "BatchMode=yes",
@@ -183,13 +221,21 @@ fn ssh(state: &Path, host: &Host) -> Command {
         // What an alias sets for a person's own login.
         "RemoteCommand=none",
         "ClearAllForwardings=yes",
+        "ForwardAgent=no",
+        "ForwardX11=no",
         "LogLevel=ERROR",
     ] {
         c.args(["-o", option]);
     }
-    for option in sharing(state) {
-        c.args(["-o", &option]);
+    for option in sharing {
+        c.args(["-o", option]);
     }
+}
+
+fn ssh(state: &Path, host: &Host) -> Command {
+    let mut c = Command::new("ssh");
+    c.arg("-T");
+    options(&mut c, &sharing(state, host));
     c.args(["--", &host.ssh, "/bin/sh -s"]);
     // A jump host's own ssh does not inherit BatchMode: with no terminal of its own and no
     // askpass it cannot ask either. The new session is also the group a timeout kills.
@@ -254,7 +300,7 @@ fn ask(
     let read = |f: &mut std::fs::File| {
         let mut bytes = Vec::new();
         let _ = f.seek(SeekFrom::Start(0));
-        let _ = f.read_to_end(&mut bytes);
+        let _ = f.take(ANSWER).read_to_end(&mut bytes);
         String::from_utf8_lossy(&bytes).into_owned()
     };
     let (stdout, stderr) = (read(&mut out), read(&mut err));
@@ -271,8 +317,13 @@ fn ask(
                     format!("no shell there: {}", said.unwrap_or("ssh ran no command")),
                 ),
             },
-            // Killed here while it may still have been running there.
-            status.is_none(),
+            // Killed here, or cut off, with the request perhaps already running there: silence
+            // is no proof. Only ssh's own word that it never got in is.
+            match status.map(|s| s.code()) {
+                None | Some(None) => true,
+                Some(Some(255)) => !said.is_some_and(never_in),
+                Some(Some(_)) => false,
+            },
         ));
     };
     let (head, body) = match answer.split_once(&format!("\n{READY}\n")) {
@@ -282,7 +333,8 @@ fn ask(
     let mut head = head.lines();
     let home = PathBuf::from(head.next().unwrap_or_default());
     let version = head.next();
-    let Some(code) = status.map(|s| s.code().unwrap_or(1)) else {
+    // An ssh that a signal ended says no more than a lost connection.
+    let Some(code) = status.map(|s| s.code().unwrap_or(255)) else {
         return Err((
             failure(
                 false,
@@ -331,6 +383,20 @@ fn ask(
             code,
         }),
     }
+}
+
+/// Whether ssh's last line says it failed before anything could run on the host.
+fn never_in(said: &str) -> bool {
+    [
+        "ssh: connect to host ",
+        "ssh: Could not resolve hostname ",
+        "Host key verification failed",
+        "Permission denied (",
+        "Connection timed out during banner exchange",
+        "Too many authentication failures",
+    ]
+    .iter()
+    .any(|m| said.contains(m))
 }
 
 /// A debug build's shorter wait, for the tests a host never answers.
@@ -386,6 +452,272 @@ fn row(host: &Host, line: &str) -> Option<Row> {
         value,
         session,
     })
+}
+
+/// What a forwarded command printed there and its exit code.
+pub struct Said {
+    pub stdout: String,
+    /// Its errors name the host.
+    pub stderr: String,
+    pub code: i32,
+}
+
+/// Run one of the host's own commands. `acts` is false for one that only reads.
+pub fn run(
+    state: &Path,
+    host: &Host,
+    args: &[OsString],
+    limit: Duration,
+    acts: bool,
+) -> Result<Said> {
+    let name = &host.name;
+    let answer = ask(state, host, args, within(limit)).map_err(|(f, reached)| {
+        let f = anyhow::Error::new(f);
+        match (acts, reached) {
+            (true, true) => f.context(format!(
+                "{name}: it may have been done there; `cones ls` shows what {name} says"
+            )),
+            (true, false) => f.context(format!("{name}: nothing was done")),
+            (false, _) => f.context(name.clone()),
+        }
+    })?;
+    let stderr = answer
+        .stderr
+        .lines()
+        .map(|l| match l.strip_prefix("cones: ") {
+            Some(l) => format!("cones: {name}: {l}\n"),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    Ok(Said {
+        stdout: answer.stdout,
+        stderr,
+        code: answer.code,
+    })
+}
+
+/// `cones VERB ID... REST` there. What it says about an id is about `HOST:ID` here.
+pub fn act(state: &Path, host: &Host, verb: &[&str], ids: &[&str], rest: &[&str]) -> Result<Said> {
+    let mut args: Vec<OsString> = verb.iter().map(Into::into).collect();
+    args.push("--".into());
+    for id in ids {
+        args.push(native(id)?.into());
+    }
+    args.extend(rest.iter().map(Into::into));
+    let mut said = run(state, host, &args, ACT, true)?;
+    for id in ids {
+        said.stdout = mark(&said.stdout, &host.name, id);
+        said.stderr = mark(&said.stderr, &host.name, id);
+    }
+    Ok(said)
+}
+
+/// `id` as `HOST:ID` wherever it stands as a word of its own.
+fn mark(text: &str, host: &str, id: &str) -> String {
+    let part = |c: char| c.is_ascii_alphanumeric() || "-_.:/".contains(c);
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(id) {
+        let (before, after) = (&rest[..at], &rest[at + id.len()..]);
+        out.push_str(before);
+        let inside = before.ends_with(part)
+            || after.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_/".contains(c));
+        if !inside {
+            out.push_str(host);
+            out.push(':');
+        }
+        out.push_str(id);
+        rest = after;
+    }
+    out + rest
+}
+
+/// Like [`act`] for one session, as a message or the reason it failed.
+pub fn done(state: &Path, host: &Host, verb: &[&str], id: &str, rest: &[&str]) -> Result<String> {
+    let said = act(state, host, verb, &[id], rest)?;
+    if said.code != 0 {
+        let why = said.stderr.lines().rfind(|l| !l.trim().is_empty());
+        let why = why.unwrap_or("cones failed there with no message");
+        bail!("{}", why.strip_prefix("cones: ").unwrap_or(why));
+    }
+    Ok(said.stdout.trim().to_owned())
+}
+
+/// A note to a session there, sent and labelled as `cones send` does it.
+pub fn note(state: &Path, host: &Host, id: &str, text: &str) -> Result<String> {
+    done(state, host, &["send"], id, &[text])
+}
+
+/// Fork a conversation there and return the fork's `HOST:ID`.
+pub fn fork(state: &Path, host: &Host, id: &str) -> Result<String> {
+    let said = done(state, host, &["fork"], id, &[])?;
+    let fork = said.lines().last().context("the fork printed no id")?;
+    Ok(format!("{}:{fork}", host.name))
+}
+
+/// Take rows off the host's list. `cones rm` there also takes a job's name and a folder's path,
+/// so only what its list calls a session or a run is passed on. The host refuses a job of the
+/// same name itself, which only it can see.
+pub fn remove(state: &Path, host: &Host, ids: &[&str]) -> Result<Said> {
+    let name = &host.name;
+    let roster = list(state, host, &["--runs".into()])
+        .map_err(|f| anyhow::Error::new(f).context(format!("{name}: nothing was done")))?;
+    for id in ids {
+        let marked = format!("{name}:{id}");
+        ensure!(
+            roster.rows.iter().any(|r| r.id == marked
+                || r.session.as_ref().is_some_and(|s| s.session_id == **id)),
+            "{name}: no session or run {id}; nothing was done. Folders and jobs are closed there"
+        );
+    }
+    act(state, host, &["rm"], ids, &[])
+}
+
+/// `cones show` there. What it prints is the conversation, passed on as it is.
+pub fn show(state: &Path, host: &Host, id: &str, flags: Vec<OsString>) -> Result<Said> {
+    let mut args = vec!["show".into()];
+    args.extend(flags);
+    args.extend(["--".into(), native(id)?.into()]);
+    run(state, host, &args, START, false)
+}
+
+/// `cones btw` there.
+pub fn ask_aside(
+    state: &Path,
+    host: &Host,
+    id: &str,
+    question: &str,
+    model: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<Said> {
+    let mut args: Vec<OsString> = vec!["btw".into()];
+    args.extend(model.map(|m| format!("--model={m}").into()));
+    args.extend(timeout.map(|t| format!("--timeout={:.3}", t.as_secs_f64()).into()));
+    args.extend(["--".into(), native(id)?.into(), question.into()]);
+    run(state, host, &args, ACT, false)
+}
+
+/// `cones search` there, its hits marked with the host.
+pub fn search(
+    state: &Path,
+    host: &Host,
+    query: &str,
+    flags: Vec<OsString>,
+    json: bool,
+    limit: Duration,
+) -> Result<Said> {
+    let mut args = vec!["search".into()];
+    args.extend(flags);
+    args.extend(json.then(|| "--json".into()));
+    args.extend(["--".into(), query.into()]);
+    let mut said = run(state, host, &args, limit, false)?;
+    let name = &host.name;
+    said.stdout = if json {
+        let mut found = match serde_json::from_str::<Value>(&said.stdout) {
+            Ok(found) if found.is_object() => found,
+            _ if said.code != 0 => return Ok(said),
+            _ => bail!("{name}: answered with results this cones cannot read"),
+        };
+        found["host"] = name.clone().into();
+        for hit in found["entries"].as_array_mut().into_iter().flatten() {
+            if let Some(id) = hit["key"]["session_id"].as_str() {
+                hit["id"] = format!("{name}:{id}").into();
+            }
+        }
+        format!("{found}\n")
+    } else {
+        // A hit's line starts with its id and what matched is indented beneath it.
+        said.stdout
+            .lines()
+            .map(|l| match l.starts_with(' ') || !l.contains('\t') {
+                true => format!("{l}\n"),
+                false => format!("{name}:{l}\n"),
+            })
+            .collect()
+    };
+    Ok(said)
+}
+
+/// `cones wait` there, asked in short turns: a connection held open for hours would not outlive
+/// this machine's sleep, and an interrupted wait would leave its other half behind. `None` is a
+/// timeout. An outage under a minute, such as this machine waking, is waited out.
+pub fn wait(
+    state: &Path,
+    host: &Host,
+    ids: &[&str],
+    timeout: Option<Duration>,
+) -> Result<Option<Said>> {
+    const TURN: Duration = Duration::from_secs(20);
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut answered: Option<Instant> = None;
+    loop {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let turn = left.unwrap_or(TURN).min(TURN);
+        let mut args: Vec<OsString> = vec!["wait".into()];
+        args.push(format!("--timeout={:.3}", turn.as_secs_f64().max(0.01)).into());
+        args.push("--".into());
+        for id in ids {
+            args.push(native(id)?.into());
+        }
+        match run(state, host, &args, turn + READ, false) {
+            Err(e) => {
+                let brief = answered.is_some_and(|at| at.elapsed() < REST_MAX);
+                if !brief || !e.is::<Failure>() {
+                    return Err(e);
+                }
+                let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                std::thread::sleep(left.unwrap_or(REST).min(REST));
+            }
+            Ok(said) if said.code == 2 && said.stdout.trim() == "timeout" => {
+                answered = Some(Instant::now())
+            }
+            Ok(mut said) => {
+                // A session that leaves between two turns is unknown to the second.
+                let gone = |id: &&&str| said.stderr.contains(&format!("no live session {id}"));
+                if said.code == 1
+                    && answered.is_some()
+                    && let Some(id) = ids.iter().find(gone)
+                {
+                    said.stdout = format!("{id}\tgone\n");
+                    said.stderr.clear();
+                    said.code = 0;
+                }
+                for id in ids {
+                    said.stdout = mark(&said.stdout, &host.name, id);
+                }
+                return Ok(Some(said));
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(None);
+        }
+    }
+}
+
+/// The session in this terminal: the host's own attach command on a terminal there, over a
+/// connection of its own, so a stuck read cannot freeze it and it takes no place from the reads.
+/// Leaving it, or losing the link, ends the client and not the session.
+///
+/// The terminal takes stdin, so this script is on the command line, where the login shell reads
+/// it first: single quotes with neither a quote nor a backslash inside mean the same to sh, zsh
+/// and fish.
+pub fn attach(host: &Host, id: &str) -> Result<Command> {
+    let script = format!(
+        "PATH=\"{PATHS}\"; COLORTERM=truecolor; export PATH COLORTERM; \
+         command -v cones >/dev/null 2>&1 || {{ echo \"cones is not installed there\"; exit 127; }}; \
+         case $(cones --version </dev/null) in {OLDER}) \
+         echo \"cones there is too old; it needs {OLDEST} or later\"; exit 125;; \
+         \"cones \"[0-9]*) ;; *) echo \"cones there does not run\"; exit 126;; esac; \
+         exec cones __attach {}",
+        native(id)?
+    );
+    debug_assert!(!script.contains(['\'', '\\', '\n']));
+    let mut c = Command::new("ssh");
+    // No escape character: a pasted line may start with `~.`, which would end the client.
+    c.args(["-t", "-e", "none"]);
+    options(&mut c, &alone());
+    c.args(["--", &host.ssh, &format!("/bin/sh -c '{script}'")]);
+    Ok(c)
 }
 
 /// What `cones launch --host` carries over. Unset fields follow the remote's own settings.
@@ -461,6 +793,7 @@ pub struct Watch {
     pub starting: usize,
     reading: Option<mpsc::Receiver<Result<Roster, Failure>>>,
     next: Instant,
+    ticked: DateTime<Utc>,
     /// Something changed there while a read was out, so its answer may be older.
     again: bool,
     failed: u32,
@@ -476,6 +809,7 @@ impl Watch {
             starting: 0,
             reading: None,
             next: Instant::now(),
+            ticked: Utc::now(),
             again: false,
             failed: 0,
         }
@@ -485,6 +819,11 @@ impl Watch {
     /// Never waits.
     pub fn tick(&mut self, state: &Path) -> bool {
         let mut changed = false;
+        // The rest is not counted while this machine sleeps, so waking asks at once.
+        let now = Utc::now();
+        if now - std::mem::replace(&mut self.ticked, now) > FRESH {
+            self.hurry();
+        }
         if let Some(rx) = &self.reading {
             let result = match rx.try_recv() {
                 Ok(result) => result,
@@ -496,6 +835,8 @@ impl Watch {
             self.reading = None;
             changed = true;
             match result {
+                // Older than something done there since: read again before believing it.
+                Ok(_) if self.again => {}
                 Ok(roster) => {
                     self.roster = roster;
                     self.answered = Some(Utc::now());
@@ -504,9 +845,13 @@ impl Watch {
                     self.next = Instant::now() + REST;
                 }
                 Err(f) => {
+                    let refused = ["Permission denied (", "Too many authentication failures"];
+                    let rest = match refused.iter().any(|r| f.why.contains(r)) {
+                        true => REFUSED,
+                        false => (REST * 2u32.pow(self.failed.min(4))).min(REST_MAX),
+                    };
                     self.failure = Some(f);
-                    self.next =
-                        Instant::now() + (REST * 2u32.pow(self.failed.min(4))).min(REST_MAX);
+                    self.next = Instant::now() + rest;
                     self.failed += 1;
                 }
             }
@@ -559,6 +904,12 @@ impl Watch {
             parts.push(format!("starting {}", self.starting));
         }
         parts.join(" · ")
+    }
+
+    /// The host took this row off its list; the next read confirms it.
+    pub fn forget(&mut self, id: &str) {
+        self.roster.rows.retain(|r| r.id != id);
+        self.hurry();
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = (&Row, &Session)> {

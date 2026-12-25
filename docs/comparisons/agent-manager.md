@@ -22,7 +22,7 @@ scheduled jobs run in the same list. agent-manager lists cost tracking as not ye
 supported. [cones support][c-harness], [history][c-history], [jobs][c-jobs]
 
 cones leaves worktree creation and code review to your tools, runs only on macOS
-and only [lists and starts](../config.md#hosts) sessions on other machines. Both keep sessions running after the dashboard quits:
+and reaches [other machines](../config.md#hosts) only through a cones installed there. Both keep sessions running after the dashboard quits:
 agent-manager through tmux, cones through native background sessions and its own
 terminal host. [Dashboard][c-dashboard], [viewer][c-viewer]
 

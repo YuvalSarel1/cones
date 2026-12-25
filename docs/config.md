@@ -204,21 +204,24 @@ runs ssh. `cones config set hosts '[{name: home, ssh: home}]'` writes it; the da
 editor does not show it.
 
 [`cones ls`](cli.md#remote-hosts) and the [dashboard](dashboard.md#remote-hosts) then list each
-host's sessions, and `cones launch --host NAME` starts one there. Showing, messaging, stopping,
-resuming, searching and opening a remote session are not supported, nor are remote jobs.
+host's sessions, start new ones there, open them and act on them. Jobs stay with the machine
+that runs them.
 
-cones asks the host's own `cones`, version 0.4.39 or later, over ssh. It is looked for on the
-PATH of a non-interactive ssh shell, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`
-and `/usr/local/bin`. Nothing is installed or left running there, and the host's own settings
-decide which harnesses, models and permissions a session starts with. A host's own `hosts` are
-not followed.
+cones asks the host's own `cones` over ssh, so every host needs cones: 0.4.39 or later to be
+listed, and the same version as this machine to be sure of the rest. A host older than this
+section opens only Claude Code's background sessions. cones is looked for on the PATH of a
+non-interactive ssh shell, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and
+`/usr/local/bin`. Nothing is installed or left running there, and the host's own settings decide
+which harnesses, models and permissions a session starts with. A host's own `hosts` are not
+followed.
 
-ssh runs without a terminal and never asks: a host that wants a password, a key passphrase or a
-host key confirmed is reported unreachable. Run `ssh NAME` once by hand to accept its key, and
-keep a key with a passphrase in the ssh agent. Connecting is given 5 seconds, and a list 15
-seconds in all. The connection is shared between reads and closes after a minute unused; its
-socket is in `STATE_DIR/ssh`. A state directory with a long path, or a space in it, connects anew
-each time.
+ssh never asks: a host that wants a password, a key passphrase or a host key confirmed is
+reported unreachable, and after a refused login the dashboard waits ten minutes or for `ctrl+r`.
+Run `ssh NAME` once by hand to accept its key, and keep a key with a passphrase in the ssh agent.
+Neither the agent nor any port or display is forwarded. Connecting is given 5 seconds, and a list
+15 seconds in all. Reads share one connection, which closes after a minute unused; its socket is
+in `STATE_DIR/ssh`. A state directory with a long path, or a space in it, connects anew each
+time. An open session has a connection of its own.
 
 ## Pane
 

@@ -246,15 +246,28 @@ Activity and process columns show `-`, and the header's counts, `ctrl+s` groupin
 unread marks cover this machine alone. Runs that started no session are left to `cones ls`.
 
 A host is read in the background, five seconds after its last answer, so a slow or sleeping one
-never holds up the list. `ctrl+r` reads it at once. When a read fails, its line says
-`unreachable` or `cannot list it`, with the reason below, and reads grow up to a minute apart.
-Its last rows stay, dimmed, and the line says how long ago it answered.
+never holds up the list. `ctrl+r`, or this machine waking, reads it at once. When a read fails,
+its line says `unreachable` or `cannot list it`, with the reason below, and reads grow up to a
+minute apart. Its last rows stay, dimmed, and the line says how long ago it answered.
+
+| Key on a remote session | What it does |
+| --- | --- |
+| `enter`, `→`, `tab` | Opens the session in the pane, live, as it would on its own machine. A session in a plain terminal there cannot be joined; the pane's error says so. |
+| `ctrl+x` twice | Stops it and takes it off the host's list, as [`cones rm`](cli.md#remote-hosts) does. |
+| `ctrl+n` | Renames it. |
+| `ctrl+y` | Forks it there, on its own harness. |
+| `ctrl+q` | Reads its conversation, sends a note, asks a side question or compacts it. |
+
+Leaving the pane, quitting or losing the connection ends the view and not the session. A lost
+connection closes the pane and says so; Enter opens it again. A client in a cones terminal, such
+as pi or OpenCode, shows its current screen without scrollback, and opens in one dashboard at a
+time.
 
 An instruction typed on a remote row starts a session on that host, in that row's folder, with
 the composer's harness and otherwise the host's own settings; it carries no images. A failed
-start restores the instruction. For a folder with no session yet, use
-[`cones launch --host`](cli.md#remote-hosts). Every key that would open, stop, rename, fork,
-message, place or otherwise act on the row says that cones cannot do it from here yet.
+start restores the instruction. To start in a folder with no session yet, type `HOST:PATH`, such
+as `home:~/src/app`, on [`+ add folder`](#add-a-folder); `ctrl+x` twice closes it. Placing,
+highlighting, coordinating and launch settings are for this machine's sessions, and say so.
 
 ### Places
 

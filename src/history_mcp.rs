@@ -260,7 +260,7 @@ fn control_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "cones_ls",
-            "description": "Live sessions and supervised runs, as `cones ls --json` prints them. A row with `host` is on another machine and no other tool takes its id. Starts nothing.",
+            "description": "Live sessions and supervised runs, as `cones ls --json` prints them. A row with `host` is on another machine; the tools here take its id as listed. Starts nothing.",
             "inputSchema": {"type": "object", "properties": {
                 "dir": {"type": "string", "description": "Only rows working in this folder or under it."}
             }, "additionalProperties": false},
@@ -276,6 +276,7 @@ fn control_tools() -> Vec<Value> {
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
                 "name": {"type": "string"},
+                "host": {"type": "string", "description": "Start it on this machine from the `hosts` setting, where `dir` is resolved. Not with `parent`."},
                 "parent": {"type": "string", "description": "List it beneath this live session's id, or `self` for yours. Omit for a session of its own."}
             }),
             &["dir"],
@@ -363,7 +364,7 @@ fn control_argv(name: &str, arguments: &Value) -> Result<Vec<String>> {
     let allowed: &[&str] = match name {
         "cones_ls" => &["dir"],
         "cones_launch" => &[
-            "dir", "prompt", "harness", "model", "effort", "name", "parent",
+            "dir", "prompt", "harness", "model", "effort", "name", "host", "parent",
         ],
         "cones_resume" | "cones_fork" | "cones_stop" | "cones_compact" => &["id"],
         "cones_btw" => &["id", "question", "model", "timeout_seconds"],

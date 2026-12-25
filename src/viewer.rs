@@ -483,6 +483,11 @@ impl Viewer {
         self.kill();
     }
 
+    /// Readable when a hosted terminal has something to say.
+    pub(crate) fn wakes(&self) -> std::os::fd::RawFd {
+        self.master.as_raw_fd()
+    }
+
     pub(crate) fn host(&self) -> Option<&crate::terminal_host::Record> {
         self.remote.as_ref().map(|r| &r.record)
     }

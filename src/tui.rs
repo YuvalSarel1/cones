@@ -248,6 +248,8 @@ pub enum Kind {
     /// A session on another machine: a key no local row has, and its state while that is
     /// current. A kind of its own, so nothing that acts on a local session can take one.
     Remote(String, String),
+    /// A folder on another machine kept to start work in, as `HOST:PATH`.
+    RemoteFolder(String),
     /// Inserted by `App::rebuild`, outside `Data::rows`.
     Menu,
     /// An open folder with no live sessions, in `~` form.
@@ -277,6 +279,7 @@ impl Kind {
             Self::Run(..) => "run",
             Self::Host => "host",
             Self::Remote(..) => "remote",
+            Self::RemoteFolder(_) => "remote_folder",
             Self::Menu => "menu",
             Self::Folder(_) => "folder",
             Self::NewFolder => "new_folder",
@@ -305,7 +308,10 @@ impl Kind {
             Kind::Session(id, _) | Kind::Run(id, _) | Kind::Remote(id, _) => Some(id),
             Kind::History(key) => Some(key),
             Kind::Menu => Some("menu"),
-            Kind::Folder(dir) | Kind::Folded(dir) | Kind::Heading(dir) => Some(dir),
+            Kind::Folder(dir)
+            | Kind::Folded(dir)
+            | Kind::Heading(dir)
+            | Kind::RemoteFolder(dir) => Some(dir),
             Kind::NewFolder => Some("new folder"),
             Kind::Suggestion(key, _) => Some(key),
             Kind::NewJob => Some("new job"),
@@ -1652,7 +1658,7 @@ pub fn list(jobs_path: &Path, state: &Path, claude: &Path) -> Result<String> {
             }
             Kind::History(key) => (key.clone(), "-".into()),
             Kind::Menu => ("menu".to_owned(), "-".to_owned()),
-            Kind::Folder(dir) => ("folder".to_owned(), dir.clone()),
+            Kind::Folder(dir) | Kind::RemoteFolder(dir) => ("folder".to_owned(), dir.clone()),
             Kind::NewFolder => ("new folder".to_owned(), "-".to_owned()),
             Kind::Suggestion(_, dir) => ("suggestion".to_owned(), dir.clone()),
             Kind::NewJob => ("new job".to_owned(), "-".to_owned()),
@@ -1715,7 +1721,8 @@ fn enter_verb(kind: Option<&Kind>, menu: usize) -> &'static str {
         Some(Kind::Session(..) | Kind::Run(..)) => "attach",
         Some(Kind::History(_)) => "resume",
         Some(Kind::Menu) => MENU[menu].1,
-        Some(Kind::Folder(_)) => "start here",
+        Some(Kind::Remote(..)) => "attach",
+        Some(Kind::Folder(_) | Kind::RemoteFolder(_)) => "start here",
         Some(Kind::NewFolder | Kind::Suggestion(..)) => "add folder",
         Some(Kind::NewJob) => "new job",
         _ => "open",
@@ -2736,10 +2743,31 @@ fn remote_key(id: &str) -> String {
     format!("remote:{id}")
 }
 
+/// Why a client of a remote session ended. ssh speaks on stderr and everything there on the
+/// terminal, so what it last showed is the reason.
+fn remote_exit(viewer: &Viewer, what: &str, code: Option<i32>) -> String {
+    let error = String::from_utf8_lossy(viewer.stderr_tail()).into_owned();
+    let said = error.lines().rev().map(str::trim).find(|l| !l.is_empty());
+    if code == Some(255) {
+        let why = said.unwrap_or("the connection ended");
+        return warning(format!(
+            "{what} disconnected · cones stopped nothing there · {why}"
+        ));
+    }
+    let screen = viewer.screen().contents();
+    let shown = screen.lines().rev().map(str::trim).find(|l| !l.is_empty());
+    let why = shown.or(said).unwrap_or("it gave no reason");
+    warning(format!(
+        "{what} failed: {}",
+        why.trim_start_matches("cones: ")
+    ))
+}
+
 /// Each host's line and its sessions under `HOST:FOLDER` headings, in one table. Rows a host
 /// gave a while ago are dim and still: they are what it said then.
 fn remote_rows(
     remotes: &[remote::Watch],
+    kept: &BTreeSet<String>,
     data: &Data,
     hide_reply: bool,
     widths: &mut Widths,
@@ -2813,6 +2841,7 @@ fn remote_rows(
         if !folders.is_empty() {
             out.extend(head.take());
         }
+        let mut shown = BTreeSet::new();
         for (folder, rows) in folders {
             let mut heading = Row {
                 kind: Kind::Header,
@@ -2823,6 +2852,7 @@ fn remote_rows(
                 counted(&mut heading, end, &states);
             }
             out.push(heading);
+            shown.insert(folder);
             for (row, s) in rows {
                 let mut cells = cells.next().unwrap_or_default();
                 if stale {
@@ -2838,6 +2868,26 @@ fn remote_rows(
                     cells,
                 });
             }
+        }
+        for folder in kept {
+            // One with a session is a heading above, whichever way its path was typed.
+            let Some((_, dir)) = folder
+                .split_once(':')
+                .filter(|(host, _)| *host == w.host.name)
+            else {
+                continue;
+            };
+            if shown.contains(&w.roster.folder(&w.host.name, Path::new(dir))) {
+                continue;
+            }
+            out.push(Row {
+                kind: Kind::Header,
+                cells: vec![(folder.clone(), heading_style(folder))],
+            });
+            out.push(Row {
+                kind: Kind::RemoteFolder(folder.clone()),
+                cells: vec![("no sessions here".to_owned(), dim())],
+            });
         }
     }
     out
@@ -8773,6 +8823,8 @@ fn seed_prompt(entry: &history::Entry, conversation: &str) -> String {
 
 #[derive(Clone, Copy)]
 enum SessionAction {
+    /// Another machine's conversation, whose transcript is not here to preview.
+    Read,
     Send,
     Btw,
     Compact,
@@ -9407,6 +9459,16 @@ fn open_folders(
 fn write_open_folders(state: &Path, open: &BTreeSet<PathBuf>) -> std::io::Result<()> {
     let dirs: Vec<&PathBuf> = open.iter().collect();
     std::fs::write(state.join(OPEN_FOLDERS), serde_json::to_vec(&dirs).unwrap())
+}
+
+/// Folders on remote hosts kept to start work in, as `HOST:PATH`, under the state directory.
+const REMOTE_FOLDERS: &str = "remote-folders.json";
+
+fn read_remote_folders(state: &Path) -> BTreeSet<String> {
+    std::fs::read(state.join(REMOTE_FOLDERS))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 fn read_open_folders(state: &Path) -> Option<BTreeSet<PathBuf>> {
@@ -10285,6 +10347,7 @@ struct App {
     remotes: Vec<remote::Watch>,
     remote_widths: Widths,
     remote_starts: Vec<RemoteStart>,
+    remote_folders: BTreeSet<String>,
     /// Cross-harness forks keyed by their current row id, until the child reports its own id.
     seeded: Vec<Seeded>,
     /// Sessions a coordinator launch became, with its keystroke, until their claim lands.
@@ -10768,6 +10831,7 @@ impl App {
             remotes: Vec::new(),
             remote_widths: Widths::new(),
             remote_starts: Vec::new(),
+            remote_folders: read_remote_folders(state),
             seeded: Vec::new(),
             claiming: HashMap::new(),
             opening: None,
@@ -13036,6 +13100,7 @@ impl App {
         }
         let remotes = remote_rows(
             &self.remotes,
+            &self.remote_folders,
             &self.data,
             self.split_active() && self.data.columns_default,
             &mut self.remote_widths,
@@ -13311,7 +13376,7 @@ impl App {
         match kind {
             Kind::Session(id, _) => Some(id.clone()),
             Kind::Run(id, _) => Some(format!("run:{id}")),
-            Kind::History(key) => Some(key.clone()),
+            Kind::History(key) | Kind::Remote(key, _) => Some(key.clone()),
             _ => None,
         }
     }
@@ -14068,6 +14133,10 @@ impl App {
     }
 
     fn rename_selected(&mut self) {
+        if self.remote_session().is_some() {
+            self.mode = Mode::Rename(Input::default());
+            return;
+        }
         match self.selected_session() {
             Some(s) if harness::by_name(&s.harness).is_some_and(|spec| spec.operations.rename) => {
                 self.mode = Mode::Rename(Input::default());
@@ -14079,6 +14148,21 @@ impl App {
 
     fn submit_rename(&mut self, name: &str) -> Result<()> {
         self.mode = Mode::Normal;
+        if let Some((host, id, _)) = self.remote_session() {
+            if name.is_empty() {
+                self.status = warning("a session on another machine needs a name typed here");
+                return Ok(());
+            }
+            let name = name.to_owned();
+            self.remote_action(format!("renaming on {}", host.name), move |state| {
+                remote::done(state, &host, &["rename"], &id, &[&name])?;
+                Ok(ActionResult {
+                    message: format!("renamed to {name}"),
+                    answer: None,
+                })
+            });
+            return Ok(());
+        }
         let Some(session) = self.selected_session() else {
             return Ok(());
         };
@@ -14657,7 +14741,9 @@ impl App {
         };
         let owned = key.starts_with("terminal:")
             || self.viewer_harness(&key).is_some_and(|kind| {
+                // Another machine's session needs no owner here: this is a client of it.
                 kind != HarnessKind::Codex
+                    && !key.starts_with("remote:")
                     && (kind != HarnessKind::Claude
                         || self.pending.iter().any(|p| {
                             p.session.session_id == key && p.session.forked_from.is_some()
@@ -14803,6 +14889,9 @@ impl App {
     }
 
     fn viewer_harness(&self, key: &str) -> Option<HarnessKind> {
+        if let Some((_, _, session)) = self.remote_row(key) {
+            return harness::by_name(&session.harness).map(|s| s.kind);
+        }
         if let Some(session) = self.data.sessions.iter().find(|s| s.session_id == key) {
             return harness::by_name(&session.harness).map(|s| s.kind);
         }
@@ -15296,6 +15385,8 @@ impl App {
             let what = open.what.clone();
             let message = if status.success() {
                 format!("back from {what}")
+            } else if open.key.starts_with("remote:") {
+                remote_exit(&open.viewer, &what, status.code())
             } else {
                 let error = String::from_utf8_lossy(open.viewer.stderr_tail());
                 match error.lines().rev().find(|line| !line.trim().is_empty()) {
@@ -16268,7 +16359,21 @@ impl App {
                     move || history_command(&entry, &policy)
                 });
             }
-            Kind::Remote(..) => self.refuse_remote("open it"),
+            Kind::Remote(key, _) => {
+                let Some((host, _, session)) = self.remote_row(&key) else {
+                    return Ok(());
+                };
+                let what = format!("{} on {}", session.harness, host.name);
+                match remote::attach(host, &session.session_id) {
+                    Ok(c) => {
+                        self.open(self.size, c, &what, key, None);
+                    }
+                    Err(e) => self.status = warning(format!("attach failed: {e:#}")),
+                }
+            }
+            Kind::RemoteFolder(dir) => {
+                self.status = format!("type an instruction · enter starts a session in {dir}");
+            }
             Kind::Menu => self.open_menu(),
             Kind::NewFolder => self.add_folder(),
             Kind::Suggestion(_, dir) => {
@@ -16513,13 +16618,102 @@ impl App {
 
     /// The machine and folder of the selected row, when it is a remote one.
     fn remote_target(&self) -> Option<(config::Host, PathBuf)> {
+        match self.selected().map(|r| &r.kind) {
+            Some(Kind::Remote(key, _)) => {
+                let (host, _, s) = self.remote_row(key)?;
+                Some((host.clone(), s.cwd.clone()))
+            }
+            Some(Kind::RemoteFolder(folder)) => {
+                let (host, dir) = remote::split(&self.data.remotes, folder)?;
+                Some((host.clone(), dir.into()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The host, row and session a remote row's key names.
+    fn remote_row(&self, key: &str) -> Option<(&config::Host, &remote::Row, &Session)> {
+        let id = key.strip_prefix("remote:")?;
+        self.remotes.iter().find_map(|w| {
+            let (row, s) = w.sessions().find(|(r, _)| r.id == id)?;
+            Some((&w.host, row, s))
+        })
+    }
+
+    /// The selected remote session: its host, the id its harness goes by and its row's key.
+    fn remote_session(&self) -> Option<(config::Host, String, String)> {
         let Some(Kind::Remote(key, _)) = self.selected().map(|r| &r.kind) else {
             return None;
         };
-        self.remotes.iter().find_map(|w| {
-            let (_, s) = w.sessions().find(|(r, _)| remote_key(&r.id) == *key)?;
-            Some((w.host.clone(), s.cwd.clone()))
-        })
+        let (host, _, s) = self.remote_row(key)?;
+        Some((host.clone(), s.session_id.clone(), key.clone()))
+    }
+
+    /// Run something on a remote host off the dashboard's thread; the status line reports it.
+    fn remote_action(
+        &mut self,
+        label: String,
+        work: impl FnOnce(&Path) -> Result<ActionResult> + Send + 'static,
+    ) {
+        self.status = label.clone();
+        let (tx, rx) = mpsc::channel();
+        let state = self.state.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work(&state));
+        });
+        self.session_actions.push((label, rx));
+    }
+
+    /// Keep `HOST:PATH` as a place to start work, or drop it.
+    fn save_remote_folders(&mut self) {
+        let saved = serde_json::to_vec(&self.remote_folders).unwrap();
+        if let Err(e) = std::fs::write(self.state.join(REMOTE_FOLDERS), saved) {
+            self.status = warning(format!("remote folders kept for this dashboard only: {e}"));
+        }
+    }
+
+    fn stop_remote(&mut self, key: String) {
+        let Some((host, row, session)) = self.remote_row(&key) else {
+            return;
+        };
+        let (host, id) = (host.clone(), row.id.clone());
+        let label = session.title.as_deref().and_then(fleet::headline);
+        let label = label.unwrap_or_else(|| session.session_id.chars().take(8).collect());
+        if let Some(action) = self.stopping.iter().find(|a| a.id == key) {
+            self.status = action.message();
+            self.armed = None;
+            return;
+        }
+        if self.armed.take().as_ref() != Some(&key) {
+            self.status = format!(
+                "ctrl+x again to delete it on {} · any other key keeps it",
+                host.name
+            );
+            self.arm(key);
+            return;
+        }
+        if let Some(i) = self.viewer_index(&key) {
+            self.close(i);
+        }
+        let state = self.state.clone();
+        self.queue_stop(key, "delete", move || {
+            let native = &id[host.name.len() + 1..];
+            let said = remote::remove(&state, &host, &[native])?;
+            let why = said.stderr.replace(&id, "it");
+            anyhow::ensure!(
+                said.code == 0,
+                "{}",
+                why.trim().trim_start_matches("cones: ")
+            );
+            Ok(true)
+        });
+        if let Some(action) = self.stopping.last_mut() {
+            action.label = format!(
+                "{label} on {}",
+                action.id["remote:".len()..].split(':').next().unwrap()
+            );
+            self.status = action.message();
+        }
     }
 
     /// What `action` would do to a selected remote row, when that is something it cannot.
@@ -16528,11 +16722,6 @@ impl App {
         let empty = self.composer_text().trim().is_empty();
         Some(match action {
             KeyAction::Enter if self.terminal_selected() => "open a terminal there",
-            KeyAction::Enter | KeyAction::Right | KeyAction::Tab if empty => "open it",
-            KeyAction::Stop => "stop or remove it",
-            KeyAction::Rename => "rename it",
-            KeyAction::Fork => "fork it",
-            KeyAction::Actions => "message it",
             KeyAction::Coordinate => "start a coordinator there",
             KeyAction::Settings => "change its launch settings",
             KeyAction::Expand if empty => "show its details",
@@ -16768,10 +16957,17 @@ impl App {
     }
 
     fn open_session_actions(&mut self) {
+        // Its own machine says what its harness supports.
+        let away = self.remote_session().is_some();
         let rows = [
-            (self.can_send(), "send a note…", "send"),
-            (self.can_btw(), "ask a side question…", "btw"),
-            (self.can_compact(), "compact the conversation", "compact"),
+            (away, "read the conversation", "read"),
+            (away || self.can_send(), "send a note…", "send"),
+            (away || self.can_btw(), "ask a side question…", "btw"),
+            (
+                away || self.can_compact(),
+                "compact the conversation",
+                "compact",
+            ),
         ];
         let rows: Vec<_> = rows
             .into_iter()
@@ -16801,9 +16997,10 @@ impl App {
         let action = match action {
             "send" => SessionAction::Send,
             "btw" => SessionAction::Btw,
+            "read" => SessionAction::Read,
             _ => SessionAction::Compact,
         };
-        if matches!(action, SessionAction::Compact) {
+        if matches!(action, SessionAction::Compact | SessionAction::Read) {
             self.submit_session_action(action, String::new());
         } else {
             self.mode = Mode::SessionAction(SessionActionInput {
@@ -16814,6 +17011,48 @@ impl App {
     }
 
     fn submit_session_action(&mut self, action: SessionAction, text: String) {
+        if let Some((host, id, key)) = self.remote_session() {
+            self.mode = Mode::Normal;
+            let label = match action {
+                SessionAction::Read => "reading from",
+                SessionAction::Send => "sending a note to",
+                SessionAction::Btw => "asking a side question on",
+                SessionAction::Compact => "compacting on",
+            };
+            self.remote_action(format!("{label} {}", host.name), move |state| {
+                let said = |said: remote::Said| {
+                    anyhow::ensure!(said.code == 0, "{}", said.stderr.trim());
+                    Ok(said.stdout)
+                };
+                let on = &host.name;
+                let (message, answer) = match action {
+                    SessionAction::Read => {
+                        let text = said(remote::show(state, &host, &id, vec![])?)?;
+                        let shown = (key, format!("The conversation on {on}"), text);
+                        (format!("read from {on}"), Some(shown))
+                    }
+                    SessionAction::Send => {
+                        remote::note(state, &host, &id, &text)?;
+                        // `cones send` there cannot know who typed it.
+                        let as_peer = "read there as another agent's · open it to type as yourself";
+                        (format!("sent · {as_peer}"), None)
+                    }
+                    SessionAction::Btw => {
+                        let answer =
+                            said(remote::ask_aside(state, &host, &id, &text, None, None)?)?;
+                        let message =
+                            "answered from a read-only fork; the conversation was not changed";
+                        (message.into(), Some((key, text, answer)))
+                    }
+                    SessionAction::Compact => {
+                        remote::done(state, &host, &["compact"], &id, &[])?;
+                        (format!("compacted {on}:{id}"), None)
+                    }
+                };
+                Ok(ActionResult { message, answer })
+            });
+            return;
+        }
         let session = self.selected_session().cloned();
         let key = self
             .selected()
@@ -16824,6 +17063,7 @@ impl App {
         let (state, claude) = (self.state.clone(), self.claude.clone());
         self.mode = Mode::Normal;
         let label = match action {
+            SessionAction::Read => return,
             SessionAction::Send => "sending note",
             SessionAction::Btw => "asking a read-only side question",
             SessionAction::Compact => "compacting the conversation",
@@ -16833,6 +17073,7 @@ impl App {
         std::thread::spawn(move || {
             let result = (|| -> Result<ActionResult> {
                 match action {
+                    SessionAction::Read => anyhow::bail!("its preview is beside the list"),
                     SessionAction::Send => {
                         let session = session.context("the session left the list")?;
                         // The owner's own words, as typed into the session itself.
@@ -16910,6 +17151,9 @@ impl App {
         }
         if changed {
             self.invalidate();
+            for remote in &mut self.remotes {
+                remote.hurry();
+            }
         }
         changed
     }
@@ -16957,6 +17201,16 @@ impl App {
     /// one; every other row starts a new session in a launchable harness, seeded with the
     /// conversation as cones exports it. The model is the one ctrl+o set for that harness.
     fn open_fork_menu(&mut self) {
+        if let Some((host, id, _)) = self.remote_session() {
+            self.remote_action(format!("forking on {}", host.name), move |state| {
+                let fork = remote::fork(state, &host, &id)?;
+                Ok(ActionResult {
+                    message: format!("forked · {fork}"),
+                    answer: None,
+                })
+            });
+            return;
+        }
         let Some(entry) = self.fork_source() else {
             self.status =
                 "fork needs a session with a native conversation id and transcript".into();
@@ -17725,6 +17979,19 @@ impl App {
             self.status = "type a path · tab completes it".into();
             return;
         }
+        if remote::split(&self.data.remotes, text.trim()).is_some_and(|(_, dir)| !dir.is_empty()) {
+            // Only its host can say whether it exists; a start there does.
+            let folder = text.trim().trim_end_matches('/').to_owned();
+            self.folder = Input::default();
+            self.suggested = None;
+            self.status =
+                format!("{folder} added · type an instruction and enter starts a session there");
+            self.remote_folders.insert(folder.clone());
+            self.save_remote_folders();
+            self.rebuild();
+            self.select_row(&folder);
+            return;
+        }
         // A missing folder asks first; Enter again creates it, as `mkdir -p` would.
         if let Some(path) = crate::expand_path(Path::new(text.trim()), &self.cwd)
             .ok()
@@ -18158,6 +18425,7 @@ impl App {
                 (
                     "enter",
                     match form.action {
+                        SessionAction::Read => "read",
                         SessionAction::Send => "send note",
                         SessionAction::Btw => "ask read-only",
                         SessionAction::Compact => "compact",
@@ -18228,8 +18496,17 @@ impl App {
                 compact(keys)
             }
             Mode::Normal if self.remote_target().is_some() => {
-                let (host, _) = self.remote_target().unwrap();
-                Line::styled(format!("runs on {} · listed here only", host.name), dim())
+                let mut keys = vec![("ctrl+x", "close")];
+                if self.remote_session().is_some() {
+                    keys = vec![
+                        ("enter", self.enter_label()),
+                        ("ctrl+x", "delete"),
+                        ("ctrl+n", "rename"),
+                        ("ctrl+y", "fork"),
+                        ("ctrl+q", "more"),
+                    ];
+                }
+                compact(keys)
             }
             Mode::Normal => {
                 let mut keys = vec![];
@@ -18288,6 +18565,20 @@ impl App {
     fn stop(&mut self) {
         let id = match self.selected().map(|r| r.kind.clone()) {
             Some(Kind::Folder(dir)) => return self.remove_folder(dir),
+            Some(Kind::Remote(key, _)) => return self.stop_remote(key),
+            Some(Kind::RemoteFolder(dir)) => {
+                if self.armed.take().as_ref() == Some(&dir) {
+                    self.remote_folders.remove(&dir);
+                    self.status = format!("{dir} closed · the folder itself is untouched");
+                    self.save_remote_folders();
+                    self.rebuild();
+                } else {
+                    self.status =
+                        "ctrl+x again to close this folder · any other key keeps it".into();
+                    self.arm(dir);
+                }
+                return;
+            }
             Some(Kind::Session(id, _))
                 if self.pending.iter().any(|p| p.session.session_id == id)
                     && self.viewer_index(&id).is_none() =>
@@ -18511,6 +18802,24 @@ impl App {
                 "outcome": match &result { Ok(true) => "applied", Ok(false) => "already_finished", Err(_) => "failed" },
                 "error": result.as_ref().err().map(|e| format!("{e:#}")),
             }));
+            if let Some(id) = action.id.strip_prefix("remote:") {
+                let host = id.split(':').next();
+                if let Some(w) = self
+                    .remotes
+                    .iter_mut()
+                    .find(|w| Some(w.host.name.as_str()) == host)
+                {
+                    match &result {
+                        Ok(_) => w.forget(id),
+                        Err(_) => w.hurry(),
+                    }
+                }
+                self.status = match result {
+                    Ok(_) => String::new(),
+                    Err(e) => warning(format!("delete failed: {e:#}")),
+                };
+                continue;
+            }
             self.status = match result {
                 Ok(true) if action.context["terminal_host"].is_string() => {
                     let host = action.context["terminal_host"].as_str().unwrap();
@@ -18732,7 +19041,7 @@ impl App {
                     let text = pick.rows.get(pick.at).map(|r| r.text.clone());
                     let fork = pick.fork.take();
                     self.close_pick();
-                    if matches!(text.as_deref(), Some("send" | "btw" | "compact")) {
+                    if matches!(text.as_deref(), Some("read" | "send" | "btw" | "compact")) {
                         self.session_action_input(text.as_deref().unwrap_or(""));
                         return Ok(false);
                     }
@@ -19798,7 +20107,9 @@ impl App {
                         "btw › ",
                         "a question answered read-only, without changing this session",
                     ),
-                    SessionAction::Compact => ("compact › ", "enter to compact the conversation"),
+                    SessionAction::Read | SessionAction::Compact => {
+                        ("compact › ", "enter to compact the conversation")
+                    }
                 };
                 let mut spans = vec![Span::styled(label, Style::default().fg(ORANGE))];
                 spans.extend(form.input.spans(placeholder));

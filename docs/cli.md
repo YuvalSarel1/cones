@@ -91,8 +91,26 @@ the rest follows the host's settings. `--parent`, `--wait` and `--print-command`
 `--host`. An error says that nothing was started, or, when the connection was lost after the
 request arrived, that the session may have started.
 
-Every other command that takes a session id refuses a `HOST:ID` and does nothing. Run it on the
-host.
+These take a `HOST:ID` and run the host's own command of the same name on it, with the output and
+exit code described in their sections: `show`, `send`, `wait`, `stop`, `rm`, `rename`, `resume`,
+`fork`, `btw` and `compact`. Output names the session by its `HOST:ID`, except a conversation or
+an answer, which is printed as it is.
+
+- `stop` and `rm` take local and remote ids together, so `cones ls --status done | cones rm -`
+  closes finished agents everywhere. `rm` on a host removes only a session or run it lists, never
+  a folder or a job.
+- `wait` watches the sessions of one machine. It outlasts an outage of up to a minute, such as
+  this machine sleeping.
+- `send` delivers the note as from another agent: the host cannot tell who sent it.
+- `show --follow` is refused.
+- `search --host NAME` searches that host's history, where `--dir` and `--home` are absolute
+  paths. Each hit is marked with its `HOST:ID`, `id` in `--json`.
+
+When the connection is lost partway, the error says the command may have been done there. cones
+never repeats one by itself.
+
+Every other command that takes a session id, such as `place`, `adopt` and `comms`, refuses a
+`HOST:ID` and does nothing.
 
 ### Searching conversations
 

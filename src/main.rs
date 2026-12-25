@@ -420,6 +420,10 @@ enum Action {
         wait_seconds: u64,
         #[arg(long)]
         json: bool,
+        /// Search this configured remote host's history instead. `--dir` and `--home` are
+        /// absolute paths there.
+        #[arg(long, value_name = "NAME")]
+        host: Option<String>,
     },
     /// Build the meaning-search index for every conversation, with progress; see docs/cli.md.
     Index {
@@ -1303,6 +1307,10 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Resume { id } => {
+            if let Some((host, id)) = cones::remote::split(&hosts, &id) {
+                let said = cones::remote::act(&state, host, &["resume"], &[id], &[])?;
+                return Ok(relay(&said));
+            }
             let entry = cones::show::entry(&claude, &id)?;
             let policy = config::defaults(&jobs_path);
             let rows = cones::tui::sessions(&claude, &state, &policy)?;
@@ -1312,6 +1320,10 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Fork { id } => {
+            if let Some((host, id)) = cones::remote::split(&hosts, &id) {
+                println!("{}", cones::remote::fork(&state, host, id)?);
+                return Ok(0);
+            }
             let entry = cones::show::entry(&claude, &id)?;
             let policy = config::defaults(&jobs_path);
             let started = cones::launch::fork(&state, &claude, &policy, &entry)?;
@@ -1325,22 +1337,35 @@ fn execute(cli: Cli) -> Result<i32> {
         }
         Action::Stop { ids, force } => {
             let ids = targets(ids)?;
+            let (ids, away) = by_host(&hosts, ids);
+            let verb: &[&str] = if force {
+                &["stop", "--force"]
+            } else {
+                &["stop"]
+            };
+            let code = on_hosts(&away, |host, ids| {
+                cones::remote::act(&state, host, verb, ids, &[])
+            });
+            if ids.is_empty() {
+                return Ok(code);
+            }
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
-            Ok(each(&ids, |id| {
-                cones::remote::refuse(&hosts, id, "stop")?;
-                let id = full_id(rows.iter().map(|s| s.session_id.clone()), id)?;
-                // An agent that read a worker's report may not know its own later note started a
-                // new turn; stopping would cut that turn off. Only a reported working state refuses.
-                ensure!(
-                    force
-                        || !rows
-                            .iter()
-                            .any(|s| s.session_id == id && s.state == cones::fleet::State::Active),
-                    "{id} is working on a turn; wait for it (`cones wait {id}`) or pass --force to \
+            Ok(code
+                | each(&ids, |id| {
+                    let id = full_id(rows.iter().map(|s| s.session_id.clone()), id)?;
+                    // An agent that read a worker's report may not know its own later note started a
+                    // new turn; stopping would cut that turn off. Only a reported working state refuses.
+                    ensure!(
+                        force
+                            || !rows
+                                .iter()
+                                .any(|s| s.session_id == id
+                                    && s.state == cones::fleet::State::Active),
+                        "{id} is working on a turn; wait for it (`cones wait {id}`) or pass --force to \
                      interrupt it"
-                );
-                cones::stop::session(&state, &claude, &id)
-            }))
+                    );
+                    cones::stop::session(&state, &claude, &id)
+                }))
         }
         Action::Wait { ids, timeout } => {
             // Not clap's `required`: its usage error exits 2, which a watcher loop reads as a
@@ -1350,6 +1375,21 @@ fn execute(cli: Cli) -> Result<i32> {
                 "no session ids to wait on; an empty list means nothing is left to watch, so stop \
                  the loop"
             );
+            let (here, away) = by_host(&hosts, ids.clone());
+            if let Some((host, ids)) = away.first() {
+                ensure!(
+                    here.is_empty() && away.len() == 1,
+                    "one wait watches the sessions of one machine; run one for each"
+                );
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                return Ok(match cones::remote::wait(&state, host, &ids, timeout)? {
+                    Some(said) => relay(&said),
+                    None => {
+                        println!("timeout");
+                        2
+                    }
+                });
+            }
             match cones::launch::wait(&state, &claude, &jobs_path, &ids, None, timeout)? {
                 Some(settled) => print!("{settled}"),
                 None => {
@@ -1360,6 +1400,10 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Send { id, text } => {
+            if let Some((host, id)) = cones::remote::split(&hosts, &id) {
+                let said = cones::remote::act(&state, host, &["send"], &[id], &[&text])?;
+                return Ok(relay(&said));
+            }
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
             let ids = rows.iter().map(|s| s.session_id.clone());
             let id = full_id(ids, &id)?;
@@ -1370,6 +1414,10 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Rename { id, name } => {
+            if let Some((host, id)) = cones::remote::split(&hosts, &id) {
+                let said = cones::remote::act(&state, host, &["rename"], &[id], &[&name])?;
+                return Ok(relay(&said));
+            }
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
             let ids = rows.iter().map(|s| s.session_id.clone());
             let id = full_id(ids, &id)?;
@@ -1454,6 +1502,17 @@ fn execute(cli: Cli) -> Result<i32> {
             model,
             timeout,
         } => {
+            if let Some((host, id)) = cones::remote::split(&hosts, &id) {
+                let said = cones::remote::ask_aside(
+                    &state,
+                    host,
+                    id,
+                    &question,
+                    model.as_deref(),
+                    timeout,
+                )?;
+                return Ok(relay(&said));
+            }
             let entry = cones::show::entry(&claude, &id)?;
             let policy = config::defaults(&jobs_path);
             match harness::btw(&entry, &policy, &question, model.as_deref(), timeout)? {
@@ -1466,6 +1525,10 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Compact { id } => {
+            if let Some((host, id)) = cones::remote::split(&hosts, &id) {
+                let said = cones::remote::act(&state, host, &["compact"], &[id], &[])?;
+                return Ok(relay(&said));
+            }
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
             let ids = rows.iter().map(|s| s.session_id.clone());
             let id = full_id(ids, &id)?;
@@ -1479,66 +1542,77 @@ fn execute(cli: Cli) -> Result<i32> {
         }
         Action::Rm { targets: list } => {
             let list = targets(list)?;
+            let (list, away) = by_host(&hosts, list);
+            let code = on_hosts(&away, |host, ids| cones::remote::remove(&state, host, ids));
+            if list.is_empty() {
+                return Ok(code);
+            }
             let ledger = Ledger::new(&state)?;
             let runs = ledger.runs()?;
             let jobs = config::read_jobs(&jobs_path).unwrap_or_default();
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
             // Jobs and folders rewrite one shared file each, so they go one at a time.
             let serial = std::sync::Mutex::new(());
-            Ok(each(&list, |target| -> Result<String> {
-                cones::remote::refuse(&hosts, target, "rm")?;
-                let target = target.to_owned();
-                if jobs.iter().any(|j| j.name == target) {
-                    let _held = serial.lock().unwrap_or_else(|e| e.into_inner());
-                    // A running job's row stops its run, as in the dashboard; an idle one is deleted.
-                    if let Some(run) = runs.iter().rev().find(|r| {
-                        r.started.job.as_deref() == Some(&target) && r.status() == "started"
-                    }) {
-                        let removed = cones::runner::remove(&ledger, &claude, &run.started.run_id)?;
-                        return Ok(removed.unwrap_or_default());
-                    }
-                    config::write_job(&jobs_path, Some(&target), None)?;
-                    launchd::install(
-                        &config::read_jobs(&jobs_path)?,
-                        &std::env::current_exe()?,
-                        &fs::canonicalize(&jobs_path)?,
-                        &state,
-                        false,
-                    )
-                    .with_context(|| {
-                        format!("job {target} deleted, but reinstalling the schedules failed")
-                    })?;
-                    return Ok(format!("deleted job {target}; schedules reinstalled\n"));
-                }
-                // No id holds a slash, so a path names a folder.
-                if target.contains('/')
-                    || target.starts_with('~')
-                    || target == "."
-                    || target == ".."
-                {
-                    let _held = serial.lock().unwrap_or_else(|e| e.into_inner());
-                    let dir = match target.strip_prefix('~') {
-                        Some(rest) => {
-                            PathBuf::from(std::env::var("HOME")?).join(rest.trim_start_matches('/'))
+            Ok(code
+                | each(&list, |target| -> Result<String> {
+                    let target = target.to_owned();
+                    // Asked from another machine, where a row was picked: never a job or a folder.
+                    let rows_only = std::env::var_os(cones::remote::NO_HOSTS).is_some();
+                    if !rows_only && jobs.iter().any(|j| j.name == target) {
+                        let _held = serial.lock().unwrap_or_else(|e| e.into_inner());
+                        // A running job's row stops its run, as in the dashboard; an idle one is deleted.
+                        if let Some(run) = runs.iter().rev().find(|r| {
+                            r.started.job.as_deref() == Some(&target) && r.status() == "started"
+                        }) {
+                            let removed =
+                                cones::runner::remove(&ledger, &claude, &run.started.run_id)?;
+                            return Ok(removed.unwrap_or_default());
                         }
-                        None => PathBuf::from(&target),
-                    };
-                    cones::tui::close_folder(&state, &dir)?;
-                    return Ok(format!(
-                        "closed {target}; the folder itself and any pin are untouched\n"
-                    ));
-                }
-                let ids = rows
-                    .iter()
-                    .map(|s| s.session_id.clone())
-                    .chain(runs.iter().map(|r| r.started.run_id.clone()));
-                let id = full_id(ids, &target)?;
-                // A run is the jobs client's row; every other id is a session.
-                match cones::runner::remove(&ledger, &claude, &id)? {
-                    Some(removed) => Ok(removed),
-                    None => cones::stop::remove(&state, &claude, &rows, &id),
-                }
-            }))
+                        config::write_job(&jobs_path, Some(&target), None)?;
+                        launchd::install(
+                            &config::read_jobs(&jobs_path)?,
+                            &std::env::current_exe()?,
+                            &fs::canonicalize(&jobs_path)?,
+                            &state,
+                            false,
+                        )
+                        .with_context(|| {
+                            format!("job {target} deleted, but reinstalling the schedules failed")
+                        })?;
+                        return Ok(format!("deleted job {target}; schedules reinstalled\n"));
+                    }
+                    ensure!(
+                        !rows_only || !target.contains('/'),
+                        "{target} is not a session or run"
+                    );
+                    // No id holds a slash, so a path names a folder.
+                    if target.contains('/')
+                        || target.starts_with('~')
+                        || target == "."
+                        || target == ".."
+                    {
+                        let _held = serial.lock().unwrap_or_else(|e| e.into_inner());
+                        let dir = match target.strip_prefix('~') {
+                            Some(rest) => PathBuf::from(std::env::var("HOME")?)
+                                .join(rest.trim_start_matches('/')),
+                            None => PathBuf::from(&target),
+                        };
+                        cones::tui::close_folder(&state, &dir)?;
+                        return Ok(format!(
+                            "closed {target}; the folder itself and any pin are untouched\n"
+                        ));
+                    }
+                    let ids = rows
+                        .iter()
+                        .map(|s| s.session_id.clone())
+                        .chain(runs.iter().map(|r| r.started.run_id.clone()));
+                    let id = full_id(ids, &target)?;
+                    // A run is the jobs client's row; every other id is a session.
+                    match cones::runner::remove(&ledger, &claude, &id)? {
+                        Some(removed) => Ok(removed),
+                        None => cones::stop::remove(&state, &claude, &rows, &id),
+                    }
+                }))
         }
         Action::Skill { name } => {
             let Some(name) = name else {
@@ -1597,7 +1671,36 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Attach { id, print_command } => {
+            if let Some((host, id)) = cones::remote::split(&hosts, &id) {
+                let mut command = cones::remote::attach(host, id)?;
+                if print_command {
+                    println!("{}", shell_command(cwd.as_os_str(), &command));
+                    return Ok(0);
+                }
+                bail!("ssh could not run here: {}", command.exec());
+            }
             let ledger = Ledger::new(&state)?;
+            // A live session is joined the way the dashboard's Enter joins it; what has ended
+            // is resumed below.
+            let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
+            let live = rows
+                .iter()
+                .find(|s| s.session_id == id || s.native_id.as_deref() == Some(&id));
+            if !print_command && let Some(ended) = cones::terminal_host::client(&state, &id, live) {
+                return Ok(ended?);
+            }
+            if let Some(s) = live.filter(|s| {
+                s.harness != "claude"
+                    || (s.pid.is_some_and(cones::fleet::alive) && ledger.resolve(&id).is_ok())
+            }) {
+                let mut command = harness::join(s, &harness::home_of(s, &claude), false)?;
+                if print_command {
+                    println!("{}", shell_command(s.cwd.as_os_str(), &command));
+                    return Ok(0);
+                }
+                attach_real_tty(&mut command);
+                bail!("attach failed: {}", command.exec())
+            }
             let run = match ledger.resolve(&id) {
                 Ok(run) => run,
                 Err(e) => {
@@ -1716,6 +1819,25 @@ fn execute(cli: Cli) -> Result<i32> {
             home,
         } => {
             cones::history_api::validate_harness(harness.as_deref())?;
+            if let Some((host, id)) = cones::remote::split(&hosts, &id) {
+                ensure!(
+                    !follow,
+                    "--follow does not reach remote hosts; open the session in the dashboard"
+                );
+                let mut flags: Vec<std::ffi::OsString> = vec![];
+                flags.extend(tail.map(|n| format!("--tail={n}").into()));
+                flags.extend(at.map(|n| format!("--at={n}").into()));
+                flags.extend(context.map(|n| format!("--context={n}").into()));
+                flags.extend(harness.map(|h| format!("--harness={h}").into()));
+                flags.extend(
+                    home.map(|h| ["--home".into(), h.into()])
+                        .into_iter()
+                        .flatten(),
+                );
+                flags.extend(all.then(|| "--all".into()));
+                flags.extend(json.then(|| "--json".into()));
+                return Ok(relay(&cones::remote::show(&state, host, id, flags)?));
+            }
             let home = home.map(|p| cones::expand_path(&p, &cwd)).transpose()?;
             let located =
                 match cones::show::locate_scoped(&claude, &id, harness.as_deref(), home.as_deref())
@@ -1788,7 +1910,29 @@ fn execute(cli: Cli) -> Result<i32> {
             offset,
             wait_seconds,
             json,
+            host,
         } => {
+            if let Some(host) = host {
+                let host = cones::remote::find(&hosts, &host)?;
+                let word = |v: Option<clap::builder::PossibleValue>| {
+                    v.map(|v| v.get_name().to_owned()).unwrap_or_default()
+                };
+                let mut flags: Vec<std::ffi::OsString> = vec![
+                    format!("--mode={}", word(mode.to_possible_value())).into(),
+                    format!("--when={}", word(when.to_possible_value())).into(),
+                    format!("--limit={limit}").into(),
+                    format!("--offset={offset}").into(),
+                    format!("--wait-seconds={wait_seconds}").into(),
+                ];
+                flags.extend(harness.map(|h| format!("--harness={h}").into()));
+                flags.extend(since.map(|t| format!("--since={}", t.to_rfc3339()).into()));
+                for (flag, path) in [("--dir", dir), ("--home", home)] {
+                    flags.extend(path.map(|p| [flag.into(), p.into()]).into_iter().flatten());
+                }
+                let limit = std::time::Duration::from_secs(wait_seconds + 30);
+                let said = cones::remote::search(&state, host, &query, flags, json, limit)?;
+                return Ok(relay(&said));
+            }
             let mut service = cones::history_api::Service::discover(&claude, state, cwd);
             let results = service.search(cones::history_api::Search {
                 query,
@@ -2057,9 +2201,64 @@ fn table_width() -> Option<usize> {
     (Some(out) == place(std::io::stderr().as_fd())).then_some(75)
 }
 
-/// The session ids a command names, with the command's name, to refuse the ones on other
-/// machines before anything here is looked up. `stop` and `rm` take many, from stdin too, so
-/// they answer for each on its own.
+/// Print what a host's command said and pass on its exit code.
+fn relay(said: &cones::remote::Said) -> i32 {
+    print!("{}", said.stdout);
+    eprint!("{}", said.stderr);
+    said.code
+}
+
+type Away<'a> = Vec<(&'a config::Host, Vec<String>)>;
+
+/// The targets on this machine, and those on each host by the ids it knows.
+fn by_host(hosts: &[config::Host], ids: Vec<String>) -> (Vec<String>, Away<'_>) {
+    let (mut here, mut away) = (Vec::new(), Away::new());
+    for id in ids {
+        match cones::remote::split(hosts, &id) {
+            None => here.push(id),
+            Some((host, id)) => match away.iter_mut().find(|(h, _)| h.name == host.name) {
+                Some((_, ids)) => ids.push(id.to_owned()),
+                None => away.push((host, vec![id.to_owned()])),
+            },
+        }
+    }
+    (here, away)
+}
+
+/// One request to each host at once, for all its ids. Exits 1 if any failed.
+fn on_hosts(
+    away: &Away,
+    one: impl Fn(&config::Host, &[&str]) -> Result<cones::remote::Said> + Sync,
+) -> i32 {
+    let done: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = away
+            .iter()
+            .map(|(host, ids)| {
+                let one = &one;
+                scope.spawn(move || {
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    one(host, &ids)
+                })
+            })
+            .collect();
+        running.into_iter().map(|h| h.join()).collect()
+    });
+    let mut code = 0;
+    for result in done {
+        code |= match result {
+            Ok(Ok(said)) => (relay(&said) != 0) as i32,
+            Ok(Err(e)) => {
+                eprintln!("cones: {e:#}");
+                1
+            }
+            Err(_) => 1,
+        };
+    }
+    code
+}
+
+/// The session ids given to a command that works on this machine alone, with the command's
+/// name, to refuse the ones on other machines before anything here is looked up.
 fn session_ids(command: &Action) -> Vec<(&'static str, Vec<&str>)> {
     let comms = |task: &CommsTask| match task {
         CommsTask::Send { .. } => "comms send",
@@ -2078,17 +2277,9 @@ fn session_ids(command: &Action) -> Vec<(&'static str, Vec<&str>)> {
             "launch --parent",
             parent.iter().map(String::as_str).collect(),
         )],
-        Action::Resume { id } => vec![("resume", vec![id])],
-        Action::Fork { id } => vec![("fork", vec![id])],
-        Action::Wait { ids, .. } => vec![("wait", ids.iter().map(String::as_str).collect())],
-        Action::Send { id, .. } => vec![("send", vec![id])],
-        Action::Rename { id, .. } => vec![("rename", vec![id])],
         Action::Adopt { id, parent, .. } => vec![("adopt", vec![id, parent])],
         Action::Place { id, .. } => vec![("place", id.iter().map(String::as_str).collect())],
-        Action::Btw { id, .. } => vec![("btw", vec![id])],
-        Action::Compact { id } => vec![("compact", vec![id])],
-        Action::Show { id, .. } => vec![("show", vec![id])],
-        Action::Logs { id, .. } | Action::Attach { id, .. } => vec![("show", vec![id])],
+        Action::Logs { id, .. } => vec![("show", vec![id])],
         Action::Comms { task, .. }
         | Action::Coordinator {
             task: CoordinatorTask::Comms(task),

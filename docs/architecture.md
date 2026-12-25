@@ -97,7 +97,9 @@ even when their clients change. See [sources and attribution](harness.md#discove
 `remote.rs` reaches another machine by running that machine's own `cones` over ssh, one command
 per request, with no server or daemon on either side. ssh is given the constant command
 `/bin/sh -s`; the request is a script on stdin with each value quoted for sh, so no login shell
-parses a prompt or a path, and an interrupted request runs nothing. Rows carry `HOST:ID`, which
+parses a prompt or a path, and an interrupted request runs nothing. An open session is the one
+exception: its terminal takes stdin, so `ssh -t` is given the host's hidden `cones __attach` with
+an id checked to hold no shell syntax. A request that may have run is never repeated. Rows carry `HOST:ID`, which
 no local lookup matches, and the dashboard keeps them as a row kind of their own. See
 [the setting](config.md#hosts).
 

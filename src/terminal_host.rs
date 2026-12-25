@@ -354,6 +354,11 @@ pub(crate) fn launch(
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // The host outlives whoever started it. A pipe leaked to it, as macOS lets happen
+            // when a caller starts several at once, would keep that caller reading forever.
+            for fd in 3..libc::getdtablesize().min(4096) {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
             Ok(())
         });
     }
@@ -397,6 +402,82 @@ pub(crate) fn launch(
         });
     }
     result
+}
+
+/// The cones terminal that holds the session `id` names, shown in this one until its client
+/// exits. Ending this leaves the client running, as closing a dashboard does. `None` when no
+/// cones terminal holds it.
+pub fn client(state: &Path, id: &str, session: Option<&Session>) -> Option<io::Result<i32>> {
+    records(state)
+        .into_iter()
+        .find(|r| r.matches_session(id, session))
+        .map(open_here)
+}
+
+fn open_here(record: Record) -> io::Result<i32> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other(
+            "a cones terminal opens only in a terminal",
+        ));
+    }
+    let mut viewer = Viewer::attach(record, Colors::default())?;
+    ratatui::crossterm::terminal::enable_raw_mode()?;
+    let result = show(&mut viewer);
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(b"\x1bc\x1b[?1049l\x1b[?25h");
+    let _ = out.flush();
+    let _ = ratatui::crossterm::terminal::disable_raw_mode();
+    result
+}
+
+fn show(viewer: &mut Viewer) -> io::Result<i32> {
+    let mut out = io::stdout().lock();
+    let mut drawn: Option<vt100::Screen> = None;
+    loop {
+        let (cols, rows) = ratatui::crossterm::terminal::size()?;
+        viewer.resize(rows, cols);
+        let mut ready = [0, viewer.wakes()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // The timeout also notices a new terminal size.
+        unsafe { libc::poll(ready.as_mut_ptr(), 2, 100) };
+        if ready[0].revents != 0 {
+            let mut bytes = [0; 4096];
+            // SAFETY: reads at most the buffer's length. Not `io::stdin`, whose buffer would
+            // hide bytes from the next poll.
+            match unsafe { libc::read(0, bytes.as_mut_ptr().cast(), bytes.len()) } {
+                n if n > 0 => viewer.write(&bytes[..n as usize]),
+                0 => return Ok(0),
+                _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+        let changed = viewer.pump()?;
+        if changed {
+            let screen = viewer.display_screen().clone();
+            let same = drawn.as_ref().filter(|d| {
+                d.size() == screen.size() && d.alternate_screen() == screen.alternate_screen()
+            });
+            match same {
+                Some(before) => out.write_all(&screen.state_diff(before))?,
+                None => {
+                    out.write_all(b"\x1bc")?;
+                    if screen.alternate_screen() {
+                        out.write_all(b"\x1b[?1049h")?;
+                    }
+                    out.write_all(&screen.state_formatted())?;
+                }
+            }
+            out.flush()?;
+            drawn = Some(screen);
+        }
+        if let Some(status) = viewer.exited() {
+            return Ok(status.code().unwrap_or(1));
+        }
+    }
 }
 
 /// Where a dashboard's connection is: a new one gets two seconds to attach, and a closing one

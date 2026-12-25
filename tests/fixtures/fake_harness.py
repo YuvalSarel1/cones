@@ -33,10 +33,30 @@ mode = os.environ.get("FAKE_LAUNCH", "ok")
 if name == "claude":
     if "--help" in args:
         print("--bg  start a background session\nattach  join one")
+        if args[0] == "stop" and os.environ.get("FAKE_NATIVE"):
+            print("Usage: claude stop <id>")
         sys.exit(0)
     if mode == "fail":
         print("fixture refused this launch", file=sys.stderr)
         sys.exit(3)
+    if os.environ.get("FAKE_NATIVE") and args[:1] in (["attach"], ["stop"], ["rm"]):
+        # The native commands on one session, for a machine a test reaches only through cones.
+        native = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
+        entry = next(p for p in native.glob("*.json") if p.stem.startswith(args[1][:8]))
+        if args[0] == "attach":
+            print(f"attached to {entry.stem[:8]} COLORTERM={os.environ.get('COLORTERM')}", flush=True)
+            for line in sys.stdin:
+                print(f"heard {line.strip()}", flush=True)
+            sys.exit(0)
+        with open(native.parent / "native.log", "a") as log:
+            log.write(" ".join(args) + "\n")
+        try:
+            os.kill(json.loads(entry.read_text())["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if args[0] == "rm":
+            entry.unlink()
+        sys.exit(0)
     session = str(uuid.uuid4())
     # A background launch hands the session to something that outlives the launcher, and a
     # registry entry whose pid is dead is not a session. This stand-in daemon is that process;

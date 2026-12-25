@@ -9,7 +9,10 @@
   slow     answer after `go` appears in the root
   bare     run the command where no cones is installed
   old      run it where cones is a release from before remote hosts
+  cut      run it, and drop the connection with nothing at all having come back
+  echo     run it where cones records its arguments in `argv.jsonl` and prints `said`
   lost     run it, then drop the connection before anything comes back but the greeting
+`-t` runs the command on the caller's terminal instead, which stays its stdin.
 Each call's arguments and stdin are appended to `ssh.jsonl`.
 """
 import json
@@ -21,7 +24,8 @@ import time
 
 root = pathlib.Path(os.environ["FAKE_SSH"])
 mode = (root / "mode").read_text().strip()
-script = sys.stdin.buffer.read()
+tty = "-t" in sys.argv
+script = b"" if tty else sys.stdin.buffer.read()
 with open(root / "ssh.jsonl", "a") as log:
     log.write(json.dumps({"args": sys.argv[1:], "stdin": script.decode()}) + "\n")
 
@@ -34,20 +38,34 @@ if mode == "hang":
 while mode == "slow" and not (root / "go").exists():
     time.sleep(0.05)
 
-home = root / {"bare": "bare", "old": "old"}.get(mode, "desk")
+home = root / {"bare": "bare", "old": "old", "echo": "echo"}.get(mode, "desk")
 env = {
     "HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/sh",
     "CLAUDE_CONFIG_DIR": str(home / ".claude"), "CONES_TEST_FAST": "1",
+    "FAKE_NATIVE": "1", "ECHO_ROOT": str(root), "TERM": os.environ.get("TERM", "dumb"),
 }
 if mode == "bare":
     # The machine running the tests may have a cones of its own in these.
     script = script.replace(b":/opt/homebrew/bin:/usr/local/bin", b"")
 command = " ".join(sys.argv[sys.argv.index("--") + 2:])
+if tty:
+    if not sys.stdin.isatty():
+        sys.exit(print("no terminal", file=sys.stderr) or 255)
+    child = subprocess.Popen(["/bin/sh", "-c", command], env=env, cwd=home)
+    while child.poll() is None:
+        if (root / "mode").read_text().strip() == "down":
+            child.terminate()
+            sys.exit(print("Timeout, server desk.invalid not responding.", file=sys.stderr) or 255)
+        time.sleep(0.05)
+    sys.exit(child.returncode)
 # A login shell's startup files may print before the command does.
 sys.stdout.write("welcome to desk")
 sys.stdout.flush()
 done = subprocess.run(["/bin/sh", "-c", command], input=script, env=env, cwd=home,
-                      stdout=subprocess.PIPE if mode == "lost" else None)
+                      stdout=subprocess.PIPE if mode in ("lost", "cut") else None)
+if mode == "cut":
+    # What the login shell said still arrives; nothing after it does.
+    sys.exit(print("client_loop: send disconnect: Broken pipe", file=sys.stderr) or 255)
 if mode == "lost":
     sys.stdout.buffer.write(done.stdout.split(b"cones-remote-ready\n")[0] + b"cones-remote-ready\n")
     sys.stdout.flush()

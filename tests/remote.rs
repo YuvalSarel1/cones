@@ -13,6 +13,20 @@ use std::{
 
 const HOSTS: &str = "hosts:\n  - name: desk\n    ssh: desk-alias\n";
 
+/// A cones that records what it was asked and answers what the test wrote.
+const ECHO: &str = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+if sys.argv[1:] == ["--version"]:
+    sys.exit(print("cones 9.0.0") or 0)
+root = pathlib.Path(os.environ["ECHO_ROOT"])
+with open(root / "argv.jsonl", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+said = json.loads((root / "said").read_text())
+sys.stdout.write(said["out"])
+sys.stderr.write(said["err"])
+sys.exit(said["code"])
+"#;
+
 /// This machine, and `desk`, whose home holds its own cones, settings, state and fake Claude.
 struct Pair {
     here: Dashboard,
@@ -21,13 +35,18 @@ struct Pair {
 
 impl Pair {
     fn new(test: &str) -> Self {
-        let here = Dashboard::new(test, &["claude"]);
+        Self::with(test, &["claude"])
+    }
+
+    fn with(test: &str, harnesses: &[&str]) -> Self {
+        let here = Dashboard::new(test, harnesses);
         here.install("claude", "fake_harness.py");
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         for dir in [
             "bin",
             "bare",
             "old/.local/bin",
+            "echo/.local/bin",
             "desk/.local/bin",
             "desk/.cones",
             "desk/work",
@@ -40,14 +59,22 @@ impl Pair {
             here.path("desk/.local/bin/cones"),
         )
         .unwrap();
-        symlink(
-            fixtures.join("fake_harness.py"),
-            here.path("desk/.local/bin/claude"),
-        )
-        .unwrap();
-        let old = here.path("old/.local/bin/cones");
-        fs::write(&old, "#!/bin/sh\necho cones 0.4.10\n").unwrap();
-        fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        for harness in harnesses {
+            symlink(
+                fixtures.join("fake_harness.py"),
+                here.path("desk/.local/bin").join(harness),
+            )
+            .unwrap();
+        }
+        for (file, text) in [
+            ("old/.local/bin/cones", "#!/bin/sh\necho cones 0.4.10\n"),
+            ("echo/.local/bin/cones", ECHO),
+        ] {
+            let file = here.path(file);
+            fs::write(&file, text).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            fs::set_permissions(&file, mode).unwrap();
+        }
         let settings = fs::read_to_string(here.path("jobs.yaml")).unwrap();
         // Each lists the other, which must not make them ask in circles.
         fs::write(
@@ -260,9 +287,14 @@ fn a_host_that_cannot_answer_is_named_and_local_rows_still_print() {
         report += &format!("{mode}: {}", err(&out));
     }
     assert_eq!(pair.registry("desk").len(), 1, "only `lost` reached cones");
+    // Nor does silence say it never ran: here it did.
+    pair.mode("cut");
+    let args = ["launch", "--host", "desk", "--dir", "work", "task"];
+    let out = pair.cli(&args);
+    assert!(err(&out).contains("may have started"), "{}", err(&out));
+    assert_eq!(pair.registry("desk").len(), 2);
     // One given up on may still be running there.
     pair.mode("hang");
-    let args = ["launch", "--host", "desk", "--dir", "work", "task"];
     let out = pair.cli_within("1000", &args);
     assert!(
         err(&out).contains("may have started") && err(&out).contains("no answer in 1s"),
@@ -362,25 +394,13 @@ fn commands_that_stop_at_this_machine_refuse_a_remote_id() {
     let calls = pair.calls().len();
     let mut report = String::new();
     for args in [
-        &["stop", &there][..],
-        &["stop", "--force", &there],
-        &["rm", &there],
-        &["send", &there, "hello"],
-        &["show", &there],
-        &["resume", &there],
-        &["fork", &there],
-        &["wait", &there],
-        &["rename", &there, "name"],
-        &["adopt", &there, "--parent", &here],
+        &["adopt", &there, "--parent", &here][..],
         &["adopt", &here, "--parent", &there],
         &["place", &there],
         &["place", &there, "set", "pinned"],
-        &["btw", &there, "why"],
-        &["compact", &there],
         &["comms", "send", &there, "hello"],
         &["comms", "wait", "--id", &there],
         &["launch", "--dir", ".", "--parent", &there, "task"],
-        &["__attach", &there],
         &["__logs", &there],
     ] {
         let out = pair.cli(args);
@@ -401,6 +421,159 @@ fn commands_that_stop_at_this_machine_refuse_a_remote_id() {
     let live = rows(&ok(&pair.cli(&["ls", "--json", "--dir", "."])));
     assert_eq!(live[0]["id"], here.as_str());
     pair.report("refusals.txt", &report);
+}
+
+#[test]
+fn a_command_on_a_remote_id_acts_there_and_never_here() {
+    let pair = Pair::new("remote_actions");
+    let here = pair.launch_here("local work");
+    // The same native id on both machines, the case a bare id would get wrong.
+    let entry = format!(".claude/sessions/{here}.json");
+    let first = pair.launch_there("remote work");
+    let first = first.strip_prefix("desk:").unwrap();
+    let theirs = pair.here.path("desk/.claude/sessions");
+    let twin: String = fs::read_to_string(theirs.join(format!("{first}.json"))).unwrap();
+    fs::write(
+        pair.here.path("desk").join(&entry),
+        twin.replace(first, &here).replace(&first[..8], &here[..8]),
+    )
+    .unwrap();
+    fs::remove_file(theirs.join(format!("{first}.json"))).unwrap();
+    let there = format!("desk:{here}");
+    let registered = fs::read_to_string(pair.here.path("home").join(&entry)).unwrap();
+
+    assert_eq!(
+        ok(&pair.cli(&["wait", &there, "--timeout", "30"])),
+        format!("{there}\tidle\n")
+    );
+    let out = pair.cli(&["wait", &there, &here]);
+    assert!(err(&out).contains("one machine"), "{}", err(&out));
+    // Neither a job's name nor a folder there is taken for a session.
+    for target in ["desk:daily", "desk:~/work", "desk:"] {
+        let out = pair.cli(&["rm", target]);
+        assert_eq!(out.status.code(), Some(1), "{target}");
+        assert!(err(&out).contains("nothing was done"), "{}", err(&out));
+    }
+    // Nor is a job there that happens to be named like the session.
+    let settings = pair.here.path("desk/.cones/config.yaml");
+    let text = fs::read_to_string(&settings).unwrap();
+    let job = format!(
+        "jobs:\n  - name: {here}\n    harness: claude\n    schedule: '0 0 1 1 *'\n    \
+         cwd: {}\n    prompt: yearly\n",
+        pair.here.path("desk/work").display()
+    );
+    assert!(text.contains("jobs: []\n"));
+    fs::write(&settings, text.replace("jobs: []\n", &job)).unwrap();
+    let said = ok(&pair.cli(&["rm", &there]));
+    let kept = fs::read_to_string(&settings).unwrap();
+    assert!(kept.contains(&job), "the job was deleted: {kept}");
+    assert!(said.contains(&there), "{said}");
+    assert!(pair.registry("desk").is_empty());
+    let native = fs::read_to_string(pair.here.path("desk/.claude/native.log")).unwrap();
+    assert!(native.contains(&format!("rm {}", &here[..8])), "{native}");
+    let after = fs::read_to_string(pair.here.path("home").join(&entry)).unwrap();
+    assert_eq!(after, registered);
+    assert!(!pair.here.path("home/.claude/native.log").exists());
+    let live = rows(&ok(&pair.cli(&["ls", "--json"])));
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["id"], here.as_str());
+    pair.report("removed.txt", &said.replace(&here, "ID"));
+}
+
+#[test]
+fn a_command_on_a_remote_id_carries_its_arguments_intact() {
+    let pair = Pair::new("remote_forward");
+    pair.mode("echo");
+    let id = "0199f2a4-7c1e-7000-8000-00000000a11d";
+    let there = format!("desk:{id}");
+    let text = "-x it's \"$(touch PWNED)\" `touch PWNED` \\\n}\nשלום";
+    let say = |out: &str, err: &str, code: i32| {
+        let said = serde_json::json!({"out": out, "err": err, "code": code});
+        fs::write(pair.here.path("said"), said.to_string()).unwrap();
+    };
+    let mut asked = Vec::new();
+    for (args, want) in [
+        (
+            &["send", &there, "--", text][..],
+            &["send", "--", id, text][..],
+        ),
+        (&["rename", &there, "--", text], &["rename", "--", id, text]),
+        (&["stop", &there], &["stop", "--", id]),
+        (&["stop", "--force", &there], &["stop", "--force", "--", id]),
+        (&["resume", &there], &["resume", "--", id]),
+        (&["compact", &there], &["compact", "--", id]),
+        (
+            &["btw", &there, "--model=m", "--timeout", "9", "--", text],
+            &["btw", "--model=m", "--timeout=9.000", "--", id, text],
+        ),
+        (
+            &["show", &there, "--tail", "3", "--json"],
+            &["show", "--tail=3", "--json", "--", id],
+        ),
+    ] {
+        say(&format!("did {id}\n"), "", 0);
+        let out = ok(&pair.cli(args));
+        // What acts on a session names it as it is named here; a conversation is left alone.
+        let shown = match args[0] {
+            "btw" | "show" => format!("did {id}\n"),
+            _ => format!("did {there}\n"),
+        };
+        assert_eq!(out, shown, "{args:?}");
+        let log = fs::read_to_string(pair.here.path("argv.jsonl")).unwrap();
+        let last: Vec<String> = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(last, want, "{args:?}");
+        asked.push(last);
+    }
+    say("0199f2a4-fork\n", "claude fork running detached\n", 0);
+    assert_eq!(ok(&pair.cli(&["fork", &there])), "desk:0199f2a4-fork\n");
+    say(&format!("{id}\tclaude\t/work\ttitle\n  a match\n"), "", 0);
+    let found = ok(&pair.cli(&["search", "--host", "desk", "--limit", "2", "--", "-it's"]));
+    assert_eq!(found, format!("{there}\tclaude\t/work\ttitle\n  a match\n"));
+
+    say(
+        &format!("{{\"entries\":[{{\"key\":{{\"session_id\":\"{id}\"}}}}]}}\n"),
+        "",
+        0,
+    );
+    let found = ok(&pair.cli(&["search", "--host", "desk", "--json", "x"]));
+    let found: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(found["host"], "desk");
+    assert_eq!(found["entries"][0]["id"], there.as_str());
+    assert_eq!(found["entries"][0]["key"]["session_id"], id);
+
+    // Its errors name the host and its exit code comes through.
+    say("", &format!("cones: {id} is working on a turn\n"), 1);
+    let out = pair.cli(&["stop", &there]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        err(&out),
+        format!("cones: desk: {there} is working on a turn\n")
+    );
+    say("timeout\n", "", 2);
+    let out = pair.cli(&["btw", &there, "why"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = pair.cli(&["wait", &there, "--timeout", "0.2"]);
+    assert_eq!(
+        (out.status.code(), &out.stdout[..]),
+        (Some(2), &b"timeout\n"[..])
+    );
+
+    // An id no harness writes goes nowhere, and a lost answer is not called a failure.
+    let calls = pair.calls().len();
+    for bad in ["desk:--force", "desk:a b", "desk:$(x)", "desk:"] {
+        for verb in ["stop", "__attach", "compact"] {
+            let out = pair.cli(&[verb, bad]);
+            assert!(err(&out).contains("is not a session id"), "{}", err(&out));
+        }
+    }
+    assert_eq!(pair.calls().len(), calls);
+    pair.mode("cut");
+    let out = pair.cli(&["send", &there, "hello"]);
+    assert!(err(&out).contains("may have been done"), "{}", err(&out));
+    pair.mode("down");
+    let out = pair.cli(&["send", &there, "hello"]);
+    assert!(err(&out).contains("nothing was done"), "{}", err(&out));
+    pair.report("argv.json", &serde_json::to_string_pretty(&asked).unwrap());
 }
 
 #[test]
@@ -435,10 +608,11 @@ fn hosts_are_checked_when_the_settings_are_read() {
 }
 
 #[test]
-fn the_dashboard_lists_starts_and_refuses_remote_sessions() {
+fn the_dashboard_lists_starts_and_acts_on_remote_sessions() {
     let mut pair = Pair::new("remote_dashboard");
     let here = pair.launch_here("local work");
-    pair.launch_there("remote work");
+    let there = pair.launch_there("remote work");
+    let there = there.strip_prefix("desk:").unwrap().to_owned();
     pair.start("20000");
     let screen = pair.here.wait_for("the remote row", |s| {
         s.contains("desk · 1 session") && s.contains("desk:~/work")
@@ -452,7 +626,7 @@ fn the_dashboard_lists_starts_and_refuses_remote_sessions() {
     // Up from the menu wraps to the last row, which is the remote one.
     pair.here.press("up", b"\x1b[A");
     for _ in 0..12 {
-        if pair.here.screen().contains("listed here only") {
+        if pair.here.screen().contains("agent on desk") {
             break;
         }
         pair.here.press("up", b"\x1b[A");
@@ -460,22 +634,9 @@ fn the_dashboard_lists_starts_and_refuses_remote_sessions() {
     pair.here.wait_text("Type to start a new agent on desk");
     pair.here.capture("selected");
     for (name, key, says) in [
-        ("enter", &b"\r"[..], "cones cannot open it from here yet"),
-        (
-            "ctrl+x",
-            b"\x18",
-            "cones cannot stop or remove it from here yet",
-        ),
-        (
-            "ctrl+x again",
-            b"\x18",
-            "cones cannot stop or remove it from here yet",
-        ),
-        ("ctrl+n", b"\x0e", "cones cannot rename it from here yet"),
-        ("ctrl+y", b"\x19", "cones cannot fork it from here yet"),
         (
             "ctrl+d",
-            b"\x04",
+            &b"\x04"[..],
             "cones cannot start a coordinator there from here yet",
         ),
         ("ctrl+t", b"\x14", "cones cannot place it from here yet"),
@@ -495,6 +656,32 @@ fn the_dashboard_lists_starts_and_refuses_remote_sessions() {
     // The dashboard's peek adds a row of the fake Claude's own; ours is still there.
     assert!(pair.registry("home").contains(&here));
     assert_eq!(pair.registry("desk").len(), 1);
+
+    // The session itself in the pane, typed into and left running.
+    pair.here.press("enter", b"\r");
+    pair.here
+        .wait_text(&format!("attached to {} COLORTERM=truecolor", &there[..8]));
+    pair.here.typed("hello desk");
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text("heard hello desk");
+    pair.here.capture("attached");
+    let calls = pair.calls();
+    let pane = calls.iter().find(|c| c["args"][0] == "-t").unwrap();
+    let args = pane["args"].to_string();
+    for own in [r#""-e","none""#, "ControlPath=none", "BatchMode=yes"] {
+        assert!(args.contains(own), "{args}");
+    }
+    // The link drops: the pane says so, and nothing there was stopped.
+    pair.mode("down");
+    pair.here.wait_text("cones stopped nothing there");
+    pair.here.capture("dropped");
+    pair.mode("ok");
+    pair.here.press("ctrl+r", b"\x12");
+    pair.here.wait_text("desk · 1 session");
+    assert_eq!(pair.registry("desk"), [there.as_str()]);
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text(&format!("attached to {}", &there[..8]));
+    pair.here.press("ctrl+z", b"\x1a");
 
     pair.here.typed("it's $(touch PWNED) work");
     pair.here.wait_text("start claude on desk");
@@ -534,7 +721,79 @@ fn the_dashboard_lists_starts_and_refuses_remote_sessions() {
     pair.here.press("ctrl+r", b"\x12");
     pair.here.wait_text("desk · 2 sessions");
     pair.here.capture("back");
+
+    // ctrl+x twice takes the selected one off the host's own list, and no local one.
+    pair.here.press("ctrl+u", b"\x15");
+    pair.here.press("ctrl+x", b"\x18");
+    pair.here.wait_text("ctrl+x again to delete it on desk");
+    pair.here.press("ctrl+x", b"\x18");
+    pair.here.wait_text("desk · 1 session");
+    assert_eq!(pair.registry("desk").len(), 1);
+    assert!(pair.registry("home").contains(&here));
+
+    // A folder there with no session yet is added by HOST:PATH and started in.
+    fs::create_dir_all(pair.here.path("desk/fresh")).unwrap();
+    for _ in 0..14 {
+        if pair.here.screen().contains("enter add folder") {
+            break;
+        }
+        pair.here.press("up", b"\x1b[A");
+    }
+    pair.here.typed("desk:~/fresh");
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text("desk:~/fresh added");
+    pair.here.wait_text("no sessions here");
+    pair.here.typed("start in the fresh one");
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text("started claude on desk");
+    pair.here
+        .wait_for("its row in place of the empty one", |s| {
+            s.contains("desk:~/fresh") && !s.contains("no sessions here")
+        });
+    pair.here.capture("fresh-folder");
     pair.here.keep_as("ssh.jsonl", "ssh.jsonl");
+}
+
+#[test]
+fn a_client_in_a_cones_terminal_there_opens_here_and_outlives_the_pane() {
+    let mut pair = Pair::with("remote_terminal", &["claude", "pi"]);
+    let there = ok(&pair.cli(&[
+        "launch",
+        "--host=desk",
+        "--dir=work",
+        "--harness=pi",
+        "remote pi work",
+    ]));
+    let there = there.trim().to_owned();
+    pair.start("20000");
+    pair.here.wait_text("desk · 1 session");
+    for _ in 0..12 {
+        if pair.here.screen().contains("agent on desk") {
+            break;
+        }
+        pair.here.press("up", b"\x1b[A");
+    }
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text("pi fixture ready");
+    pair.here.typed("typed over ssh");
+    pair.here.wait_text("typed over ssh");
+    pair.here.capture("attached");
+    pair.here.press("ctrl+z", b"\x1a");
+    // Closing the dashboard ends the client's view and not the client.
+    pair.here.press("ctrl+c", b"\x03");
+    pair.here.press("ctrl+c", b"\x03");
+    pair.here.wait_for("the dashboard to end", |_| true);
+    let listed = rows(&ok(&pair.cli(&["ls", "--json"])));
+    let row = listed.iter().find(|r| r["host"] == "desk");
+    let id = row.expect("still running")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let said = ok(&pair.cli(&["stop", "--force", &id]));
+    let after = rows(&ok(&pair.cli(&["ls", "--json"])));
+    assert!(after.iter().all(|r| r["host"] != "desk"), "{after:?}");
+    pair.report("stopped.txt", &format!("{}\n", said.contains("desk:")));
+    assert!(there.starts_with("desk:"), "{there}");
 }
 
 #[test]

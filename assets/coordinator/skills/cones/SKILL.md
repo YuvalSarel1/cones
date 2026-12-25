@@ -60,8 +60,10 @@ can also start the recipient's turn.
 `cones help launch` or `cones help comms`. Add `--json` where offered when you are going to parse
 the output; `cones ls --json` prints one object per line: the row's id is `.id`, a live
 session's fields are under `.session`, and a job's session also carries its run under `.run`.
-A row with `.host` is on another machine: only `cones launch --host NAME` reaches there, and every
-command that takes an id refuses that row's.
+A row with `.host` is on another machine and its id is `HOST:ID`: `show`, `send`, `wait`, `stop`,
+`rm`, `rename`, `resume`, `fork`, `btw` and `compact` take it, and `cones launch --host NAME`
+and `cones search --host NAME` work there. When an error says a command may have been done, look
+with `cones ls` before repeating it.
 IDs come from `cones ls` or `cones launch`; pass the full id, since every command refuses a
 prefix. Before scripting over many rows, read one JSON row or the command's help: a guessed
 field is `null` for every row. `cones launch --name NAME` names
