@@ -356,6 +356,85 @@ fn a_background_job_resumed_inside_lists_once_and_attaches_by_its_launch_id() {
     }
 }
 
+/// `claude remote-control` opens a session before anyone uses it. That one is not listed until
+/// it works or has a conversation, and an ordinary new session, which has none either, is.
+#[test]
+fn a_remote_control_session_is_listed_once_it_is_used() {
+    use std::process::Command;
+    let d = tempfile::tempdir().unwrap();
+    let jobs = d.path().join("jobs.yaml");
+    fs::write(&jobs, "version: 4\njobs: []\n").unwrap();
+    let claude = d.path().join("claude");
+    let cwd = d.path().canonicalize().unwrap();
+    let remote = "f871622b-9d5a-58b2-9656-c0693e1a7157";
+    let local = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let project = claude.join("projects").join(
+        cwd.to_string_lossy()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-"),
+    );
+    let marker = project.join(remote).join("remote-control");
+    fs::create_dir_all(&marker).unwrap();
+    let marker = marker.join(format!("{remote}.jsonl"));
+    fs::write(&marker, "").unwrap();
+    fs::create_dir_all(claude.join("sessions")).unwrap();
+    let register = |id: &str, entrypoint: &str, status: &str| {
+        fs::write(
+            claude.join(format!("sessions/{id}.json")),
+            serde_json::json!({
+                "pid": std::process::id(), "sessionId": id, "cwd": cwd, "kind": "interactive",
+                "entrypoint": entrypoint, "name": "home-e0", "status": status,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let listed = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_cones"))
+            .args(["--jobs", jobs.to_str().unwrap(), "--state-dir"])
+            .arg(d.path())
+            .args(["ls", "--dir", cwd.to_str().unwrap(), "--json"])
+            .env("HOME", d.path())
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .env("CODEX_HOME", d.path().join("missing-codex"))
+            .env("PI_CODING_AGENT_DIR", d.path().join("missing-pi"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut ids: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|r| r["kind"] == "session")
+            .map(|r| r["session"]["session_id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    register(local, "cli", "idle");
+    register(remote, "sdk-cli", "idle");
+    assert_eq!(listed(), [local]);
+
+    register(remote, "sdk-cli", "busy");
+    assert_eq!(listed(), [local, remote], "a first turn is running");
+
+    register(remote, "sdk-cli", "idle");
+    let said = serde_json::json!({
+        "type": "user", "sessionId": remote, "cwd": cwd, "timestamp": "2026-12-25T08:50:00Z",
+        "message": {"role": "user", "content": "from my phone"},
+    })
+    .to_string();
+    let transcript = project.join(format!("{remote}.jsonl"));
+    fs::write(&transcript, &said).unwrap();
+    assert_eq!(listed(), [local, remote], "it has a transcript");
+    fs::remove_file(&transcript).unwrap();
+    fs::write(&marker, &said).unwrap();
+    assert_eq!(listed(), [local, remote], "its remote-control file has one");
+}
+
 #[test]
 fn cron_preserves_day_or_weekday_semantics() {
     let rows = launchd::calendar_intervals("0 2 1 * 1").unwrap();

@@ -904,12 +904,38 @@ fn session(
     if !valid_id(id) {
         return None;
     }
+    if unused_remote(dir, id, v) {
+        return None;
+    }
     let job = job_state(dir, v["jobId"].as_str());
     let mut s = build(dir, id, v, &job, Some(pid), read_transcript);
     if let Some(launched) = launch_id(&job).filter(|l| *l != id) {
         s.native_id = Some(std::mem::replace(&mut s.session_id, launched.into()));
     }
     Some(s)
+}
+
+/// `claude remote-control` opens a session in its folder before anyone types in it. Claude
+/// marks a session it runs that way with `<id>/remote-control/<id>.jsonl` beside the
+/// transcripts, empty at first. One that is idle with no conversation in either file is not
+/// the user's work yet; anything else, such as a session started from a phone, is.
+fn unused_remote(dir: &Path, id: &str, v: &Value) -> bool {
+    let project = project_dir(dir, v["cwd"].as_str().unwrap_or(""));
+    let marker = project
+        .join(id)
+        .join("remote-control")
+        .join(format!("{id}.jsonl"));
+    v["status"] == "idle"
+        && fs::metadata(marker).is_ok_and(|m| m.len() == 0)
+        && !project.join(format!("{id}.jsonl")).exists()
+}
+
+/// Claude keeps transcripts under projects/<cwd with every non-alphanumeric byte as '-'>.
+fn project_dir(dir: &Path, cwd: &str) -> PathBuf {
+    crate::harness::spec(crate::config::HarnessKind::Claude)
+        .transcript
+        .live_path(dir)
+        .join(cwd.replace(|c: char| !c.is_ascii_alphanumeric(), "-"))
 }
 
 fn launch_id(job: &Value) -> Option<&str> {
@@ -1008,15 +1034,7 @@ fn build(
             .or_else(|| job["cwd"].as_str())
             .unwrap_or(""),
     );
-    // Claude keeps transcripts under projects/<cwd with every non-alphanumeric byte as '-'>.
-    let transcript = crate::harness::spec(crate::config::HarnessKind::Claude)
-        .transcript
-        .live_path(dir)
-        .join(
-            cwd.to_string_lossy()
-                .replace(|c: char| !c.is_ascii_alphanumeric(), "-"),
-        )
-        .join(format!("{id}.jsonl"));
+    let transcript = project_dir(dir, &cwd.to_string_lossy()).join(format!("{id}.jsonl"));
     let transcript = if transcript.is_file() {
         Some(transcript)
     } else {
