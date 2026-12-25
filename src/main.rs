@@ -212,6 +212,10 @@ enum Action {
     Resume {
         /// The conversation's full id as `cones search` or `cones ls` prints it.
         id: String,
+        /// Take over a session running in its own terminal or started from a phone: stop that
+        /// client, then resume the conversation here.
+        #[arg(long)]
+        take_over: bool,
     },
     /// Fork a conversation through its harness's native fork, detached, as the dashboard's
     /// fork does. Prints the fork's id; `cones send` gives it work.
@@ -1312,15 +1316,24 @@ fn execute(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Action::Resume { id } => {
+        Action::Resume { id, take_over } => {
             if let Some((host, id)) = cones::remote::split(&hosts, &id) {
-                let said = cones::remote::act(&state, host, &["resume"], &[id], &[])?;
+                let verb: &[&str] = if take_over {
+                    &["resume", "--take-over"]
+                } else {
+                    &["resume"]
+                };
+                let said = cones::remote::act(&state, host, verb, &[id], &[])?;
                 return Ok(relay(&said));
             }
             let entry = cones::show::entry(&claude, &id)?;
             let policy = config::defaults(&jobs_path);
             let rows = cones::tui::sessions(&claude, &state, &policy)?;
-            let started = cones::launch::resume(&state, &policy, &entry, &rows)?;
+            let started = if take_over {
+                cones::launch::take_over(&claude, &state, &policy, &entry, rows)?
+            } else {
+                cones::launch::resume(&state, &policy, &entry, &rows)?
+            };
             eprintln!("{} running detached", started.harness);
             println!("{}", started.id);
             Ok(0)

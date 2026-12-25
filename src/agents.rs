@@ -178,6 +178,7 @@ pub fn sessions(kind: HarnessKind, home: &Path) -> Result<Vec<Session>> {
                 title: None,
                 last: None,
                 coordinator: false,
+                remote_control: false,
                 forked_from: None,
                 forked_from_harness: None,
                 launched_by: None,

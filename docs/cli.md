@@ -383,6 +383,13 @@ open it later. Neither takes a prompt; `cones comms send` gives the session work
   the roster, a cones terminal or a live run, is refused. A Claude background session that
   `cones stop` ended stays listed with no process and is resumed, not refused. A row hidden by `cones rm` comes
   back. Resume fails if the client exits within its first seconds.
+- **Resume `--take-over`** moves a running session here from its own terminal or from a phone:
+  it stops that client, waits up to ten seconds for it to exit, and resumes the conversation. A turn the stop
+  interrupted is asked to carry on. A session cones can already open is refused. A Claude
+  conversation started from a phone, through `claude remote-control`, is resumed with
+  `--remote-control`, so the phone lists it again as a new session under its title; the entry
+  it was started under goes offline. It gets the permission setting cones gives any resumed session. Such a session
+  has `remote_control: true` in `cones ls --json` until it is taken over.
 - **Fork** runs the harness's native fork and prints the fork's id, a
   [kind](#starting-a-session) as `launch` reports it. Once the fork has a native id, its
   parent is recorded and the dashboard lists it under that parent. A harness with no verified

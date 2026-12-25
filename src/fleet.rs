@@ -179,6 +179,9 @@ pub struct Session {
     /// Matched by pid and folder against the coordinator's own claim, never by title.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coordinator: bool,
+    /// Run by `claude remote-control` for a phone or claude.ai: a client with no terminal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_control: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
     /// The parent's harness when it differs: a cross-harness fork seeded from another transcript.
@@ -939,13 +942,23 @@ fn session(
 /// the user's work yet; anything else, such as a session started from a phone, is.
 fn unused_remote(dir: &Path, id: &str, v: &Value) -> bool {
     let project = project_dir(dir, v["cwd"].as_str().unwrap_or(""));
-    let marker = project
+    v["status"] == "idle"
+        && fs::metadata(remote_marker(&project, id)).is_ok_and(|m| m.len() == 0)
+        && !project.join(format!("{id}.jsonl")).exists()
+}
+
+fn remote_marker(project: &Path, id: &str) -> PathBuf {
+    project
         .join(id)
         .join("remote-control")
-        .join(format!("{id}.jsonl"));
-    v["status"] == "idle"
-        && fs::metadata(marker).is_ok_and(|m| m.len() == 0)
-        && !project.join(format!("{id}.jsonl")).exists()
+        .join(format!("{id}.jsonl"))
+}
+
+/// Whether a conversation was started through `claude remote-control`, as from a phone.
+pub(crate) fn from_remote_control(transcript: &Path, id: &str) -> bool {
+    transcript
+        .parent()
+        .is_some_and(|project| remote_marker(project, id).is_file())
 }
 
 /// Claude keeps transcripts under projects/<cwd with every non-alphanumeric byte as '-'>.
@@ -1066,6 +1079,10 @@ fn build(
     let parent = read_transcript
         .then(|| transcript.as_deref().and_then(|t| transcript_parent(t, id)))
         .flatten();
+    let remote_control = v["kind"] == "interactive"
+        && transcript
+            .as_deref()
+            .is_some_and(|t| from_remote_control(t, id));
     let (window, cost, effort, reported_dir) = statusline_values(dir, id);
     let (cost_usd, cost_info) = d.report.costs.report(cost);
     // Keep background jobs grouped by launch cwd when they move into a worktree. The job keeps
@@ -1117,7 +1134,11 @@ fn build(
             job["name"]
                 .as_str()
                 .filter(named)
-                .or_else(|| v["name"].as_str().filter(named))
+                .or_else(|| {
+                    // The folder and two digits, which tells phone sessions apart by nothing.
+                    let derived = remote_control && v["nameSource"] == "derived";
+                    v["name"].as_str().filter(named).filter(|_| !derived)
+                })
                 .map(Into::into)
         })
         .or(d.report.first_prompt),
@@ -1130,6 +1151,7 @@ fn build(
             .map(Into::into)
             .or(d.last),
         coordinator: false,
+        remote_control,
         forked_from: parent,
         forked_from_harness: None,
         launched_by: None,
@@ -2394,8 +2416,14 @@ pub fn terminate(pid: u32, harness: &str) -> Result<bool> {
     let Some(program) = command.split_whitespace().next() else {
         return Ok(false);
     };
+    // `claude remote-control` runs its sessions from `claude/versions/2.1.358`, not `claude`.
+    let path = Path::new(program);
+    let versioned = path.parent().filter(|d| d.ends_with("versions"));
     ensure!(
-        Path::new(program).file_name().is_some_and(|f| f == harness),
+        [Some(path), versioned.and_then(Path::parent)]
+            .into_iter()
+            .flatten()
+            .any(|p| p.file_name().is_some_and(|f| f == harness)),
         "pid {pid} is not a {harness} process; refusing to signal a reused pid"
     );
     ensure!(
@@ -2403,6 +2431,19 @@ pub fn terminate(pid: u32, harness: &str) -> Result<bool> {
         "unable to signal pid {pid}"
     );
     Ok(true)
+}
+
+/// SIGTERM a client and wait for it to go. Two clients writing one transcript would fork it,
+/// so whoever resumes the conversation elsewhere waits for this.
+pub fn end_client(pid: u32, harness: &str) -> Result<()> {
+    terminate(pid, harness)?;
+    // ponytail: 10s for a client to exit on SIGTERM; one that ignores it is refused.
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        !alive(pid)
+    });
+    ensure!(gone, "{harness} (pid {pid}) is still running after SIGTERM");
+    Ok(())
 }
 
 pub fn stale_hook(settings: &Path) -> bool {
@@ -3300,6 +3341,7 @@ mod tests {
             tasks: None,
             plan: None,
             coordinator: false,
+            remote_control: false,
             forked_from: None,
             forked_from_harness: None,
             launched_by: None,

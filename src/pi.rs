@@ -356,6 +356,7 @@ fn row(p: &Process, file: Option<(PathBuf, Meta)>) -> Session {
         tasks: None,
         plan: t.plan,
         coordinator: false,
+        remote_control: false,
         forked_from: None,
         forked_from_harness: None,
         launched_by: None,

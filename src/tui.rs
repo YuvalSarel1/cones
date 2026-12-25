@@ -3371,6 +3371,8 @@ fn warning(message: impl std::fmt::Display) -> String {
 const WARNING: &str = "⚠ ";
 /// The fork menu row that takes a session in its own terminal over instead of forking it.
 const TAKE_OVER: &str = "take-over";
+const PHONE_TAKE_OVER: &str = "take over here · the phone follows it as a new session";
+const FORK_THERE: &str = "fork-there";
 fn button() -> Style {
     Style::default().bg(Color::Indexed(237)).fg(Color::White)
 }
@@ -10054,6 +10056,7 @@ pub(crate) fn history_session(entry: &history::Entry) -> Session {
         tasks: None,
         plan: None,
         coordinator: false,
+        remote_control: false,
         forked_from: None,
         forked_from_harness: None,
         launched_by: None,
@@ -10608,6 +10611,7 @@ pub(crate) fn placeholder(kind: HarnessKind, id: &str, dir: &Path, prompt: &str)
         tasks: None,
         plan: None,
         coordinator: false,
+        remote_control: false,
         forked_from: None,
         forked_from_harness: None,
         launched_by: None,
@@ -16236,6 +16240,9 @@ impl App {
                 "own terminal"
             };
         }
+        if self.phone_session_there() {
+            return "take over";
+        }
         // A running job whose session cones can join says so; one it cannot still offers logs.
         if let Some(Kind::Run(id, state)) = row.map(|r| &r.kind)
             && state == "started"
@@ -16426,6 +16433,7 @@ impl App {
                     move || history_command(&entry, &policy)
                 });
             }
+            Kind::Remote(..) if self.phone_session_there() => self.open_fork_menu(),
             Kind::Remote(key, _) => {
                 let Some((host, _, session)) = self.remote_row(&key) else {
                     return Ok(());
@@ -17268,13 +17276,28 @@ impl App {
     /// one; every other row starts a new session in a launchable harness, seeded with the
     /// conversation as cones exports it. The model is the one ctrl+o set for that harness.
     fn open_fork_menu(&mut self) {
-        if let Some((host, id, _)) = self.remote_session() {
-            self.remote_action(format!("forking on {}", host.name), move |state| {
-                let fork = remote::fork(state, &host, &id)?;
-                Ok(ActionResult {
-                    message: format!("forked · {fork}"),
-                    answer: None,
-                })
+        if self.remote_session().is_some() {
+            if !self.phone_session_there() {
+                return self.fork_there();
+            }
+            self.mode = Mode::Pick(Pick {
+                title: "take over or fork",
+                rows: vec![
+                    PickRow {
+                        label: PHONE_TAKE_OVER.into(),
+                        text: TAKE_OVER.into(),
+                    },
+                    PickRow {
+                        label: "fork it there · the phone keeps this one".into(),
+                        text: FORK_THERE.into(),
+                    },
+                ],
+                at: 0,
+                fork: None,
+                place: None,
+                input: Input::default(),
+                checked: Vec::new(),
+                dropped: BTreeSet::new(),
             });
             return;
         }
@@ -17316,7 +17339,11 @@ impl App {
             rows.insert(
                 0,
                 PickRow {
-                    label: "take over here · stops it in its own terminal, resumes it here".into(),
+                    label: if self.selected_session().is_some_and(|s| s.remote_control) {
+                        PHONE_TAKE_OVER.into()
+                    } else {
+                        "take over here · stops it in its own terminal, resumes it here".into()
+                    },
                     text: TAKE_OVER.into(),
                 },
             );
@@ -17339,6 +17366,46 @@ impl App {
             checked: Vec::new(),
             dropped: BTreeSet::new(),
         });
+    }
+
+    fn fork_there(&mut self) {
+        let Some((host, id, _)) = self.remote_session() else {
+            return;
+        };
+        self.remote_action(format!("forking on {}", host.name), move |state| {
+            let fork = remote::fork(state, &host, &id)?;
+            Ok(ActionResult {
+                message: format!("forked · {fork}"),
+                answer: None,
+            })
+        });
+    }
+
+    /// The selected row is a host's session started from a phone. It has no terminal to open,
+    /// so Enter offers to take it over. Another client in a terminal there may be one cones
+    /// hosts, which its list does not say, so Enter still tries to open that.
+    fn phone_session_there(&self) -> bool {
+        matches!(self.selected().map(|r| &r.kind), Some(Kind::Remote(key, _))
+            if self.remote_row(key).is_some_and(|(_, _, s)| s.remote_control))
+    }
+
+    /// Take the selected host's session over there, then open it here.
+    fn take_over_there(&mut self) {
+        let Some((host, id, key)) = self.remote_session() else {
+            self.status = warning("the session left the list");
+            return;
+        };
+        let state = self.state.clone();
+        self.prepare_viewer(
+            format!("claude on {}", host.name),
+            key,
+            None,
+            None,
+            move || {
+                remote::take_over(&state, &host, &id)?;
+                remote::attach(&host, &id)
+            },
+        );
     }
 
     /// A session in its own terminal can be moved here when its harness resumes from history:
@@ -17370,7 +17437,7 @@ impl App {
         let Some(spec) = harness::by_name(&harness) else {
             return;
         };
-        let working = matches!(s.state.as_str(), "working" | "active" | "shell");
+        let working = crate::launch::interrupted(s);
         // A helper is listed beneath its launcher only while it runs under it. Record the
         // link so the resumed conversation stays where it was listed.
         let launcher = s
@@ -17436,42 +17503,16 @@ impl App {
         let policy = self.session_policy();
         self.prepare_viewer(what, key, record, None, move || {
             if let Some(pid) = pid {
-                fleet::terminate(pid, &harness)?;
-                // ponytail: 10s for a client to exit on SIGTERM; one that ignores it is refused.
-                let gone = (0..100).any(|_| {
-                    std::thread::sleep(Duration::from_millis(100));
-                    (unsafe { libc::kill(pid as i32, 0) }) != 0
-                });
-                anyhow::ensure!(gone, "{harness} (pid {pid}) is still running after SIGTERM");
+                fleet::end_client(pid, &harness)?;
             }
             let command = harness::resume_history(&entry, &policy)?;
             // Stopping the client interrupted the turn it was running. Once the resumed
             // session takes notes, it is asked to carry on, so the take-over keeps it working.
             if working {
                 std::thread::spawn(move || {
-                    let mut error = "the resumed session was not listed".to_owned();
-                    // ponytail: 30 one-second tries for the resumed client to appear.
-                    for _ in 0..30 {
-                        std::thread::sleep(Duration::from_secs(1));
-                        let Ok(rows) = sessions(&claude, &state, &policy) else {
-                            continue;
-                        };
-                        // A Codex thread its daemon holds has no client pid, and a note to
-                        // a session not yet taking notes fails and is tried again.
-                        let Some(row) =
-                            rows.iter().find(|r| r.session_id == id || r.native() == id)
-                        else {
-                            continue;
-                        };
-                        let note = "[cones dashboard, for the owner] The owner moved this \
-                                    session into their dashboard, which interrupted your turn. \
-                                    Carry on where you left off.";
-                        let home = harness::home_of(row, &claude);
-                        match harness::message(row, &home, &state, note, None) {
-                            Ok(_) => return,
-                            Err(e) => error = format!("{e:#}"),
-                        }
-                    }
+                    let Err(error) = crate::launch::carry_on(&claude, &state, &policy, &id) else {
+                        return;
+                    };
                     // The pane has moved on by now, so the failure goes to the launch ledger.
                     let _ = debug_line(
                         &state.join("launches.jsonl"),
@@ -17747,6 +17788,7 @@ impl App {
             tasks: None,
             plan: None,
             coordinator: false,
+            remote_control: false,
             forked_from: None,
             forked_from_harness: None,
             launched_by: None,
@@ -19111,6 +19153,17 @@ impl App {
                     if matches!(text.as_deref(), Some("read" | "send" | "btw" | "compact")) {
                         self.session_action_input(text.as_deref().unwrap_or(""));
                         return Ok(false);
+                    }
+                    match text.as_deref() {
+                        Some(TAKE_OVER) if fork.is_none() => {
+                            self.take_over_there();
+                            return Ok(false);
+                        }
+                        Some(FORK_THERE) => {
+                            self.fork_there();
+                            return Ok(false);
+                        }
+                        _ => {}
                     }
                     if let (Some(entry), Some(name)) = (fork, &text) {
                         if name == TAKE_OVER {
@@ -25694,6 +25747,7 @@ states:
             tasks: None,
             plan: None,
             coordinator: false,
+            remote_control: false,
             forked_from: None,
             forked_from_harness: None,
             launched_by: None,
@@ -27596,6 +27650,7 @@ while True:
             tasks: None,
             plan: None,
             coordinator: false,
+            remote_control: false,
             forked_from: None,
             forked_from_harness: None,
             launched_by: None,

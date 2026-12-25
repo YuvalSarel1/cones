@@ -78,7 +78,7 @@ process table fails the refresh rather than reporting that every session exited.
 | Fact | Source or rule |
 | --- | --- |
 | Identity/kind | Registry `sessionId` and `kind` (`bg` or `interactive`). |
-| Liveness | Live registry PID with UTC process start matching `procStart`; omit `spare: true` workers, and the session `claude remote-control` opens in advance until it is used: idle, its `<id>/remote-control/<id>.jsonl` empty and no transcript. |
+| Liveness | Live registry PID with UTC process start matching `procStart`; omit `spare: true` workers, and the session `claude remote-control` opens in advance until it is used: idle, its `<id>/remote-control/<id>.jsonl` empty and no transcript. Once used, that file marks an interactive session as `remote_control`: it serves a phone or claude.ai and has no terminal. |
 | Directory | Rows group by registry `cwd` for interactive sessions and `jobs/<jobId>/state.json` launch cwd for background jobs. Registry cwd locates transcripts after worktree changes. The folder cell, branch and `⑂` mark use the current folder: statusline `workspace.current_dir`, else the latest transcript line's `cwd`, which history rows also use, else registry cwd. Only Git decides `⑂`, so a plain `cd` changes the folder cell alone. |
 | Transcript | `projects/<escaped cwd>/<sessionId>.jsonl`, then job `linkScanPath`. The cwd replaces non-alphanumeric bytes with `-`; interactive paths depend on native layout. |
 | Background tasks | A background job's `fan` lists one entry per running task with its `kind`, such as `shell`; a record without `fan` gives only the `inFlight.tasks` count. Interactive sessions write no job record, so their tasks are not reported. |

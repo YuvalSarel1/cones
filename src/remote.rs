@@ -555,6 +555,11 @@ pub fn fork(state: &Path, host: &Host, id: &str) -> Result<String> {
     Ok(format!("{}:{fork}", host.name))
 }
 
+/// Move a session there out of its own terminal, or from a phone, into one cones can open.
+pub fn take_over(state: &Path, host: &Host, id: &str) -> Result<()> {
+    done(state, host, &["resume", "--take-over"], id, &[]).map(drop)
+}
+
 /// Take rows off the host's list. `cones rm` there also takes a job's name and a folder's path,
 /// so only what its list calls a session or a run is passed on. The host refuses a job of the
 /// same name itself, which only it can see.

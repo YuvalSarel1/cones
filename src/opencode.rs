@@ -687,6 +687,7 @@ pub fn rows(home: &Path, procs: &[Process]) -> Result<Vec<Session>> {
                 tasks: None,
                 plan: report.plan,
                 coordinator: false,
+                remote_control: false,
                 forked_from: None,
                 forked_from_harness: None,
                 launched_by: None,

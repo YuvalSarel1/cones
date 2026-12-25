@@ -570,6 +570,7 @@ pub fn sessions(home: &Path) -> Result<Vec<Session>> {
                 title: r.title,
                 last: r.last,
                 coordinator: false,
+                remote_control: false,
                 forked_from: r.forked_from,
                 forked_from_harness: None,
                 launched_by: None,

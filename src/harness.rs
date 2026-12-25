@@ -1794,7 +1794,16 @@ pub fn resume_history(
     let flags = &start_flags(spec.kind, policy);
     let mut command = match spec.commands.resume_handler {
         spec::Resume::BackgroundThenAttach => {
-            claude_resume(&entry.key.home, &entry.key.session_id, &entry.cwd, flags)?
+            let mut flags = flags.clone();
+            // A conversation started from a phone stays reachable from it.
+            if crate::fleet::from_remote_control(&entry.transcript, &entry.key.session_id) {
+                let title = entry.title.as_deref().and_then(crate::fleet::headline);
+                flags.push(title.map_or_else(
+                    || "--remote-control".into(),
+                    |t| format!("--remote-control={t}"),
+                ));
+            }
+            claude_resume(&entry.key.home, &entry.key.session_id, &entry.cwd, &flags)?
         }
         spec::Resume::CodexRemote => {
             codex_resume(&entry.key.home, &entry.key.session_id, &entry.cwd)?

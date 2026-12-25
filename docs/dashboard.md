@@ -189,7 +189,7 @@ Harness marks stay still. The coordinator has an orange `★` title, identified 
 An external session without native attach support cannot be joined. Where cones reads the
 harness's conversations the preview shows its conversation as it is written, the same view
 history rows use. Enter says `take over` and opens the ctrl+y menu, whose first entry,
-`take over here`, stops the client in its own terminal, waits for it to exit,
+`take over here`, stops the client in its own terminal or [on a phone](cli.md#resuming-and-forking), waits for it to exit,
 and resumes the conversation in a pane here, in the session's own folder and beneath the
 agent that started it, if any. That agent is first sent a note naming the session and telling
 it to `cones wait` on it rather than start the work again, since the run it holds, such as a
@@ -253,10 +253,10 @@ minute apart. Its last rows stay, dimmed, and the line says how long ago it answ
 
 | Key on a remote session | What it does |
 | --- | --- |
-| `enter`, `→`, `tab` | Opens the session in the pane, live, as it would on its own machine. A session in a plain terminal there cannot be joined; the pane's error says so. |
+| `enter`, `→`, `tab` | Opens the session in the pane, live, as it would on its own machine. One started from a phone has no terminal to join, so Enter offers to [take it over](cli.md#resuming-and-forking) there and opens it here. A session in a plain terminal there cannot be joined; the pane's error says so. |
 | `ctrl+x` twice | Stops it and takes it off the host's list, as [`cones rm`](cli.md#remote-hosts) does. |
 | `ctrl+n` | Renames it. |
-| `ctrl+y` | Forks it there, on its own harness. |
+| `ctrl+y` | Forks it there, on its own harness. A session started from a phone can be taken over instead. |
 | `ctrl+q` | Reads its conversation, sends a note, asks a side question or compacts it. |
 
 Leaving the pane, quitting or losing the connection ends the view and not the session. A lost

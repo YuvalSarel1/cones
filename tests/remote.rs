@@ -817,3 +817,139 @@ fn a_host_that_never_answers_leaves_the_dashboard_responsive() {
     pair.here.capture("gave-up");
     assert!(pair.here.running());
 }
+
+const PHONE: &str = "3021cc60-185c-5afd-aee1-106ba1b96a19";
+
+impl Pair {
+    /// A session on `desk` that `claude remote-control` runs for a phone: no terminal, a binary
+    /// named by its version, and Claude's marker beside the transcript.
+    fn phone_session(&self) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let work = self.here.path("desk/work").canonicalize().unwrap();
+        let key: String = work
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let project = self.here.path("desk/.claude/projects").join(key);
+        let marker = project.join(PHONE).join("remote-control");
+        fs::create_dir_all(&marker).unwrap();
+        fs::write(marker.join(format!("{PHONE}.jsonl")), "{}\n").unwrap();
+        let said = |role: &str, content: Value| {
+            serde_json::json!({
+                "type": role, "uuid": uuid::Uuid::new_v4().to_string(), "sessionId": PHONE,
+                "cwd": work, "timestamp": "2026-12-25T16:14:33.075Z",
+                "message": {"role": role, "content": content},
+            })
+            .to_string()
+        };
+        let reply = serde_json::json!([{"type": "text", "text": "on it"}]);
+        let lines = [
+            said("user", "asked from the phone".into()),
+            said("assistant", reply),
+        ];
+        fs::write(
+            project.join(format!("{PHONE}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let child = std::process::Command::new("/bin/sleep")
+            .arg0(self.here.path("desk/.local/share/claude/versions/2.1.358"))
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let registry = self.here.path("desk/.claude/sessions");
+        fs::create_dir_all(&registry).unwrap();
+        fs::write(
+            registry.join(format!("{PHONE}.json")),
+            serde_json::json!({
+                "pid": child.id(), "sessionId": PHONE, "cwd": work, "kind": "interactive",
+                "status": "idle", "entrypoint": "sdk-cli",
+                "name": "work-d7", "nameSource": "derived",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        child
+    }
+
+    fn native_log(&self) -> String {
+        fs::read_to_string(self.here.path("desk/.claude/native.log")).unwrap_or_default()
+    }
+}
+
+/// A session started from a phone, taken over by its `HOST:ID`: its client is stopped and the
+/// conversation resumed under its own id, with Remote Control kept so the phone still has it.
+#[test]
+fn a_phone_session_there_is_taken_over_by_id_and_stays_on_the_phone() {
+    let pair = Pair::new("phone_cli");
+    let mut phone = pair.phone_session();
+    let id = format!("desk:{PHONE}");
+    let listed = rows(&ok(&pair.cli(&["ls", "--json"])));
+    let row = listed.iter().find(|r| r["id"] == id.as_str()).unwrap();
+    assert_eq!(row["session"]["remote_control"], true, "{row}");
+    assert_eq!(row["session"]["title"], "asked from the phone", "{row}");
+
+    // Without the flag a running session is left alone.
+    let refused = pair.cli(&["resume", &id]);
+    assert!(!refused.status.success());
+    assert!(
+        err(&refused).contains("already running"),
+        "{}",
+        err(&refused)
+    );
+    assert!(
+        phone.try_wait().unwrap().is_none(),
+        "the phone's client was stopped"
+    );
+
+    let reaper = std::thread::spawn(move || phone.wait().unwrap());
+    assert_eq!(ok(&pair.cli(&["resume", "--take-over", &id])).trim(), id);
+    assert!(!reaper.join().unwrap().success(), "stopped by a signal");
+    let log = pair.native_log();
+    assert!(log.contains(&format!("--resume {PHONE}")), "{log}");
+    assert!(
+        log.contains("--remote-control=asked from the phone"),
+        "{log}"
+    );
+    let listed = rows(&ok(&pair.cli(&["ls", "--json"])));
+    let mine: Vec<_> = listed.iter().filter(|r| r["id"] == id.as_str()).collect();
+    assert_eq!(mine.len(), 1, "{listed:?}");
+    assert_eq!(mine[0]["session"]["kind"], "bg", "{listed:?}");
+    assert!(mine[0]["session"]["remote_control"].is_null(), "{listed:?}");
+
+    // It is an ordinary background session now, so there is nothing to take over.
+    let again = pair.cli(&["resume", "--take-over", &id]);
+    assert!(!again.status.success());
+    assert!(
+        err(&again).contains("already runs where cones can open it"),
+        "{}",
+        err(&again)
+    );
+}
+
+/// The same from the dashboard: Enter on the host's row offers the take-over, and choosing it
+/// opens the session in the pane here.
+#[test]
+fn enter_on_a_phone_session_there_takes_it_over_and_opens_it() {
+    let mut pair = Pair::new("phone_dashboard");
+    let mut phone = pair.phone_session();
+    let reaper = std::thread::spawn(move || phone.wait().unwrap());
+    pair.start("20000");
+    pair.here.wait_text("desk · 1 session");
+    pair.here.up_to("Type to start a new agent on desk");
+    pair.here.wait_text("take over");
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text("the phone follows it");
+    pair.here.capture("menu");
+    assert!(!pair.native_log().contains("--resume"), "asked first");
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text(&format!("attached to {}", &PHONE[..8]));
+    pair.here.capture("attached");
+    reaper.join().unwrap();
+    pair.here.typed("hello from here");
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text("heard hello from here");
+    assert!(pair.native_log().contains("--remote-control"));
+}

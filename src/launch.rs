@@ -262,6 +262,81 @@ pub fn resume(
     })
 }
 
+/// Stop the client running `entry` in its own terminal or for a phone, and resume the
+/// conversation here. A turn the stop interrupted is asked to carry on.
+pub fn take_over(
+    claude: &Path,
+    state: &Path,
+    policy: &Policy,
+    entry: &crate::history::Entry,
+    mut rows: Vec<Session>,
+) -> Result<Launched> {
+    let id = &entry.key.session_id;
+    let at = rows
+        .iter()
+        .position(|s| s.native() == id)
+        .with_context(|| format!("{id} is not running; `cones resume` reopens it"))?;
+    let row = rows.remove(at);
+    let hosted = terminal_host::records(state)
+        .iter()
+        .any(|r| r.matches_session(id, Some(&row)));
+    let pid = row
+        .pid
+        .filter(|_| row.own_terminal() && !hosted)
+        .with_context(|| format!("{id} already runs where cones can open it"))?;
+    ensure!(
+        harness::by_name(&row.harness).is_some_and(|s| s.operations.resume.is_some()),
+        "{} cannot resume a conversation",
+        row.harness
+    );
+    ensure!(
+        entry.cwd.is_dir() && entry.transcript.is_file(),
+        "{id} has no folder or conversation left to resume"
+    );
+    crate::fleet::end_client(pid, &row.harness)?;
+    let started = resume(state, policy, entry, &rows)?;
+    if interrupted(&row)
+        && let Err(e) = carry_on(claude, state, policy, id)
+    {
+        eprintln!("cones: {id} was not told to carry on: {e}");
+    }
+    Ok(started)
+}
+
+/// Whether stopping this client cuts off a turn.
+pub(crate) fn interrupted(s: &Session) -> bool {
+    matches!(s.state.as_str(), "working" | "active" | "shell")
+}
+
+/// Ask a conversation that was moved here mid-turn to go on, once it takes notes.
+pub(crate) fn carry_on(
+    claude: &Path,
+    state: &Path,
+    policy: &Policy,
+    id: &str,
+) -> Result<(), String> {
+    let mut error = "the resumed session was not listed".to_owned();
+    // ponytail: 30 one-second tries for the resumed client to appear.
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_secs(1));
+        let Ok(rows) = crate::tui::sessions(claude, state, policy) else {
+            continue;
+        };
+        // A Codex thread its daemon holds has no client pid, and a note to a session not yet
+        // taking notes fails and is tried again.
+        let Some(row) = rows.iter().find(|r| r.session_id == id || r.native() == id) else {
+            continue;
+        };
+        let note = "[cones dashboard, for the owner] The owner moved this session into their \
+                    dashboard, which interrupted your turn. Carry on where you left off.";
+        match harness::message(row, &harness::home_of(row, claude), state, note, None) {
+            Ok(_) => return Ok(()),
+            Err(e) => error = format!("{e:#}"),
+        }
+    }
+    Err(error)
+}
+
 /// Fork the conversation `entry` names through the harness's native fork, in a detached
 /// terminal host, and record the parent once the child has an id of its own, so the
 /// dashboard lists the fork under it.

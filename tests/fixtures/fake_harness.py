@@ -58,6 +58,11 @@ if name == "claude":
             entry.unlink()
         sys.exit(0)
     session = str(uuid.uuid4())
+    if "--resume" in args and "--fork-session" not in args:
+        # A saved conversation continues under its own id.
+        session = args[args.index("--resume") + 1]
+        with open(pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]) / "native.log", "a") as log:
+            log.write(" ".join(args) + "\n")
     # A background launch hands the session to something that outlives the launcher, and a
     # registry entry whose pid is dead is not a session. This stand-in daemon is that process;
     # the test kills every pid it finds in this registry.
