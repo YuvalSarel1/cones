@@ -453,8 +453,7 @@ impl Native {
             Self::Codex => Box::new(Accounting::<crate::codex::CostAdapter>::default()),
             Self::Pi => Box::new(Accounting::<crate::pi::CostAdapter>::default()),
             Self::Opencode => Box::new(Accounting::<crate::opencode::CostAdapter>::default()),
-            // Grok reports the session's dollars, not usage a catalog could price.
-            Self::Grok => crate::agents::accounting(HarnessKind::Grok),
+            Self::Grok => Box::new(Accounting::<crate::grok::CostAdapter>::default()),
             Self::External(kind) => crate::agents::accounting(kind),
         }
     }

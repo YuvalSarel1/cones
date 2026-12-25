@@ -178,6 +178,11 @@ writing while it has the session, from startup, before the first turn, and acros
 sharing a folder keep apart. A client holding no such file, or several, names none. A folder
 whose `summary.json` is unreadable, hidden or a subagent's is not a conversation.
 
+Grok 2.0 (verified on 2.0.25) keeps sessions in `agent-host/sessions/<id>/` and lists the ones
+each client has open in `active_sessions.json`, by pid. A client that opened several, as `/new`
+does, is named by the one last active. Its rows have the [columns](#reports) but no readable
+conversation yet: `show`, history and search read the 1.0 layout only.
+
 The client draws its whole screen on stderr, so its pane takes stderr as well as stdout
 (`viewer.screen_on_stderr`). A launch passes `--trust`, which answers the folder trust question
 the way the dialog's yes does, since a detached launch has no screen to answer it on; resume
@@ -308,6 +313,13 @@ reply is the last `agent_message_chunk` in `updates.jsonl`. A file missing or ha
 leaves its columns absent. The plan is the account's `subscription_tier_display`, such as
 `supergrok`, from the `settings_cache.json` Grok keeps in its home.
 
+Grok 2.0's title and start come from `meta.json`, model and effort from `grok-session-model` and
+`grok-session-effort`, last activity from `grok-last-active-at`, and totals from `usage.json`. It
+reports no dollars, so cost is an [estimate](#cost-estimates) with each model call priced as an
+equal share of its turn. The context and the last reply come from the conversation in
+`session.sqlite`, read-only; Grok leaves the context out after an interrupted turn, and the cell
+is then empty. No plan is recorded.
+
 Model display names use the Bedrock provider catalog, normalized across regions/revisions.
 Known uncatalogued families derive spelling from their ids; unknown families and bare aliases
 stay verbatim. [Naming code](../src/fleet.rs) owns the mapping. Plans show provider ids
@@ -357,7 +369,7 @@ live session, the ledger precedes saved-output accounting.
 | Codex | Daemon threads: [native runtime state](#native-input-signals), including approvals and questions. Otherwise rollout `task_started`: working; `task_complete`: done; `turn_aborted`: stopped; no rollout means `-`. |
 | pi | User/tool-result: working. Assistant `stopReason`: `toolUse` working, `stop` idle, `aborted` stopped, `error` failed. Unknown/no turn: `-`. Owned clients report native idle/working and dialogs as [input](#native-input-signals). |
 | OpenCode | Owned reporter: busy/retry/idle and pending questions/permissions. External process rows: `-`; saved messages cannot establish live state. |
-| Grok | The last turn event in the held `events.jsonl`, owned or not: `turn_started`, a model, streaming or tool phase and `permission_resolved`: working; phase `permission_prompt`: input; phase `failed`: failed; `turn_ended` with `completed`: idle, `cancelled`: stopped, `failed`/`error`: failed, any other outcome idle. No turn yet: `-`. Questions the model asks outside a permission prompt are unverified. |
+| Grok | The last turn event in the held `events.jsonl`, owned or not: `turn_started`, a model, streaming or tool phase and `permission_resolved`: working; phase `permission_prompt`: input; phase `failed`: failed; `turn_ended` with `completed`: idle, `cancelled`: stopped, `failed`/`error`: failed, any other outcome idle. No turn yet: `-`. Questions the model asks outside a permission prompt are unverified. Grok 2.0: the latest turn in `session.sqlite`, completed: idle; not completed but listed as ended in `usage.json`: stopped; otherwise working. It records no permission prompt, so one shows as working. |
 
 Claude background uses the first matching rule:
 
@@ -424,7 +436,8 @@ Each timestamped transcript line contributes one `lines` count. Other [metrics](
 | `tokens` | Assistant `output_tokens`. | `last_token_usage.output_tokens`. | Assistant `usage.output`. |
 
 Grok's chart counts `events.jsonl` lines: `turn_ended` is a message and `tool_completed` a
-tool; it reports no output tokens per turn. OpenCode activity charts are not implemented.
+tool; it reports no output tokens per turn. Grok 2.0's counts the turns in `usage.json`, with
+their output tokens and no tools. OpenCode activity charts are not implemented.
 
 ## Native actions
 

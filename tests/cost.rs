@@ -325,9 +325,9 @@ fn every_registered_harness_inherits_fallback_precedence_coverage_and_cache_refr
     let state = dir.path().join("prices");
     let missing = dir.path().join("missing");
     for &kind in harness::known() {
-        // A harness with a readable archive and no usage adapter has nothing to price. Grok
-        // reports each session's dollars and no usage a catalog could price; tests/grok.rs
-        // reads that total.
+        // A harness with a readable archive and no usage adapter has nothing to price. Grok's
+        // history reports each session's dollars; tests/grok.rs reads that total, and the
+        // estimate for a live Grok 2.0 row.
         if kind.terminal_only() || kind == HarnessKind::Grok {
             continue;
         }

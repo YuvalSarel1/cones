@@ -6,7 +6,13 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::{Map, Number, Value};
-use std::{ffi::OsStr, path::Path, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Read,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    time::Duration,
+};
 
 /// How long a read waits for a native writer holding the database.
 const BUSY: Duration = Duration::from_millis(1000);
@@ -23,6 +29,28 @@ pub fn query(path: &OsStr, sql: &str) -> Result<Vec<Value>> {
         || read(path, sql),
         Result::is_ok,
     )
+}
+
+/// How to open a native database that may be in WAL mode. Read-only SQLite cannot initialize a
+/// missing WAL, so a closed, checkpointed database is read as an immutable snapshot. Never use
+/// immutable with a WAL present; a caller rejects a writer appearing during the read.
+pub(crate) fn readable(db: &Path, wal: bool) -> Result<OsString> {
+    let mut header = [0; 20];
+    std::fs::File::open(db)?.read_exact(&mut header)?;
+    if wal || header[18..20] != [2, 2] {
+        return Ok(db.as_os_str().to_owned());
+    }
+    let mut uri = String::from("file:");
+    for &b in db.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) {
+            uri.push(b as char);
+        } else {
+            use std::fmt::Write;
+            write!(&mut uri, "%{b:02X}")?;
+        }
+    }
+    uri.push_str("?immutable=1");
+    Ok(uri.into())
 }
 
 fn read(path: &OsStr, sql: &str) -> Result<Vec<Value>> {

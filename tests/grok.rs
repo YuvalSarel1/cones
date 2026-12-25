@@ -508,3 +508,105 @@ fn a_custom_grok_home_is_read_live_and_by_configuration() {
         String::from_utf8_lossy(&check.stderr)
     );
 }
+
+impl Fixture {
+    /// A Grok 2.0 client in place of the 1.0 one, and prices with a tier above 200k.
+    fn grok_2() -> Self {
+        let f = Self::new();
+        let grok = f.root.path().join(".local/bin/grok");
+        fs::remove_file(&grok).unwrap();
+        std::os::unix::fs::symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_grok2.py"),
+            grok,
+        )
+        .unwrap();
+        let prices = cones::cost::Catalog::parse(
+            br#"{"xai":{"models":{"grok-4.7":{"cost":{"input":2,"output":6,"cache_read":0.5,
+                "tiers":[{"tier":{"type":"context","size":200000},
+                          "input":4,"output":12,"cache_read":1}]}}}}}"#,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        fs::write(
+            f.root.path().join("state/prices.json"),
+            serde_json::to_vec(&prices).unwrap(),
+        )
+        .unwrap();
+        f
+    }
+}
+
+/// A Grok 2.0 row has its columns through a finished, a running and an interrupted turn, and
+/// after `/new` names the session the client is working in.
+#[test]
+fn a_grok_2_row_reports_its_columns_and_follows_its_turns() {
+    let f = Fixture::grok_2();
+    let (id, pid) = f.launch("fix the tests", &[]);
+    let row = f.row(&id, |r| r["state"] == "idle");
+    let first = row["native_id"].as_str().unwrap().to_owned();
+    assert!(
+        f.home().join("agent-host/sessions").join(&first).is_dir(),
+        "{row:#}"
+    );
+    for (field, expected) in [
+        ("title", json!("Fixture fix the tests")),
+        ("model", json!("grok-4.7")),
+        ("effort", json!("high")),
+        ("last", json!(format!("reply {pid}: fix the tests"))),
+        ("tokens_in", json!(300_000)),
+        ("tokens_out", json!(1000)),
+        ("context_tokens", json!(22_113)),
+        ("context_window", json!(256_000)),
+    ] {
+        assert_eq!(row[field], expected, "{field}: {row:#}");
+    }
+    assert!(row["last_activity"].is_string(), "{row:#}");
+    // Per million: 200k uncached at 2, 100k cached at 0.5 and 1k out at 6. Neither call alone
+    // reached the higher tier.
+    let usd = row["cost_usd"].as_f64().unwrap();
+    assert!((usd - 0.456).abs() < 1e-9, "{row:#}");
+    assert_eq!(row["cost_info"]["source"], "models_dev", "{row:#}");
+
+    let mut pane = Pane::attach(&f.host(pid));
+    pane.input("wait for me\r");
+    pane.until("waiting: wait for me");
+    let row = f.row(&id, |r| r["state"] == "active");
+    assert_eq!(row["last"], json!(format!("reply {pid}: fix the tests")));
+    pane.input("interrupt\r");
+    pane.until("Turn cancelled by user");
+    let row = f.row(&id, |r| r["state"] == "stopped");
+    assert!(row["context_tokens"].is_null(), "{row:#}");
+    assert_eq!(row["tokens_in"], json!(300_000), "{row:#}");
+
+    pane.input("/new\r");
+    pane.until("new session");
+    pane.input("pong\r");
+    pane.until(&format!("reply {pid}: pong"));
+    let row = f.row(&id, |r| r["title"] == "Fixture pong");
+    assert_ne!(row["native_id"], json!(first), "{row:#}");
+    assert_eq!(row["state"], "idle", "{row:#}");
+}
+
+/// Records Grok 2.0 left half written keep the row and its other columns; a registry entry
+/// for an earlier process with the same pid names no session.
+#[test]
+fn a_half_written_or_stale_grok_2_record_leaves_columns_absent() {
+    let f = Fixture::grok_2();
+    let (id, pid) = f.launch("broken", &[("FAKE_GROK_BROKEN", "1")]);
+    let row = f.row(&id, |r| r["title"] == "Fixture broken");
+    assert_eq!(row["model"], "grok-4.7", "{row:#}");
+    assert_eq!(row["state"], "-", "{row:#}");
+    for field in ["cost_usd", "tokens_in", "context_tokens", "context_window"] {
+        assert!(row[field].is_null(), "{field}: {row:#}");
+    }
+    let registry = f.home().join("active_sessions.json");
+    let mut active: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let start = active[0]["pid_start"].as_i64().unwrap();
+    active[0]["pid_start"] = json!(start - 60_000_000);
+    fs::write(&registry, active.to_string()).unwrap();
+    let row = f.row(&id, |r| r["native_id"].is_null());
+    assert_eq!(row["pid"], json!(pid));
+    assert!(row["model"].is_null(), "{row:#}");
+    // Without Grok's own title the row keeps the instruction cones launched it with.
+    assert_eq!(row["title"], "broken", "{row:#}");
+}

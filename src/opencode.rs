@@ -13,8 +13,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
     fs,
-    io::Read,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     time::SystemTime,
@@ -84,26 +83,7 @@ fn query(db: &Path, sql: &str) -> Result<Vec<Value>> {
     ensure!(db.is_file(), "OpenCode database no longer exists");
     let before = fingerprint(db)?;
     let db = fs::canonicalize(db)?;
-    let mut header = [0; 20];
-    fs::File::open(&db)?.read_exact(&mut header)?;
-    // Apple's sqlite3 cannot initialize a missing WAL in readonly mode. A closed,
-    // checkpointed WAL database can be read as an immutable snapshot. Never use
-    // immutable with a WAL present, and reject a writer appearing during the read.
-    let path = if before.wal.is_none() && header[18..20] == [2, 2] {
-        let mut uri = String::from("file:");
-        for &b in db.as_os_str().as_bytes() {
-            if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) {
-                uri.push(b as char);
-            } else {
-                use std::fmt::Write;
-                write!(&mut uri, "%{b:02X}")?;
-            }
-        }
-        uri.push_str("?immutable=1");
-        uri.into()
-    } else {
-        db.as_os_str().to_owned()
-    };
+    let path = crate::sqlite::readable(&db, before.wal.is_some())?;
     let sql = format!("{}{sql}", compatibility(&path)?);
     let rows = crate::sqlite::query(&path, &sql).context("reading the OpenCode database")?;
     ensure!(
