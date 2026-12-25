@@ -24,6 +24,7 @@ pub mod pi;
 pub mod places;
 pub(crate) mod process_info;
 pub mod relations;
+pub mod remote;
 pub mod runner;
 pub mod search;
 pub mod show;

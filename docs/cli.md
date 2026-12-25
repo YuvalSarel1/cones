@@ -26,7 +26,7 @@ Install and authenticate each CLI separately. cones searches `~/.local/bin`, `~/
 | `cones` | Open the dashboard; requires a terminal. |
 | `cones run JOB [--trigger manual\|schedule]` | Run a configured job. Trigger defaults to `manual`; launchd and systemd pass `schedule`. |
 | `cones run --prompt "..." [JOB]` | Run a [one-off task](#one-off-tasks). |
-| `cones launch --dir PATH [PROMPT] [--harness NAME] [--model ID] [--effort E] [--provider P] [--name NAME] [--parent ID|self] [--print-command] [--no-prompt-record] [--wait [--timeout S]]` | [Start a session](#starting-a-session) the way the dashboard's composer does. The session runs detached, needs no terminal, and its identifier is printed. |
+| `cones launch --dir PATH [PROMPT] [--harness NAME] [--model ID] [--effort E] [--provider P] [--name NAME] [--parent ID|self] [--print-command] [--no-prompt-record] [--wait [--timeout S]] [--host NAME]` | [Start a session](#starting-a-session) the way the dashboard's composer does. The session runs detached, needs no terminal, and its identifier is printed. |
 | `cones resume ID`, `cones fork ID` | [Reopen or fork a conversation](#resuming-and-forking) from history, detached, and print its id. |
 | `cones catchup [--dry-run]` | Recover [missed schedules](config.md#sleep-login-and-reboot). `--dry-run` prints `name missed <local time>` for each candidate and starts nothing. |
 | `cones ls [--dir PATH] [--job NAME] [--runs] [--status S] [--json]` | [Read runs and live sessions](#reading-runs-and-sessions). |
@@ -65,6 +65,34 @@ cones ls --dir ~/src/app --json
 ```
 
 The [coordinator](#coordinator) reads its folder this way instead of walking the harness registries itself.
+
+### Remote hosts
+
+With [`hosts`](config.md#hosts) in the settings file, `cones ls` lists each host's rows after this
+machine's, from the host's own `cones ls`. A remote row's id is `HOST:ID` and its folder
+`HOST:PATH`, `~` being the host's home. In `--json` such a row has `host`, its `id` is the marked
+one, and `session.session_id` stays the host's own. A local row has no `host` and is otherwise
+unchanged. `--runs` and `--status` apply to the hosts too. `--dir` and `--job` name a folder or a
+job of this machine, so they leave the hosts out and never run ssh.
+
+A host that gives no list is named on stderr with the reason, such as
+`cones: home: unreachable: ...; its sessions are not listed`. The other rows still print and the
+exit status stays 0. An offline host delays the command by its connect timeout.
+
+```sh
+cones launch --host home --dir ~/src/app "fix the flaky test"
+```
+
+`launch --host NAME` runs the host's own `cones launch` and prints the new session's `HOST:ID`.
+`--dir` is resolved on the host: `~` and a relative path are its home. An unquoted `~` is expanded
+by your shell first, to this machine's home, so quote it (`'~/src/app'`) where the two differ.
+`--harness`, `--model`, `--effort`, `--provider`, `--name` and `--no-prompt-record` are passed on;
+the rest follows the host's settings. `--parent`, `--wait` and `--print-command` are refused with
+`--host`. An error says that nothing was started, or, when the connection was lost after the
+request arrived, that the session may have started.
+
+Every other command that takes a session id refuses a `HOST:ID` and does nothing. Run it on the
+host.
 
 ### Searching conversations
 

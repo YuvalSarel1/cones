@@ -260,7 +260,7 @@ fn control_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "cones_ls",
-            "description": "Live sessions and supervised runs, as `cones ls --json` prints them. Starts nothing.",
+            "description": "Live sessions and supervised runs, as `cones ls --json` prints them. A row with `host` is on another machine and no other tool takes its id. Starts nothing.",
             "inputSchema": {"type": "object", "properties": {
                 "dir": {"type": "string", "description": "Only rows working in this folder or under it."}
             }, "additionalProperties": false},

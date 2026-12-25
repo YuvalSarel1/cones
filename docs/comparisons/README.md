@@ -24,7 +24,8 @@ cones is useful and supported:
 - [OpenCode](opencode.md): one harness across model providers.
 - [pi](pi.md): a harness you customize with extensions.
 
-Not in cones yet: worktree creation, code review, Linux and remote machines.
+Not in cones yet: worktree creation, code review and Linux. Of remote machines, cones lists
+and starts sessions on [other Macs over ssh](../config.md#hosts); it cannot open or control them.
 The comparisons above name who has each.
 
 ## Review basis

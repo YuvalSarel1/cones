@@ -136,6 +136,10 @@ enum Action {
         /// whatever happens to be there.
         #[arg(long)]
         dir: PathBuf,
+        /// Start it on this configured remote host, where `--dir` is resolved: `~` and a
+        /// relative path are the remote's home. Unset options follow the remote's settings.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["parent", "print_command", "wait"])]
+        host: Option<String>,
         /// Harness name; defaults to `defaults.harness`, else the first one configuration enables.
         #[arg(long)]
         harness: Option<String>,
@@ -193,6 +197,7 @@ enum Action {
         #[arg(long,value_parser=["started","ok","failed","timeout","skipped","crashed","input","active","shell","idle","blocked","done","stopped","exited"])]
         status: Option<String>,
         /// Only rows in this folder or under it, so a project's worktrees stay with the project.
+        /// It names a folder on this machine, so remote hosts are left out, as with `--job`.
         #[arg(long)]
         dir: Option<PathBuf>,
         #[arg(long)]
@@ -684,6 +689,12 @@ fn execute(cli: Cli) -> Result<i32> {
     // A policy the user wrote is never replaced by the built-in one: a jobs.yaml that is there
     // and does not load refuses every command. Only a missing file means the defaults.
     config::policy(&jobs_path)?;
+    let hosts = config::hosts(&jobs_path);
+    for (verb, ids) in session_ids(&command) {
+        for id in ids {
+            cones::remote::refuse(&hosts, id, verb)?;
+        }
+    }
     match command {
         Action::TerminalHost => unreachable!(),
         Action::Folder { task } => {
@@ -826,6 +837,7 @@ fn execute(cli: Cli) -> Result<i32> {
         Action::Launch {
             prompt,
             dir,
+            host,
             harness: named,
             model,
             effort,
@@ -841,6 +853,23 @@ fn execute(cli: Cli) -> Result<i32> {
                 !(wait && print_command),
                 "--print-command starts nothing to wait for"
             );
+            if let Some(host) = host {
+                let host = cones::remote::find(&hosts, &host)?;
+                let launch = cones::remote::Launch {
+                    dir,
+                    prompt,
+                    harness: named,
+                    model,
+                    effort,
+                    provider,
+                    name,
+                    no_prompt_record,
+                };
+                let (id, report) = cones::remote::launch(&state, host, &launch)?;
+                eprint!("{report}");
+                println!("{id}");
+                return Ok(0);
+            }
             let dir = cones::expand_path(&dir, &cwd)?
                 .canonicalize()
                 .context("launch directory")?;
@@ -1023,6 +1052,25 @@ fn execute(cli: Cli) -> Result<i32> {
             runs,
         } => {
             let history = runs || job.is_some();
+            // Asked first and collected last, so a host costs only what the local read did not.
+            let asked: Vec<_> = hosts
+                .iter()
+                .filter(|_| {
+                    dir.is_none()
+                        && job.is_none()
+                        && std::env::var_os(cones::remote::NO_HOSTS).is_none()
+                })
+                .map(|host| {
+                    let mut extra: Vec<std::ffi::OsString> = vec![];
+                    extra.extend(runs.then(|| "--runs".into()));
+                    extra.extend(status.as_ref().map(|s| format!("--status={s}").into()));
+                    let (state, host) = (state.clone(), host.clone());
+                    std::thread::spawn(move || {
+                        let roster = cones::remote::list(&state, &host, &extra);
+                        (host.name, roster)
+                    })
+                })
+                .collect();
             cones::cost::init(&state, false);
             let ledger = Ledger::new(&state)?;
             if let Err(e) = cones::runner::reap_orphans(&ledger) {
@@ -1140,6 +1188,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     let state = shown(&run);
                     if width.is_some() {
                         table.push(Listed {
+                            host: None,
                             folder: run
                                 .started
                                 .cwd
@@ -1190,6 +1239,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     );
                 } else if width.is_some() {
                     table.push(Listed {
+                        host: None,
                         folder: cones::fleet::tilde(&s.cwd),
                         state: s.state.to_string(),
                         title: s.title.clone().unwrap_or_else(|| "-".into()),
@@ -1211,8 +1261,44 @@ fn execute(cli: Cli) -> Result<i32> {
                     );
                 }
             }
+            let mut unanswered = Vec::new();
+            for host in asked {
+                let Ok((name, roster)) = host.join() else {
+                    continue;
+                };
+                match roster {
+                    Err(e) => unanswered.push(format!("{name}: {e}")),
+                    Ok(roster) if json => {
+                        for row in &roster.rows {
+                            println!("{}", row.value);
+                        }
+                    }
+                    Ok(roster) => {
+                        for row in &roster.rows {
+                            let (listed, started, last) = remote_row(&name, &roster, row);
+                            if width.is_some() {
+                                table.push(listed);
+                                continue;
+                            }
+                            println!(
+                                "{}\t{}\t{}\t{}\t{}\t{}\t{last}",
+                                listed.id,
+                                listed.folder,
+                                listed.state,
+                                local_time(started),
+                                listed.harness,
+                                listed.cost
+                            );
+                        }
+                    }
+                }
+            }
             if let Some(width) = width {
                 print!("{}", listed_table(table, width));
+            }
+            // Rows that are missing are named, after the rows that are not.
+            for host in unanswered {
+                eprintln!("cones: {host}; its sessions are not listed");
             }
             Ok(0)
         }
@@ -1241,6 +1327,7 @@ fn execute(cli: Cli) -> Result<i32> {
             let ids = targets(ids)?;
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
             Ok(each(&ids, |id| {
+                cones::remote::refuse(&hosts, id, "stop")?;
                 let id = full_id(rows.iter().map(|s| s.session_id.clone()), id)?;
                 // An agent that read a worker's report may not know its own later note started a
                 // new turn; stopping would cut that turn off. Only a reported working state refuses.
@@ -1399,6 +1486,7 @@ fn execute(cli: Cli) -> Result<i32> {
             // Jobs and folders rewrite one shared file each, so they go one at a time.
             let serial = std::sync::Mutex::new(());
             Ok(each(&list, |target| -> Result<String> {
+                cones::remote::refuse(&hosts, target, "rm")?;
                 let target = target.to_owned();
                 if jobs.iter().any(|j| j.name == target) {
                     let _held = serial.lock().unwrap_or_else(|e| e.into_inner());
@@ -1969,8 +2057,110 @@ fn table_width() -> Option<usize> {
     (Some(out) == place(std::io::stderr().as_fd())).then_some(75)
 }
 
+/// The session ids a command names, with the command's name, to refuse the ones on other
+/// machines before anything here is looked up. `stop` and `rm` take many, from stdin too, so
+/// they answer for each on its own.
+fn session_ids(command: &Action) -> Vec<(&'static str, Vec<&str>)> {
+    let comms = |task: &CommsTask| match task {
+        CommsTask::Send { .. } => "comms send",
+        CommsTask::Wait { .. } => "comms wait",
+        CommsTask::Mail { .. } => "comms mail",
+    };
+    fn comms_ids(task: &CommsTask) -> Vec<&str> {
+        match task {
+            CommsTask::Send { id, .. } => vec![id],
+            CommsTask::Wait { ids, .. } => ids.iter().map(String::as_str).collect(),
+            CommsTask::Mail { .. } => vec![],
+        }
+    }
+    match command {
+        Action::Launch { parent, .. } => vec![(
+            "launch --parent",
+            parent.iter().map(String::as_str).collect(),
+        )],
+        Action::Resume { id } => vec![("resume", vec![id])],
+        Action::Fork { id } => vec![("fork", vec![id])],
+        Action::Wait { ids, .. } => vec![("wait", ids.iter().map(String::as_str).collect())],
+        Action::Send { id, .. } => vec![("send", vec![id])],
+        Action::Rename { id, .. } => vec![("rename", vec![id])],
+        Action::Adopt { id, parent, .. } => vec![("adopt", vec![id, parent])],
+        Action::Place { id, .. } => vec![("place", id.iter().map(String::as_str).collect())],
+        Action::Btw { id, .. } => vec![("btw", vec![id])],
+        Action::Compact { id } => vec![("compact", vec![id])],
+        Action::Show { id, .. } => vec![("show", vec![id])],
+        Action::Logs { id, .. } | Action::Attach { id, .. } => vec![("show", vec![id])],
+        Action::Comms { task, .. }
+        | Action::Coordinator {
+            task: CoordinatorTask::Comms(task),
+            ..
+        } => vec![(comms(task), comms_ids(task))],
+        Action::Folder { task } => match task {
+            FolderTask::Send { to, .. } => vec![("folder send", to.split(',').collect())],
+            FolderTask::Wait { ids, .. } => {
+                vec![("folder wait", ids.iter().map(String::as_str).collect())]
+            }
+            FolderTask::Stop { ids } => {
+                vec![("folder stop", ids.iter().map(String::as_str).collect())]
+            }
+            FolderTask::Ask { id, .. } => vec![("folder ask", vec![id])],
+            FolderTask::Fork { id, .. } => vec![("folder fork", vec![id])],
+            _ => vec![],
+        },
+        _ => vec![],
+    }
+}
+
+/// A remote row as `ls` lists it, with its start and what its last column says.
+fn remote_row(
+    host: &str,
+    roster: &cones::remote::Roster,
+    row: &cones::remote::Row,
+) -> (Listed, Option<chrono::DateTime<chrono::Utc>>, String) {
+    let started = &row.value["started"];
+    let session = row.session.as_ref();
+    let text = |v: &serde_json::Value| v.as_str().map(|s| s.replace(char::is_control, " "));
+    let job = text(&row.value["run"]["job"])
+        .or_else(|| text(&started["job"]))
+        .or_else(|| session.is_none().then(|| "run".into()));
+    let dir = session
+        .map(|s| s.cwd.clone())
+        .or_else(|| started["cwd"].as_str().map(PathBuf::from));
+    let at = session
+        .and_then(|s| s.started)
+        .or_else(|| started["fired_at"].as_str().and_then(|t| t.parse().ok()));
+    let listed = Listed {
+        host: Some(host.to_owned()),
+        folder: dir.map_or_else(
+            || format!("{host}:-"),
+            |dir| roster.folder(host, &dir).replace(char::is_control, " "),
+        ),
+        state: row.status.replace(char::is_control, " "),
+        title: match (job, session.and_then(|s| s.title.clone())) {
+            (Some(job), _) => format!("◆ {job}"),
+            (None, title) => title.unwrap_or_else(|| "-".into()),
+        },
+        age: at.map_or_else(|| "-".into(), cones::fleet::age),
+        harness: session
+            .map(|s| s.harness.clone())
+            .or_else(|| text(&started["harness"]))
+            .unwrap_or_else(|| "-".into()),
+        cost: session.map_or_else(
+            || "-".into(),
+            |s| cones::cost::display(s.cost_usd, s.cost_info.as_ref()),
+        ),
+        id: row.id.clone(),
+    };
+    let last = match session {
+        Some(s) => cones::fleet::tokens(s),
+        None => text(&row.value["terminal"]["reason"]).unwrap_or_else(|| "-".into()),
+    };
+    (listed, at, last)
+}
+
 /// One row of the table `ls` draws for a reader.
 struct Listed {
+    /// A remote row's machine, listed after every local folder.
+    host: Option<String>,
     folder: String,
     state: String,
     title: String,
@@ -1992,9 +2182,10 @@ fn listed_table(rows: Vec<Listed>, width: usize) -> String {
         let title = r.title.replace(char::is_control, " ");
         [r.state, title, r.age, r.harness, r.cost, r.id]
     };
-    let mut folders: std::collections::BTreeMap<String, Vec<[String; 6]>> = Default::default();
+    let mut folders: std::collections::BTreeMap<(Option<String>, String), Vec<[String; 6]>> =
+        Default::default();
     for mut row in rows {
-        let folder = std::mem::take(&mut row.folder);
+        let folder = (row.host.take(), std::mem::take(&mut row.folder));
         folders.entry(folder).or_default().push(cells(row));
     }
     let head = ["state", "title", "age", "harness", "cost", "id"].map(str::to_owned);
@@ -2042,7 +2233,7 @@ fn listed_table(rows: Vec<Listed>, width: usize) -> String {
         out + "\n"
     };
     let mut out = line(&head);
-    for (folder, rows) in &folders {
+    for ((_, folder), rows) in &folders {
         out += &format!("{folder}\n");
         for row in rows {
             out += &line(row);

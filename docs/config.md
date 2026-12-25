@@ -26,6 +26,7 @@ jobs:
 | `columns`, `run_columns`, `job_columns`, `history_columns`, `whole_columns`, `highlight`, `worktrees`, `sort`, `original_titles`, `launched_under_parent`, `confirm_secs` | [List settings](#list-settings). |
 | `folders` | [Pinned folders](dashboard.md#add-a-folder). |
 | `homes` | [Extra native homes](#homes) to read, by harness. |
+| `hosts` | [Remote hosts](#hosts) whose sessions are listed beside this machine's. |
 | `pane` | [Viewer position and size](#pane). |
 | `start` | [Initial dashboard settings](#start). |
 | `activity` | [Activity chart settings](#activity). |
@@ -187,6 +188,37 @@ with no cap or expiry, so a dispatcher that keeps its run directories should rem
 or name a narrower pattern. pi and the harnesses with no home variable refuse a pattern.
 cones already reads the home of a live client started under your own `HOME`, and of a live
 Codex run under any `HOME`, so the list is for [sessions detection cannot see](harness.md#discovery).
+
+## Hosts
+
+```yaml
+hosts:
+  - name: home
+    ssh: home
+```
+
+`hosts` lists other machines that run cones. `name` marks their rows and leads their ids, as in
+`home:4f0c2b1e-…`: up to 40 ASCII letters, digits, `-`, `_` or `.`, each name once. `ssh` is the
+destination `ssh` is given, such as an alias from `~/.ssh/config`. Without `hosts`, cones never
+runs ssh. `cones config set hosts '[{name: home, ssh: home}]'` writes it; the dashboard's config
+editor does not show it.
+
+[`cones ls`](cli.md#remote-hosts) and the [dashboard](dashboard.md#remote-hosts) then list each
+host's sessions, and `cones launch --host NAME` starts one there. Showing, messaging, stopping,
+resuming, searching and opening a remote session are not supported, nor are remote jobs.
+
+cones asks the host's own `cones`, version 0.4.39 or later, over ssh. It is looked for on the
+PATH of a non-interactive ssh shell, then in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`
+and `/usr/local/bin`. Nothing is installed or left running there, and the host's own settings
+decide which harnesses, models and permissions a session starts with. A host's own `hosts` are
+not followed.
+
+ssh runs without a terminal and never asks: a host that wants a password, a key passphrase or a
+host key confirmed is reported unreachable. Run `ssh NAME` once by hand to accept its key, and
+keep a key with a passphrase in the ssh agent. Connecting is given 5 seconds, and a list 15
+seconds in all. The connection is shared between reads and closes after a minute unused; its
+socket is in `STATE_DIR/ssh`. A state directory with a long path, or a space in it, connects anew
+each time.
 
 ## Pane
 
@@ -359,6 +391,7 @@ State defaults to `~/.cones`; [`--state-dir`](cli.md) relocates it. Directories 
 | `relations.json`, `relations.lock` | Which agent came from which: confirmed forks and the last 500 sessions `cones launch --parent` started or `cones adopt` placed. Each end is named by harness, native home and the harness's own id, with its pid while the harness has not named it, and the lock serializes writers. A `forks.json` from an earlier cones is read until the first write. See [fork controls](dashboard.md#fork-a-conversation) and [starting a session](cli.md#starting-a-session). |
 | `tags.json` | Each session's one [place](dashboard.md#places), `pinned` included, by session id, stored as a list of one, and each group's order set by hand. A session with no entry takes the place of the conversation it continues, else sits in its folder. A session an earlier cones stored in several places keeps one on the first read, a tag or `pinned` over its folder and, of several tags, the last stored, and the file is written back. A file with one tag per session from an earlier cones converts on its first read, and a `pins.json` becomes `pinned` the first time this file is missing and is left in place. |
 | `open-folders.json` | Folders the session list keeps open after their last session leaves, including those opened with `+ add folder`. See [Add a folder](dashboard.md#add-a-folder). |
+| `ssh/` | Sockets of the connections shared with [remote hosts](#hosts). |
 | `launch-folders.json`, `launch-folders.lock` | Folders `cones launch` started sessions in, which the session list does not keep open. Starting a session in one from the dashboard takes it out. The lock serializes writers. |
 | `skill/cones/SKILL.md` | The [cones skill](cli.md#bundled-skills) as last installed, so an untouched copy can follow upgrades. |
 | `hidden` | Hidden run ids, one per line. Remove a line to restore the row without changing the ledger. |

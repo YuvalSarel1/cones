@@ -43,6 +43,7 @@ mod homes;
 mod launch;
 mod notes;
 mod opencode;
+mod remote;
 mod runner;
 mod show_screen;
 mod stop;

@@ -18,7 +18,7 @@ use crate::{
     ledger::{Ledger, Run},
     output,
     places::{Place, Places},
-    runner, search, terminal, terminal_host, transcript,
+    remote, runner, search, terminal, terminal_host, transcript,
     viewer::{self, Viewer},
 };
 use anyhow::{Context, Result};
@@ -243,6 +243,11 @@ pub enum Kind {
     HistoryStatus,
     /// Run id and status.
     Run(String, String),
+    /// A remote host's own line: its name, and whether it answers.
+    Host,
+    /// A session on another machine: a key no local row has, and its state while that is
+    /// current. A kind of its own, so nothing that acts on a local session can take one.
+    Remote(String, String),
     /// Inserted by `App::rebuild`, outside `Data::rows`.
     Menu,
     /// An open folder with no live sessions, in `~` form.
@@ -270,6 +275,8 @@ impl Kind {
             Self::History(_) => "history",
             Self::HistoryStatus => "history_status",
             Self::Run(..) => "run",
+            Self::Host => "host",
+            Self::Remote(..) => "remote",
             Self::Menu => "menu",
             Self::Folder(_) => "folder",
             Self::NewFolder => "new_folder",
@@ -282,7 +289,12 @@ impl Kind {
     fn selectable(&self) -> bool {
         !matches!(
             self,
-            Kind::Header | Kind::Columns | Kind::Blank | Kind::HistoryStatus | Kind::Detail
+            Kind::Header
+                | Kind::Columns
+                | Kind::Blank
+                | Kind::HistoryStatus
+                | Kind::Host
+                | Kind::Detail
         )
     }
 
@@ -290,7 +302,7 @@ impl Kind {
     pub fn key(&self) -> Option<&str> {
         match self {
             Kind::Job(name) => Some(name),
-            Kind::Session(id, _) | Kind::Run(id, _) => Some(id),
+            Kind::Session(id, _) | Kind::Run(id, _) | Kind::Remote(id, _) => Some(id),
             Kind::History(key) => Some(key),
             Kind::Menu => Some("menu"),
             Kind::Folder(dir) | Kind::Folded(dir) | Kind::Heading(dir) => Some(dir),
@@ -321,7 +333,7 @@ impl Row {
     }
     fn working(&self) -> bool {
         match &self.kind {
-            Kind::Session(_, s) => s == "active",
+            Kind::Session(_, s) | Kind::Remote(_, s) => s == "active",
             // A supervised run's icon carries its agent's state, so one that is waiting on
             // input or idle is still while its kind keeps `started` for the run's own keys.
             Kind::Run(_, s) => {
@@ -382,6 +394,8 @@ pub struct Data {
     next_runs: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
     run_reports: HashMap<String, history::Columns>,
     pub pane: config::Pane,
+    /// The remote hosts the settings file lists.
+    pub remotes: Vec<config::Host>,
     /// Applied at startup only.
     pub start: config::Start,
     pub spark: config::Activity,
@@ -608,6 +622,7 @@ impl Data {
             next_runs,
             run_reports,
             pane,
+            remotes: config::hosts(jobs_path),
             start,
             spark,
             confirm_secs,
@@ -1629,9 +1644,12 @@ pub fn list(jobs_path: &Path, state: &Path, claude: &Path) -> Result<String> {
             | Kind::Columns
             | Kind::Blank
             | Kind::HistoryStatus
+            | Kind::Host
             | Kind::Detail => ("hdr".to_owned(), "-".to_owned()),
             Kind::Job(n) => ("job".to_owned(), n.clone()),
-            Kind::Session(id, s) | Kind::Run(id, s) => (id.clone(), s.clone()),
+            Kind::Session(id, s) | Kind::Run(id, s) | Kind::Remote(id, s) => {
+                (id.clone(), s.clone())
+            }
             Kind::History(key) => (key.clone(), "-".into()),
             Kind::Menu => ("menu".to_owned(), "-".to_owned()),
             Kind::Folder(dir) => ("folder".to_owned(), dir.clone()),
@@ -2711,6 +2729,118 @@ fn unread(unread: bool, title: usize, mut row: Vec<(String, Style)>) -> Vec<(Str
         };
     }
     row
+}
+
+/// A remote row's key, which no local id, viewer or history key equals.
+fn remote_key(id: &str) -> String {
+    format!("remote:{id}")
+}
+
+/// Each host's line and its sessions under `HOST:FOLDER` headings, in one table. Rows a host
+/// gave a while ago are dim and still: they are what it said then.
+fn remote_rows(
+    remotes: &[remote::Watch],
+    data: &Data,
+    hide_reply: bool,
+    widths: &mut Widths,
+) -> Vec<Row> {
+    let set = visible_session_columns(&data.columns, false, hide_reply);
+    let has_state = set.iter().any(|c| c == "state");
+    let title = if has_state { 3 } else { 2 };
+    let mut names = vec!["", ""];
+    names.extend(has_state.then_some("state"));
+    names.push("title");
+    names.extend(
+        set.iter()
+            .filter(|c| *c != "state" && *c != "harness")
+            .map(|c| column_label(c)),
+    );
+    // Grouped first, so every host's rows share one set of column widths.
+    let mut groups = Vec::new();
+    let mut cells = Vec::new();
+    for w in remotes {
+        let mut folders: BTreeMap<String, Vec<(&remote::Row, &Session)>> = BTreeMap::new();
+        for (row, s) in w.sessions() {
+            let folder = w.roster.folder(&w.host.name, &s.cwd);
+            folders.entry(folder).or_default().push((row, s));
+        }
+        for rows in folders.values_mut() {
+            rows.sort_by_key(|(_, s)| s.started);
+            let last = rows.len() - 1;
+            cells.extend(rows.iter().enumerate().map(|(i, (_, s))| {
+                let lead = if i == last { "└─ " } else { "├─ " };
+                let row = session_cells(s, &set, false, Some("-"), None, false, None);
+                indent(lead, title, row)
+            }));
+        }
+        groups.push((w, folders));
+    }
+    let (head, cells) = columns(&names, cells, widths);
+    let width = |cells: &[(String, Style)]| -> usize {
+        cells
+            .iter()
+            .map(|(t, _)| Span::raw(t.as_str()).width())
+            .sum()
+    };
+    let end = width(&head.cells[..(title + 1).min(head.cells.len())])
+        - if title + 1 < head.cells.len() { 2 } else { 0 };
+    let mut head = Some(head);
+    let mut cells = cells.into_iter();
+    let mut out = Vec::new();
+    for (w, folders) in groups {
+        let stale = w.stale();
+        let trouble = match &w.failure {
+            Some(_) => Style::default().fg(Color::Yellow),
+            None => dim(),
+        };
+        out.push(Row {
+            kind: Kind::Blank,
+            cells: vec![],
+        });
+        out.push(Row {
+            kind: Kind::Host,
+            cells: vec![
+                (format!("  {}", w.host.name), bold()),
+                (format!(" · {}", w.report()), trouble),
+            ],
+        });
+        if let Some(f) = &w.failure {
+            out.push(Row {
+                kind: Kind::Host,
+                cells: vec![(format!("  {}", f.why), trouble)],
+            });
+        }
+        if !folders.is_empty() {
+            out.extend(head.take());
+        }
+        for (folder, rows) in folders {
+            let mut heading = Row {
+                kind: Kind::Header,
+                cells: vec![(folder.clone(), heading_style(&folder))],
+            };
+            if !stale {
+                let states: Vec<&str> = rows.iter().map(|(_, s)| s.state.as_str()).collect();
+                counted(&mut heading, end, &states);
+            }
+            out.push(heading);
+            for (row, s) in rows {
+                let mut cells = cells.next().unwrap_or_default();
+                if stale {
+                    for (_, style) in &mut cells {
+                        *style = dim();
+                    }
+                }
+                out.push(Row {
+                    kind: Kind::Remote(
+                        remote_key(&row.id),
+                        if stale { "" } else { s.state.as_str() }.to_owned(),
+                    ),
+                    cells,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// `spark` is scaled once for the fleet so rows share a bound.
@@ -10151,6 +10281,10 @@ struct App {
     started: Vec<(String, mpsc::Receiver<Launched>)>,
     /// Immediate rows until discovery reports the launched sessions.
     pending: Vec<Pending>,
+    /// The remote hosts, each read on a thread of its own.
+    remotes: Vec<remote::Watch>,
+    remote_widths: Widths,
+    remote_starts: Vec<RemoteStart>,
     /// Cross-harness forks keyed by their current row id, until the child reports its own id.
     seeded: Vec<Seeded>,
     /// Sessions a coordinator launch became, with its keystroke, until their claim lands.
@@ -10298,6 +10432,14 @@ const SPECULATIVE_VIEWERS: usize = 2;
 /// The launch report, the prompt to restore when it failed, and the foreground start to open
 /// instead when the harness refused to run in the background before the owner trusts the folder.
 type Launched = (String, Option<String>, Option<Command>);
+
+/// A start sent to a remote host, with the prompt to restore if it fails.
+struct RemoteStart {
+    host: String,
+    what: String,
+    prompt: String,
+    answer: mpsc::Receiver<Result<(String, String)>>,
+}
 
 /// Match a launch by Claude's returned id or the foreground viewer's child pid.
 struct Pending {
@@ -10623,6 +10765,9 @@ impl App {
             terminals: Vec::new(),
             started: Vec::new(),
             pending: Vec::new(),
+            remotes: Vec::new(),
+            remote_widths: Widths::new(),
+            remote_starts: Vec::new(),
             seeded: Vec::new(),
             claiming: HashMap::new(),
             opening: None,
@@ -12889,6 +13034,17 @@ impl App {
         if let Some(query) = self.suggested.clone() {
             self.insert_suggestions(&query);
         }
+        let remotes = remote_rows(
+            &self.remotes,
+            &self.data,
+            self.split_active() && self.data.columns_default,
+            &mut self.remote_widths,
+        );
+        if self.jobs_view {
+            self.other.extend(remotes);
+        } else {
+            self.rows.extend(remotes);
+        }
         let excluded = self.history_excluded();
         let history = self.history.table(&self.data, &excluded);
         if self.jobs_view {
@@ -12975,6 +13131,12 @@ impl App {
                                 .attention_for(id)
                                 .is_some_and(|o| self.attention.unread(&o));
                             (unread || (!unread_only && state == "blocked"))
+                                && rows[i].text().to_lowercase().contains(needle)
+                        }
+                        // What was read there is that machine's to know; a question is not.
+                        Kind::Remote(_, state) => {
+                            !unread_only
+                                && state == "blocked"
                                 && rows[i].text().to_lowercase().contains(needle)
                         }
                         Kind::Menu
@@ -13440,6 +13602,10 @@ impl App {
     /// The group the row at `i` of `rows` sits in, read off the headings above it.
     fn place_at(&self, i: usize) -> Option<Spot> {
         if self.by_state || self.jobs_view {
+            return None;
+        }
+        // A remote host's rows have no place in this machine's list.
+        if self.rows.iter().take(i + 1).any(|r| r.kind == Kind::Host) {
             return None;
         }
         let heading = |i: usize| match &self.rows[i] {
@@ -16102,6 +16268,7 @@ impl App {
                     move || history_command(&entry, &policy)
                 });
             }
+            Kind::Remote(..) => self.refuse_remote("open it"),
             Kind::Menu => self.open_menu(),
             Kind::NewFolder => self.add_folder(),
             Kind::Suggestion(_, dir) => {
@@ -16192,6 +16359,7 @@ impl App {
             || self.on_new_folder()
             || self.history_selected()
             || self.jobs_view
+            || self.remote_target().is_some()
         {
             return None;
         }
@@ -16234,6 +16402,10 @@ impl App {
         }
         if self.text.trim().chars().count() < self.data.start.min_prompt {
             self.status = warning("too short, describe the task");
+            return;
+        }
+        if let Some((host, dir)) = self.remote_target() {
+            self.start_remote(host, dir);
             return;
         }
         let dir = self.target_dir();
@@ -16337,6 +16509,145 @@ impl App {
         });
         self.started.push((id.clone(), rx));
         id
+    }
+
+    /// The machine and folder of the selected row, when it is a remote one.
+    fn remote_target(&self) -> Option<(config::Host, PathBuf)> {
+        let Some(Kind::Remote(key, _)) = self.selected().map(|r| &r.kind) else {
+            return None;
+        };
+        self.remotes.iter().find_map(|w| {
+            let (_, s) = w.sessions().find(|(r, _)| remote_key(&r.id) == *key)?;
+            Some((w.host.clone(), s.cwd.clone()))
+        })
+    }
+
+    /// What `action` would do to a selected remote row, when that is something it cannot.
+    /// Keys that move, filter, edit the draft or change the whole view are not refused.
+    fn remote_refusal(&self, action: KeyAction) -> Option<&'static str> {
+        let empty = self.composer_text().trim().is_empty();
+        Some(match action {
+            KeyAction::Enter if self.terminal_selected() => "open a terminal there",
+            KeyAction::Enter | KeyAction::Right | KeyAction::Tab if empty => "open it",
+            KeyAction::Stop => "stop or remove it",
+            KeyAction::Rename => "rename it",
+            KeyAction::Fork => "fork it",
+            KeyAction::Actions => "message it",
+            KeyAction::Coordinate => "start a coordinator there",
+            KeyAction::Settings => "change its launch settings",
+            KeyAction::Expand if empty => "show its details",
+            KeyAction::Pin | KeyAction::Place | KeyAction::Reorder => "place it",
+            KeyAction::Highlight => "highlight it",
+            KeyAction::PasteImage => "send an image there",
+            _ => return None,
+        })
+    }
+
+    fn refuse_remote(&mut self, what: &str) {
+        if let Some((host, _)) = self.remote_target() {
+            self.status = warning(format!(
+                "on {}: cones cannot {what} from here yet",
+                host.name
+            ));
+        }
+    }
+
+    /// The composer's launch, sent to the selected row's machine and folder.
+    fn start_remote(&mut self, host: config::Host, dir: PathBuf) {
+        if !self.images.is_empty() {
+            self.refuse_remote("send an image there");
+            return;
+        }
+        let harness = harness::launchable()[self.harness].to_string();
+        let what = format!("{harness} on {}", host.name);
+        let prompt = self.take_prompt();
+        let launch = remote::Launch {
+            dir,
+            prompt: Some(prompt.clone()),
+            harness: Some(harness),
+            ..Default::default()
+        };
+        self.status = format!("starting {what}");
+        let (tx, answer) = mpsc::channel();
+        let state = self.state.clone();
+        self.remote_starts.push(RemoteStart {
+            host: host.name.clone(),
+            what,
+            prompt,
+            answer,
+        });
+        std::thread::spawn(move || {
+            let _ = tx.send(remote::launch(&state, &host, &launch));
+        });
+        self.count_starting();
+        self.rebuild();
+    }
+
+    fn count_starting(&mut self) {
+        for w in &mut self.remotes {
+            let on = |s: &&RemoteStart| s.host == w.host.name;
+            w.starting = self.remote_starts.iter().filter(on).count();
+        }
+    }
+
+    /// Follow the settings file's hosts and take what their threads have finished. Never waits
+    /// on ssh; true when the list changed.
+    fn remote_tick(&mut self) -> bool {
+        let mut changed = false;
+        if !self.remotes.iter().map(|w| &w.host).eq(&self.data.remotes) {
+            let mut old = std::mem::take(&mut self.remotes);
+            for host in &self.data.remotes {
+                self.remotes
+                    .push(match old.iter().position(|w| w.host == *host) {
+                        Some(i) => old.swap_remove(i),
+                        None => remote::Watch::new(host.clone()),
+                    });
+            }
+            changed = true;
+        }
+        for start in std::mem::take(&mut self.remote_starts) {
+            let result = match start.answer.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.remote_starts.push(start);
+                    continue;
+                }
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("the launch stopped unexpectedly"))
+                }
+            };
+            changed = true;
+            self.event(
+                if result.is_err() { "error" } else { "debug" },
+                "remote.launch",
+                || {
+                    json!({
+                        "host": start.host, "id": result.as_ref().ok().map(|(id, _)| id),
+                        "error": result.as_ref().err().map(|e| format!("{e:#}")),
+                    })
+                },
+            );
+            match result {
+                Ok((id, _)) => self.status = format!("started {} · {id}", start.what),
+                Err(e) => {
+                    self.status = warning(format!("{} failed: {e:#}", start.what));
+                    if self.text.is_empty() {
+                        self.fill(start.prompt);
+                    }
+                }
+            }
+            if let Some(w) = self.remotes.iter_mut().find(|w| w.host.name == start.host) {
+                w.hurry();
+            }
+        }
+        self.count_starting();
+        for w in &mut self.remotes {
+            changed |= w.tick(&self.state);
+        }
+        if changed {
+            self.rebuild_with_reason("remote");
+        }
+        changed
     }
 
     fn fork_source(&self) -> Option<history::Entry> {
@@ -17014,6 +17325,10 @@ impl App {
 
     /// The path being typed in the composer, as byte bounds, when tab should complete it.
     fn composer_path(&self) -> Option<(usize, usize)> {
+        // This machine's folders say nothing about another's.
+        if self.remote_target().is_some() {
+            return None;
+        }
         let (text, at) = if self.terminal_selected() {
             (&self.terminal_input.text, self.terminal_input.at)
         } else {
@@ -17052,7 +17367,11 @@ impl App {
         if self.terminal_selected() {
             "terminal".into()
         } else {
-            harness::launchable()[self.harness].to_string()
+            let harness = harness::launchable()[self.harness];
+            match self.remote_target() {
+                Some((host, _)) => format!("{harness} on {}", host.name),
+                None => harness.to_string(),
+            }
         }
     }
 
@@ -17588,11 +17907,16 @@ impl App {
             self.selected().map(|r| &r.kind),
             Some(Kind::Session(_, state)) if state == "blocked"
         );
+        let remote = self.remote_target();
+        let on;
         let placeholder = if self.menu_is("jobs") || self.on_new_job() {
             "Type to create a new job…"
         } else if waiting {
             // Typed text starts a new agent; the answer belongs in the session's own input.
             "Enter to answer it, or type to start a new agent…"
+        } else if let Some((host, _)) = &remote {
+            on = format!("Type to start a new agent on {}…", host.name);
+            &on
         } else {
             "Type to start a new agent…"
         };
@@ -17902,6 +18226,10 @@ impl App {
                 }
                 keys.push(("shift+tab", "harness"));
                 compact(keys)
+            }
+            Mode::Normal if self.remote_target().is_some() => {
+                let (host, _) = self.remote_target().unwrap();
+                Line::styled(format!("runs on {} · listed here only", host.name), dim())
             }
             Mode::Normal => {
                 let mut keys = vec![];
@@ -18657,6 +18985,18 @@ impl App {
                 {
                     return Ok(false);
                 }
+                // Every key that acts on the selected row acts on a local one.
+                // A key that edits the draft does that first, as it does over any row.
+                if self.remote_target().is_some()
+                    && let Some(what) = self.remote_refusal(action)
+                    && {
+                        let (text, caret) = self.composer_input_mut();
+                        text.is_empty() || edit(&mut text.clone(), *caret, code, mods).is_none()
+                    }
+                {
+                    self.refuse_remote(what);
+                    return Ok(false);
+                }
                 // Right on a row with nothing typed goes to the agent: into the pane when it is
                 // open, over the whole frame when it is closed.
                 if !self.on_button()
@@ -18956,6 +19296,9 @@ impl App {
                             self.rebuild();
                         }
                         self.invalidate();
+                        for remote in &mut self.remotes {
+                            remote.hurry();
+                        }
                         self.status = if self.history.indexing {
                             "refresh requested · indexing conversations".into()
                         } else {
@@ -19841,7 +20184,10 @@ impl App {
                         }
                         label
                             if c == title
-                                && matches!(row.kind, Kind::Session(..) | Kind::Run(..))
+                                && matches!(
+                                    row.kind,
+                                    Kind::Session(..) | Kind::Run(..) | Kind::Remote(..)
+                                )
                                 && label != text =>
                         {
                             drawn.push(Span::styled(
@@ -19931,6 +20277,7 @@ impl App {
                         | Kind::History(_)
                         | Kind::Job(_)
                         | Kind::Run(..)
+                        | Kind::Remote(..)
                         | Kind::Columns
                 );
                 spans.extend(if self.data.whole_columns && tabular {
@@ -20094,7 +20441,7 @@ pub fn run(
                 }
                 app.poll();
                 app.history_tick();
-                let dirty = app.pump();
+                let dirty = app.pump() | app.remote_tick();
                 app.prespawn_tick();
                 app.transcript_tick();
                 app.review_focused();

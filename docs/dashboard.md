@@ -238,6 +238,24 @@ available native session, follows a running run's output if unjoinable, or reviv
 run. A running run's state comes from its agent, so one waiting on input reads `input`. A
 resumed run retains its row and original ledger outcome while displaying live values.
 
+### Remote hosts
+
+Each of the [`hosts`](config.md#hosts) in the settings file has a section below `+ add folder`: a
+line with its name, then its sessions under `HOST:FOLDER` headings, in the list's own columns.
+Activity and process columns show `-`, and the header's counts, `ctrl+s` grouping and
+unread marks cover this machine alone. Runs that started no session are left to `cones ls`.
+
+A host is read in the background, five seconds after its last answer, so a slow or sleeping one
+never holds up the list. `ctrl+r` reads it at once. When a read fails, its line says
+`unreachable` or `cannot list it`, with the reason below, and reads grow up to a minute apart.
+Its last rows stay, dimmed, and the line says how long ago it answered.
+
+An instruction typed on a remote row starts a session on that host, in that row's folder, with
+the composer's harness and otherwise the host's own settings; it carries no images. A failed
+start restores the instruction. For a folder with no session yet, use
+[`cones launch --host`](cli.md#remote-hosts). Every key that would open, stop, rename, fork,
+message, place or otherwise act on the row says that cones cannot do it from here yet.
+
 ### Places
 
 A session is listed once, in exactly one place:

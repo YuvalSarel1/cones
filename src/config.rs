@@ -394,6 +394,9 @@ pub struct JobsFile {
     /// Native homes read beside each harness's own, by harness name.
     #[serde(default)]
     pub homes: Option<std::collections::BTreeMap<HarnessKind, Vec<String>>>,
+    /// Other machines whose own cones is asked over ssh for its sessions.
+    #[serde(default)]
+    pub hosts: Option<Vec<Host>>,
     /// Colour of a session row marked in the dashboard with ctrl+p.
     #[serde(default)]
     pub highlight: Option<String>,
@@ -409,6 +412,16 @@ pub struct JobsFile {
     /// List a session started with `cones launch` beneath the session that launched it.
     #[serde(default)]
     pub launched_under_parent: Option<bool>,
+}
+
+/// A machine cones reads and starts sessions on through its own cones; see `remote`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Host {
+    /// What its rows are marked with, and the part of their ids before the colon.
+    pub name: String,
+    /// What `ssh` is told to connect to: an alias from `~/.ssh/config`, or `user@host`.
+    pub ssh: String,
 }
 
 /// `nested` lists a linked worktree's sessions in its repository's folder, under a heading of
@@ -928,6 +941,15 @@ fn parse(path: &Path) -> Result<JobsFile> {
             home_path(*kind, home)?;
         }
     }
+    let mut named = BTreeSet::new();
+    for host in doc.hosts.iter().flatten() {
+        crate::remote::check(host)?;
+        ensure!(
+            named.insert(&host.name),
+            "hosts: {} is listed twice",
+            host.name
+        );
+    }
     Ok(doc)
 }
 
@@ -1077,6 +1099,11 @@ pub fn homes(path: &Path) -> std::collections::BTreeMap<HarnessKind, Vec<PathBuf
             (kind, homes.collect())
         })
         .collect()
+}
+
+/// The remote hosts in the file; none when it is missing or invalid.
+pub fn hosts(path: &Path) -> Vec<Host> {
+    parse(path).ok().and_then(|d| d.hosts).unwrap_or_default()
 }
 
 /// One added home: the directory the harness's own home variable would name.
