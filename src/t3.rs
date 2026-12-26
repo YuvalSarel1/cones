@@ -211,7 +211,7 @@ pub fn refuse(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn locate(id: &str) -> Option<show::Located> {
+pub fn locate(id: &str) -> Option<show::Located> {
     let Thread { row, database, .. } = lookup(id)?;
     Some(show::Located {
         source: transcript::Source::T3 {

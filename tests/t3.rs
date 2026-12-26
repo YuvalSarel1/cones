@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-fn fixture(home: &Path, project: &Path) -> Connection {
+pub(crate) fn fixture(home: &Path, project: &Path) -> Connection {
     let dir = home.join(".t3/userdata");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -179,7 +179,7 @@ fn one_owner_per_thread_and_native_alias() {
     assert!(worker.wait().unwrap().success());
 }
 
-fn streaming(db: &Connection) {
+pub(crate) fn streaming(db: &Connection) {
     db.execute_batch(r#"
     CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,run_id TEXT,ordinal INTEGER,type TEXT,status TEXT,payload_json TEXT);
     CREATE INDEX item_order ON orchestration_v2_projection_turn_items(thread_id,ordinal);

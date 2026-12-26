@@ -1697,7 +1697,16 @@ fn execute(cli: Cli) -> Result<i32> {
                 }
                 bail!("ssh could not run here: {}", command.exec());
             }
-            cones::t3::refuse(&id)?;
+            // T3 keeps the client, so there is nothing to join: watch its conversation. A
+            // dashboard on another machine opens the row through this command.
+            if let Some(thread) = cones::t3::locate(&id) {
+                if print_command {
+                    println!("cones show {} --follow", thread.key.session_id);
+                } else {
+                    cones::show::follow(&thread, 40)?;
+                }
+                return Ok(0);
+            }
             let ledger = Ledger::new(&state)?;
             // A live session is joined the way the dashboard's Enter joins it; what has ended
             // is resumed below.

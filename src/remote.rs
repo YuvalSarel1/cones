@@ -127,13 +127,14 @@ pub fn split<'a, 'b>(hosts: &'a [Host], id: &'b str) -> Option<(&'a Host, &'b st
     Some((hosts.iter().find(|h| h.name == name)?, native))
 }
 
-/// A session or run id as any harness writes one, which no shell or flag parser reads as more.
+/// A session or run id as any harness or T3 Code writes one, which no shell or flag parser
+/// reads as more. T3 thread ids can hold colons, as in `mcp:launch:ID`.
 fn native(id: &str) -> Result<&str> {
     ensure!(
         id.starts_with(|c: char| c.is_ascii_alphanumeric())
             && id
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)),
         "{id:?} is not a session id"
     );
     Ok(id)

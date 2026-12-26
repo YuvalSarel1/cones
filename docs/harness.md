@@ -55,7 +55,8 @@ then matches `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` to the current provid
 A T3 coordinator holds its claim while its thread is listed in the folder.
 
 The row replaces matching native clients, including previous providers after a
-handoff. Press Enter to watch, run `cones show ID --follow`, or use
+handoff. Press Enter to watch, also for a thread on a
+[remote host](config.md#hosts), run `cones show ID --follow`, or use
 `tail -f ~/agents/N/log`. The dashboard refreshes about once a second.
 Messages, commands and tool calls appear in T3 turn order. A call shows T3's
 status, which can be `pending` during execution on Grok. The preview updates

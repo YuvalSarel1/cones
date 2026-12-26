@@ -953,3 +953,48 @@ fn enter_on_a_phone_session_there_takes_it_over_and_opens_it() {
     pair.here.wait_text("heard hello from here");
     assert!(pair.native_log().contains("--remote-control"));
 }
+
+/// T3 thread ids hold colons, which no harness id does, and there is no client to join: Enter
+/// here watches the conversation there.
+#[test]
+fn a_t3_thread_there_is_read_messaged_and_watched_from_here() {
+    let mut pair = Pair::with("remote_t3", &["claude", "codex", "grok"]);
+    let db = crate::t3::fixture(&pair.here.path("desk"), &pair.here.path("desk/work"));
+    crate::t3::streaming(&db);
+    for table in [
+        "threads",
+        "provider_threads",
+        "runs",
+        "runtime_requests",
+        "messages",
+        "turn_items",
+    ] {
+        db.execute_batch(&format!(
+            "UPDATE orchestration_v2_projection_{table} SET thread_id='mcp:launch:'||thread_id"
+        ))
+        .unwrap();
+    }
+    let id = "desk:mcp:launch:thread-c";
+    let shown = ok(&pair.cli(&["show", id]));
+    assert!(shown.contains("first prompt"), "{shown}");
+    let said = ok(&pair.cli(&["send", id, "note from here"]));
+    assert!(said.contains(id), "{said}");
+    let sent = fs::read_to_string(pair.here.path("desk/mcp:launch:thread-c.sent")).unwrap();
+    assert!(sent.contains("note from here"), "{sent}");
+    let refused = err(&pair.cli(&["stop", id]));
+    assert!(refused.contains("T3 Code owns this thread"), "{refused}");
+
+    pair.start("20000");
+    pair.here.wait_text("[T3] Trial c");
+    pair.here.select_down("Trial c");
+    pair.here.press("enter", b"\r");
+    pair.here.wait_text("echo visible");
+    db.execute_batch(
+        r#"INSERT INTO orchestration_v2_projection_turn_items VALUES
+        ('mcp:launch:thread-c','c',5,'assistant_message','completed','{"text":"reply from desk"}')"#,
+    )
+    .unwrap();
+    pair.here.wait_text("reply from desk");
+    pair.here.capture("watched");
+    pair.here.quit();
+}
