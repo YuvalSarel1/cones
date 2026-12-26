@@ -31,12 +31,14 @@ pub fn answer(
     initial: Option<&Session>,
     deadline: Option<Instant>,
 ) -> Result<Outcome> {
-    if initial.is_some_and(Session::is_t3) {
-        return Ok(Outcome::Failed(format!(
-            "T3 Code does not expose folder note receipts. Use cones wait {session} and cones show {session}."
-        )));
-    }
     let mut record = notes::pending(env.state, session, from)?;
+    let t3 = initial.is_some_and(Session::is_t3);
+    let mut run = record.as_ref().and_then(|r| r.t3_run.clone());
+    if t3 && record.is_some() && run.is_none() {
+        return Ok(Outcome::Failed(
+            "No T3 run receipt for this note. Check the thread in T3 Code.".into(),
+        ));
+    }
     // A test learns here that this waiter has chosen its note, instead of guessing how long
     // a loaded machine takes to get this far.
     if cfg!(debug_assertions)
@@ -54,6 +56,15 @@ pub fn answer(
     let poll = super::poll(POLL);
     let mut look = Instant::now() + crate::coordinator::beat();
     let mut check_recipient = true;
+    let timed_out = || {
+        // Inspect the initial snapshot even with no budget left, so answers
+        // already there are printed alongside a target that times out.
+        std::thread::sleep(match deadline {
+            Some(d) => poll.min(d.saturating_duration_since(Instant::now())),
+            None => poll,
+        });
+        deadline.is_some_and(|d| Instant::now() >= d)
+    };
     loop {
         if Instant::now() >= look {
             look = Instant::now() + crate::coordinator::beat();
@@ -63,6 +74,22 @@ pub fn answer(
                 Err(_) => {}
             }
             check_recipient = true;
+        }
+        if t3 {
+            if let Some(outcome) = crate::t3::run_answer(session, &mut run)? {
+                return Ok(outcome);
+            }
+            match &row {
+                None => return Ok(Outcome::Gone),
+                Some(r) if r.state == State::Blocked => {
+                    return Ok(Outcome::NeedsYou("waiting for input in T3 Code".into()));
+                }
+                _ => {}
+            }
+            if timed_out() {
+                return Ok(Outcome::RanOut);
+            }
+            continue;
         }
         if let Some(r) = &mut record
             && walk.as_ref().is_none_or(|w| !w.queue.is_empty())
@@ -132,13 +159,7 @@ pub fn answer(
                     .unwrap_or_else(|| "it waits for its user".into()),
             ));
         }
-        // Inspect the initial snapshot even with no budget left, so answers
-        // already there are printed alongside a target that times out.
-        std::thread::sleep(match deadline {
-            Some(d) => poll.min(d.saturating_duration_since(Instant::now())),
-            None => poll,
-        });
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if timed_out() {
             return Ok(Outcome::RanOut);
         }
     }

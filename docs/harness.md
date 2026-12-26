@@ -54,12 +54,27 @@ For `--parent self` and coordinator commands, cones checks the process chain fir
 then matches `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` to the current provider.
 A T3 coordinator holds its claim while its thread is listed in the folder.
 
-The row replaces matching native clients, including
-previous providers after a handoff. `show` and the dashboard preview read T3 message
-text. Enter watches the conversation. `send` and the dashboard's send action pipe the
-note to `t3 thread send`, so T3 handles busy turns and pending questions. `cones wait`
-waits for the thread state. The agents folder points to these commands in `log` and
-`result` because it cannot match a folder note to an individual T3 turn.
+The row replaces matching native clients, including previous providers after a
+handoff. Press Enter to watch, run `cones show ID --follow`, or use
+`tail -f ~/agents/N/log`. The dashboard refreshes about once a second.
+Messages, commands and tool calls appear in T3 turn order. A call shows T3's
+status, which can be `pending` during execution on Grok. The preview updates
+in place. Text logs append status changes and new reply text. The folder log
+starts with up to 256 items and rolls over at 1 MiB. Use `cones show ID --all`
+for the whole conversation. Threads with only a message history show text alone.
+
+Updates arrive when T3 writes them to SQLite. Codex and Grok can publish parts
+of a reply. Claude may publish only the finished text. Short changes between
+polls can appear already complete. Cones uses no authenticated WebSocket.
+The preview reads 40 items at a time and reuses its cache while the database
+and its write-ahead log are unchanged.
+
+`send` and the dashboard pipe notes to `t3 thread send`. T3 handles busy turns
+and pending questions. `cones wait` waits for thread state. The folder's
+`result` shows `working` during a turn and the last completed answer otherwise.
+`~/agents/wait N` follows the run ID returned for your last folder note, even
+when queued. With no note it follows the latest run when the wait starts.
+If a note lacks a run receipt or the run has no clear answer, check T3 Code.
 
 Use Stop in T3 Code to interrupt a turn. The CLI has no interrupt command and the
 MCP endpoint requires authentication. Even `stop --force` refuses to kill the provider.

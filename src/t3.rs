@@ -227,20 +227,123 @@ pub(crate) fn locate(id: &str) -> Option<show::Located> {
     })
 }
 
-pub(crate) fn messages(path: &Path, id: &str) -> Result<Vec<serde_json::Value>> {
-    let db = open(path)?;
-    let mut stmt = db.prepare(
-        "SELECT payload_json FROM orchestration_v2_projection_messages
-         WHERE thread_id=? ORDER BY created_at,rowid",
-    )?;
-    let mut out = vec![];
-    for json in stmt.query_map([id], |r| r.get::<_, String>(0))? {
-        out.push(serde_json::from_str(&json?)?);
-    }
-    Ok(out)
+pub(crate) struct Item {
+    pub ordinal: i64,
+    pub kind: String,
+    pub status: String,
+    pub payload: serde_json::Value,
 }
 
-pub(crate) fn send(id: &str, text: &str) -> Result<String, Delivery> {
+#[derive(Default)]
+pub(crate) struct Page {
+    pub items: Vec<Item>,
+    pub bytes: u64,
+    pub earlier: bool,
+}
+
+// Ordinals span turns. The (thread_id, ordinal) index lets a watch revisit
+// unfinished items and everything newer without scanning the conversation.
+const VISIBLE: &str = "type IN ('user_message','assistant_message','command_execution',
+    'dynamic_tool','file_search','web_search','subagent','file_change','mcp_tool_call')";
+
+pub(crate) fn page(
+    path: &Path,
+    id: &str,
+    from: i64,
+    before: i64,
+    limit: Option<usize>,
+) -> Result<Page> {
+    let db = open(path)?;
+    let tx = db.unchecked_transaction()?;
+    let mut page = Page::default();
+    let has_table = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_projection_turn_items')",
+        [], |r| r.get::<_,bool>(0),
+    )?;
+    let items = has_table
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let sql = if items {
+        format!("SELECT ordinal,type,status,payload_json FROM orchestration_v2_projection_turn_items
+        WHERE thread_id=?1 AND ordinal>=?2 AND ordinal<?3 AND {VISIBLE} ORDER BY ordinal DESC LIMIT ?4")
+    } else {
+        // Imported conversations can have only the message projection.
+        "SELECT rowid,'message','completed',payload_json FROM orchestration_v2_projection_messages
+        WHERE thread_id=?1 AND rowid>=?2 AND rowid<?3 ORDER BY created_at DESC,rowid DESC LIMIT ?4"
+            .into()
+    };
+    let mut stmt = tx.prepare(&sql)?;
+    let n = limit
+        .and_then(|n| i64::try_from(n).ok())
+        .map_or(-1, |n| n.saturating_add(1));
+    let mut rows = stmt.query(rusqlite::params![id, from, before, n])?;
+    while let Some(r) = rows.next()? {
+        if limit == Some(page.items.len()) {
+            page.earlier = true;
+            break;
+        }
+        let bytes = r.get_ref(3)?.as_bytes()?;
+        page.bytes += bytes.len() as u64;
+        page.items.push(Item {
+            ordinal: r.get(0)?,
+            kind: r.get(1)?,
+            status: r.get(2)?,
+            payload: serde_json::from_slice(bytes)?,
+        });
+    }
+    page.items.reverse();
+    Ok(page)
+}
+
+pub(crate) fn run_answer(
+    id: &str,
+    run: &mut Option<String>,
+) -> Result<Option<crate::folder::Outcome>> {
+    use crate::folder::Outcome;
+    use rusqlite::OptionalExtension;
+    let db = open(
+        &base()
+            .context("missing T3 Code home")?
+            .join("userdata/statev2.sqlite"),
+    )?;
+    let tx = db.unchecked_transaction()?;
+    let Some((key, status)) = tx
+        .query_row(
+            "SELECT run_id,status FROM orchestration_v2_projection_runs
+        WHERE thread_id=?1 AND (?2 IS NULL OR run_id=?2) ORDER BY ordinal DESC LIMIT 1",
+            rusqlite::params![id, run.as_deref()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(Some(Outcome::Unclear));
+    };
+    *run = Some(key.clone());
+    Ok(Some(match status.as_str() {
+        "completed" => {
+            let answer = tx.query_row(
+                "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items
+                WHERE thread_id=? AND run_id=? AND type='assistant_message' AND status='completed'
+                AND coalesce(json_extract(payload_json,'$.phase'),'')!='commentary'
+                ORDER BY ordinal DESC LIMIT 1",
+                [id,&key], |r|r.get::<_,String>(0),
+            ).optional()?;
+            answer
+                .filter(|s| !s.is_empty())
+                .map_or(Outcome::Unclear, |s| Outcome::Answer(transcript::plain(&s)))
+        }
+        "waiting" => Outcome::NeedsYou("waiting for input in T3 Code".into()),
+        "failed" => Outcome::Failed("T3 Code turn failed".into()),
+        "cancelled" | "interrupted" => Outcome::Interrupted,
+        "preparing" | "starting" | "running" | "queued" | "interrupting" => return Ok(None),
+        _ => Outcome::Unclear,
+    }))
+}
+
+pub(crate) fn send(id: &str, text: &str) -> Result<Option<String>, Delivery> {
     use Delivery::{NotSent, Unclear};
     lookup(id)
         .filter(|t| t.listed && t.row.session_id == id)
@@ -252,25 +355,31 @@ pub(crate) fn send(id: &str, text: &str) -> Result<String, Delivery> {
     let mut child = Command::new(cli)
         .args(["thread", "send", "--base-dir"])
         .arg(base().context("missing T3 Code home").map_err(NotSent)?)
-        .args([id, "-"])
+        .args(["--json", id, "-"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .context("starting t3 thread send")
         .map_err(NotSent)?;
     let wrote = child.stdin.take().unwrap().write_all(text.as_bytes());
-    let status = child
-        .wait()
+    let output = child
+        .wait_with_output()
         .context("waiting for T3 Code")
         .map_err(Unclear)?;
     wrote
         .context("writing message to T3 Code")
         .map_err(Unclear)?;
+    let status = output.status;
     if !status.success() {
         return Err(Unclear(anyhow::anyhow!(
             "t3 thread send exited {status}. Check T3 Code before retrying"
         )));
     }
-    Ok(String::new())
+    // A successful send without a receipt is still a send. Never retry it.
+    let receipt = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap_or_default();
+    Ok(receipt["runId"]
+        .as_str()
+        .filter(|r| receipt["threadId"] == id && !r.is_empty())
+        .map(str::to_owned))
 }

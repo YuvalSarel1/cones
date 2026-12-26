@@ -112,6 +112,8 @@ pub struct Agent {
     pub conversation: Option<(PathBuf, String)>,
     pub cwd: PathBuf,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub t3: bool,
     pub transcript: Option<PathBuf>,
     /// The session that started it, by session id.
     pub parent: Option<String>,
@@ -190,6 +192,7 @@ fn remember(root: &Path, agents: &mut Agents, row: &Session) -> Result<u32> {
         a.ended = Some(ended);
     }
     a.number = Some(number);
+    a.t3 = row.is_t3();
     a.harness.clone_from(&row.harness);
     if !row.is_t3()
         && let Some(native) = &row.native_id
@@ -315,6 +318,7 @@ pub fn draft(root: &Path, name: &str) -> Result<Draft, String> {
 /// written again, and what it read from each transcript and ledger.
 #[derive(Default)]
 struct Seen {
+    t3: HashMap<String, show::T3Feed>,
     files: HashMap<PathBuf, (u64, Stat)>,
     /// Per session: transcript length and the last answer in it.
     answers: HashMap<String, (u64, String)>,
@@ -711,26 +715,33 @@ fn files(
     seen: &mut Seen,
 ) -> Result<()> {
     inbox(at)?;
-    let t3 = row.is_some_and(Session::is_t3);
-    if t3 {
-        replace_if(
-            &at.join("log"),
-            format!("T3 Code conversation · cones show {sid}\n").as_bytes(),
-        )?;
-    } else {
+    if !a.t3 {
         log(at, a)?;
+    } else if row.is_some() {
+        // Keep the last good log on a busy or temporarily unavailable database.
+        if t3_log(at, sid, a, seen).is_err() {
+            seen.t3.remove(sid);
+        }
+    } else {
+        seen.t3.remove(sid);
     }
     let notes = notes(state, sid, seen)?;
     let working = row.is_some_and(|r| matches!(r.state, State::Active | State::Started));
     let result = match working {
-        _ if t3 => format!("T3 Code · cones wait {sid} && cones show {sid}\n"),
         true => format!(
             "working: to wait for the answer run: {} {n}\n",
             root.join("wait").display()
         ),
+        false if a.t3 => seen
+            .t3
+            .get(sid)
+            .map(|feed| format!("{}\n", feed.answer))
+            .unwrap_or_default(),
         false => answer(a, sid, seen).map_or(String::new(), |t| format!("{t}\n")),
     };
-    put(seen, &at.join("result"), result.as_bytes(), "", 0o600)?;
+    if !a.t3 || seen.t3.contains_key(sid) {
+        put(seen, &at.join("result"), result.as_bytes(), "", 0o600)?;
+    }
 
     let unsent = super::notes::unsent(&notes);
     let path = at.join(UNSENT);
@@ -879,27 +890,66 @@ fn log(at: &Path, a: &mut Agent) -> Result<()> {
             ),
         );
     }
+    rebuild(&path, a, from + bytes.len() as u64, &text)
+}
+
+fn t3_log(at: &Path, sid: &str, a: &mut Agent, seen: &mut Seen) -> Result<()> {
+    let Some(transcript::Source::T3 { database, .. }) = crate::t3::source(sid) else {
+        return Ok(());
+    };
+    let path = at.join("log");
+    if let Some(feed) = seen.t3.get_mut(sid)
+        && let Some((_, len, ino)) = a.log
+        && let Ok(m) = path.symlink_metadata()
+        && m.is_file()
+        && m.nlink() == 1
+        && m.ino() == ino
+        && m.len() == len
+    {
+        let text = feed.poll(&database, sid, 256)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        if len + text.len() as u64 <= CAP && writable(&path) {
+            let mut f = open(&path, OpenOptions::new().append(true))?;
+            f.write_all(text.as_bytes())?;
+            a.log = Some((0, f.metadata()?.len(), ino));
+            return Ok(());
+        }
+    }
+    let mut feed = show::T3Feed::default();
+    let mut text = feed.poll(&database, sid, 256)?;
+    if text.len() as u64 > CAP {
+        let cut = text.ceil_char_boundary(text.len() - (CAP / 2) as usize);
+        text.replace_range(..cut, "[earlier text omitted]\n");
+    }
+    rebuild(&path, a, 0, &text)?;
+    seen.t3.insert(sid.to_owned(), feed);
+    Ok(())
+}
+
+fn rebuild(path: &Path, a: &mut Agent, shown: u64, text: &str) -> Result<()> {
     // Somebody else's, put there since: left alone.
-    if !writable(&path) {
+    if !writable(path) {
         return Ok(());
     }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
-    let mut f = open(&path, &options);
+    let mut f = open(path, &options);
     // Not a plain file, or also known elsewhere under another name: not the one we made.
     if !f
         .as_ref()
         .is_ok_and(|f| f.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1))
     {
-        remove(&path, false)?;
-        f = open(&path, &options);
+        remove(path, false)?;
+        f = open(path, &options);
     }
     let mut f = f?;
-    mark(&path, FILE)?;
+    mark(path, FILE)?;
     f.set_len(0)?;
     f.write_all(text.as_bytes())?;
     let m = f.metadata()?;
-    a.log = Some((from + bytes.len() as u64, m.len(), m.ino()));
+    a.log = Some((shown, m.len(), m.ino()));
     Ok(())
 }
 

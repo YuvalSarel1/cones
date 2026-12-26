@@ -362,10 +362,39 @@ impl Cache {
                 );
                 document
             }
-            Source::T3 { .. } => Transcript {
-                messages: export(source, &target.harness, None)?.messages,
-                ..Default::default()
-            },
+            Source::T3 {
+                database,
+                session_id,
+            } => {
+                let page = crate::t3::page(
+                    database,
+                    session_id,
+                    0,
+                    cursor.map_or(i64::MAX, |c| c.before as i64),
+                    Some(MAX_MESSAGES),
+                )?;
+                let older = page
+                    .items
+                    .first()
+                    .filter(|_| page.earlier)
+                    .map(|item| Cursor {
+                        before: item.ordinal as u64,
+                        stamp: stamps[0].clone().unwrap(),
+                        forward: false,
+                    });
+                let mut document = Transcript {
+                    older,
+                    earlier: page.earlier,
+                    bytes_read: page.bytes,
+                    ..Default::default()
+                };
+                for item in page.items {
+                    let mut message = t3_message(&item);
+                    document.earlier |= trim_message(&mut message);
+                    document.messages.push(message);
+                }
+                document
+            }
             Source::Run { events, stderr } => read_run(events, stderr, &stamps)?,
             Source::Opencode {
                 database,
@@ -628,6 +657,62 @@ pub struct Export {
     pub matched: Option<usize>,
 }
 
+pub(crate) fn t3_message(item: &crate::t3::Item) -> Message {
+    let v = &item.payload;
+    let field = |key: &str| v[key].as_str();
+    let mut tools = Vec::new();
+    let role = match item.kind.as_str() {
+        "user_message" => Role::User,
+        "assistant_message" => Role::Assistant,
+        "message" => match field("role") {
+            Some("user") => Role::User,
+            Some("assistant") => Role::Assistant,
+            _ => Role::Output,
+        },
+        kind => {
+            let value = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|&key| match &v[key] {
+                        Value::Null => None,
+                        Value::String(s) => Some(capped(s)),
+                        other => Some(capped(&other.to_string())),
+                    })
+                    .unwrap_or_default()
+            };
+            let detail = value(&[
+                "input", "command", "pattern", "query", "patterns", "changes", "title",
+            ]);
+            let name = field("toolName").unwrap_or(if kind == "command_execution" {
+                "command"
+            } else {
+                kind
+            });
+            tools.push(Tool {
+                name: capped(&format!("{name} [{}]", item.status)),
+                input: detail.lines().next().unwrap_or_default().to_owned(),
+                detail,
+                output: value(&["output", "results", "result", "error"]),
+                id: None,
+            });
+            Role::Assistant
+        }
+    };
+    Message {
+        role,
+        text: if tools.is_empty() {
+            plain(field("text").unwrap_or_default())
+        } else {
+            String::new()
+        },
+        tools,
+        at: field("startedAt")
+            .or_else(|| field("createdAt"))
+            .and_then(|s| s.parse().ok()),
+        id: field("id").map(str::to_owned),
+        offset: item.ordinal as u64,
+    }
+}
+
 /// Export a conversation. `tail` keeps that many of the most recent messages; `None` keeps
 /// every one. Reading opens files for reading only: no harness client, no native state.
 pub fn export(source: &Source, harness: &str, tail: Option<usize>) -> Result<Export> {
@@ -697,23 +782,8 @@ pub fn export(source: &Source, harness: &str, tail: Option<usize>) -> Result<Exp
             database,
             session_id,
         } => {
-            for (offset, v) in crate::t3::messages(database, session_id)?
-                .into_iter()
-                .enumerate()
-            {
-                let role = match v["role"].as_str() {
-                    Some("user") => Role::User,
-                    Some("assistant") => Role::Assistant,
-                    _ => Role::Output,
-                };
-                kept.push_back(Message {
-                    role,
-                    text: plain(v["text"].as_str().unwrap_or_default()),
-                    tools: vec![],
-                    at: v["createdAt"].as_str().and_then(|t| t.parse().ok()),
-                    id: v["id"].as_str().map(str::to_owned),
-                    offset: offset as u64,
-                });
+            for item in crate::t3::page(database, session_id, 0, i64::MAX, None)?.items {
+                kept.push_back(t3_message(&item));
                 if tail.is_some_and(|n| kept.len() > n) {
                     kept.pop_front();
                     out.omitted += 1

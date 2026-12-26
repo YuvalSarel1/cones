@@ -55,7 +55,7 @@ Install and authenticate each CLI separately. cones searches `~/.local/bin`, `~/
 [T3 Code threads](harness.md#t3-code-threads) carry `[T3]` in the table and
 `session.kind: "t3"` in JSON. The last tab-separated field carries the marked title
 and model for these threads. Use the row ID with `show`, `send` and `wait` and
-interrupt turns in T3 Code.
+interrupt turns in T3 Code. Use `show ID --follow` to watch messages and tool status.
 
 `cones ls` prints the session list's rows: the runs it shows, then the live sessions no run owns. A run is listed while it is supervised, its agent is live or the dashboard marks its finish unread; an agent its harness reports `done` or `stopped` is not live. `--runs` adds every finished run in the ledger, and `--job` lists that job's whole history. A run the dashboard hid is left out either way. A run's status is its agent's state while that agent is live, and its cost is its session's, which may have gone on after the run. `--job` and `--status` narrow the read; naming a job leaves the sessions out, since a session belongs to no job.
 

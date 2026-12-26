@@ -235,6 +235,92 @@ fn render_message(message: &transcript::Message) -> String {
     out
 }
 
+/// T3 mutates running items in place. Remember only the open ones and the
+/// high water mark so a burst between polls cannot push unseen items off a tail.
+#[derive(Default)]
+pub(crate) struct T3Feed {
+    stamp: Option<crate::opencode::Fingerprint>,
+    next: i64,
+    open: std::collections::BTreeMap<i64, String>,
+    pub answer: String,
+    partial: Option<i64>,
+}
+
+impl T3Feed {
+    pub fn poll(&mut self, database: &Path, id: &str, tail: usize) -> Result<String> {
+        let stamp = crate::opencode::fingerprint(database)?;
+        if self.stamp.as_ref() == Some(&stamp) {
+            return Ok(String::new());
+        }
+        let from = self.open.keys().next().copied().unwrap_or(self.next);
+        let page = crate::t3::page(
+            database,
+            id,
+            from,
+            i64::MAX,
+            self.stamp.is_none().then_some(tail),
+        )?;
+        let mut out = String::new();
+        if page.earlier {
+            let _ = writeln!(
+                out,
+                "[earlier messages omitted; cones show {id} --all prints them]"
+            );
+        }
+        for item in page.items {
+            let old = self.open.remove(&item.ordinal);
+            if item.ordinal < self.next && old.is_none() {
+                continue;
+            }
+            self.next = self.next.max(item.ordinal.saturating_add(1));
+            let message = transcript::t3_message(&item);
+            let text = render_message(&message);
+            let finished = matches!(
+                item.status.as_str(),
+                "completed" | "failed" | "cancelled" | "interrupted"
+            ) && item.payload["streaming"] != true;
+            if item.status == "completed"
+                && finished
+                && message.role == transcript::Role::Assistant
+                && !message.text.is_empty()
+                && item.payload["phase"] != "commentary"
+            {
+                self.answer = message.text;
+            }
+            // Leave the line open for the next chunk. If a tool intervenes,
+            // start a new line and identify a rewritten item explicitly.
+            let mut text = text;
+            let partial = !finished && item.kind == "assistant_message";
+            if partial {
+                text.pop();
+            }
+            if old.as_ref() != Some(&text) {
+                let suffix = old.as_ref().and_then(|prev| text.strip_prefix(prev));
+                if self.partial.is_some()
+                    && (self.partial != Some(item.ordinal) || suffix.is_none())
+                {
+                    out.push('\n');
+                }
+                match suffix {
+                    Some(delta) if self.partial == Some(item.ordinal) => out.push_str(delta),
+                    _ => {
+                        if old.is_some() {
+                            out.push_str("[updated] ");
+                        }
+                        out.push_str(&text);
+                    }
+                }
+                self.partial = partial.then_some(item.ordinal);
+            }
+            if !finished {
+                self.open.insert(item.ordinal, text);
+            }
+        }
+        self.stamp = Some(stamp);
+        Ok(out)
+    }
+}
+
 /// What `--follow` has printed: the absolute index of the last message and its text.
 #[derive(Default)]
 struct Followed {
@@ -287,6 +373,20 @@ pub fn follow(located: &Located, tail: usize) -> Result<()> {
     let sigint = signal_hook::flag::register(signal_hook::consts::SIGINT, cancelled.clone())?;
     let mut followed = Followed::default();
     let mut out = std::io::stdout();
+    if let transcript::Source::T3 {
+        database,
+        session_id,
+    } = &located.source
+    {
+        let mut feed = T3Feed::default();
+        while !cancelled.load(Ordering::Relaxed) {
+            out.write_all(feed.poll(database, session_id, tail)?.as_bytes())?;
+            out.flush()?;
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        signal_hook::low_level::unregister(sigint);
+        return Ok(());
+    }
     let first = transcript::export(&located.source, &located.key.harness, Some(tail))?;
     if first.omitted > 0 {
         writeln!(

@@ -6,8 +6,8 @@
 [configured hosts](config.md#hosts). Agents and people read it with files and act on it with six
 commands. Any agent that can run a shell command can see, message, wait for, start, fork and
 stop other agents where their harness supports it. [T3 Code threads](harness.md#t3-code-threads)
-show `[T3]` and the selected model in `ps`. Use the number to send and the T3 ID
-in `status` with `cones show` or `cones wait`. A background process writes ordinary
+show `[T3]` and the selected model in `ps`. Use the number with `send` and `wait`,
+follow commands and replies with `tail -f ~/agents/N/log`, or read `N/result`. A background process writes ordinary
 files. Nothing is mounted.
 
 ```sh

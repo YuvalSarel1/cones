@@ -70,9 +70,10 @@ fn fixture(home: &Path, project: &Path) -> Connection {
     let cli = home.join(".local/bin/t3");
     fs::write(&cli,r#"#!/bin/sh
 set -eu
-test "$#" = 6 && test "$1 $2 $3" = "thread send --base-dir" && test "$4" = "$HOME/.t3" && test "$6" = "-" || exit 12
-cat > "$HOME/$5.sent"
+test "$#" = 7 && test "$1 $2 $3" = "thread send --base-dir" && test "$4" = "$HOME/.t3" && test "$5" = "--json" && test "$7" = "-" || exit 12
+cat > "$HOME/$6.sent"
 test ! -e "$HOME/fail" || { echo private-diagnostic >&2; exit 1; }
+printf '{"threadId":"%s","runId":"queued"}' "$6"
 "#).unwrap();
     fs::set_permissions(cli, fs::Permissions::from_mode(0o755)).unwrap();
     db
@@ -178,15 +179,48 @@ fn one_owner_per_thread_and_native_alias() {
     assert!(worker.wait().unwrap().success());
 }
 
+fn streaming(db: &Connection) {
+    db.execute_batch(r#"
+    CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,run_id TEXT,ordinal INTEGER,type TEXT,status TEXT,payload_json TEXT);
+    CREATE INDEX item_order ON orchestration_v2_projection_turn_items(thread_id,ordinal);
+    INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('thread-c','c',1,'user_message','completed','{"text":"first prompt"}'),
+    ('thread-c','c',2,'command_execution','running','{"input":"echo visible"}'),
+    ('thread-a','a',1,'user_message','completed','{"text":"earlier note"}'),
+    ('thread-a','a',2,'dynamic_tool','running','{"toolName":"Read","input":{"path":"README.md"}}');
+    UPDATE orchestration_v2_projection_runs SET status='running' WHERE run_id='c';
+    "#).unwrap();
+}
+
 #[test]
 fn dashboard_watches_t3_without_joining_a_native_client() {
     let mut d = Dashboard::new("t3-dashboard", &["grok"]);
-    fixture(&d.home(), &d.project());
+    let db = fixture(&d.home(), &d.project());
+    streaming(&db);
     d.start();
     d.wait_text("[T3] Trial c");
     d.select_down("Trial c");
     d.burst("watch", b"\r");
-    d.wait_text("assistant reply c");
+    d.wait_text("echo visible");
+    d.wait_text("running");
+    db.execute_batch(r#"UPDATE orchestration_v2_projection_turn_items SET status='completed' WHERE thread_id='thread-c';
+    INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('thread-c','c',3,'reasoning','completed','{"text":"hidden"}'),
+    ('thread-c','c',4,'assistant_message','running','{"text":"partial reply"}');"#).unwrap();
+    d.wait_text("partial reply");
+    d.wait_text("completed");
+    db.execute_batch(r#"UPDATE orchestration_v2_projection_turn_items SET status='completed',payload_json='{"text":"partial reply finished"}' WHERE ordinal=4;"#).unwrap();
+    d.wait_text("partial reply finished");
+    let show = run(&d, &["show", "thread-c", "--json"]);
+    let doc: Value = serde_json::from_str(&show).unwrap();
+    let messages = doc["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["text"], "first prompt");
+    assert_eq!(
+        messages[1]["tools"][0],
+        json!({"name":"command [completed]","input":"echo visible"})
+    );
+    assert_eq!(messages[2]["text"], "partial reply finished");
     d.quit();
 }
 
@@ -194,7 +228,8 @@ fn dashboard_watches_t3_without_joining_a_native_client() {
 #[test]
 fn folder_lists_pidless_claude() {
     let mut f = crate::folder_common::Folder::new();
-    fixture(f.home(), &f.work);
+    let db = fixture(f.home(), &f.work);
+    streaming(&db);
     f.start_serve();
     f.pass();
     let ps = f.read("ps").unwrap();
@@ -208,10 +243,15 @@ fn folder_lists_pidless_claude() {
     );
     assert!(!ps.contains("Trial b"));
     let n = line.split_whitespace().next().unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let log = f.agents().join(n).join("log");
+    let ino = log.metadata().unwrap().ino();
+    let before = fs::read_to_string(&log).unwrap();
+    assert!(before.contains("Read [running]") && before.contains("README.md"));
     assert!(
-        f.read(&format!("{n}/log"))
+        f.read(&format!("{n}/result"))
             .unwrap()
-            .contains("cones show thread-a")
+            .starts_with("working")
     );
     let sent = f.cones(&["folder", "send", n, "from folder"]);
     assert!(sent.status.success(), "{sent:?}");
@@ -219,6 +259,51 @@ fn folder_lists_pidless_claude() {
         fs::read_to_string(f.home().join("thread-a.sent"))
             .unwrap()
             .contains("from folder")
+    );
+    db.execute_batch(r#"UPDATE orchestration_v2_projection_turn_items SET status='completed' WHERE thread_id='thread-a';
+    UPDATE orchestration_v2_projection_runs SET status='completed' WHERE run_id='a';
+    INSERT INTO orchestration_v2_projection_runs VALUES('queued','thread-a',3,'queued');
+    INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('thread-a','a',3,'assistant_message','completed','{"text":"older answer"}'),
+    ('thread-a','queued',4,'assistant_message','running','{"text":"note ans"}');"#).unwrap();
+    f.pass();
+    let partial = fs::read_to_string(&log).unwrap();
+    assert!(partial.ends_with("note ans"), "{partial}");
+    assert!(
+        f.read(&format!("{n}/result"))
+            .unwrap()
+            .starts_with("working")
+    );
+    let waiting = f.home().join("waiting");
+    let waiter = f
+        .command(&["folder", "wait", "-t", "10", n])
+        .env("CONES_TEST_WAITING", &waiting)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    crate::folder_common::wait_until("wait selected the queued note", || waiting.exists());
+    db.execute_batch(r#"UPDATE orchestration_v2_projection_runs SET status='completed' WHERE run_id='queued';
+    INSERT INTO orchestration_v2_projection_runs VALUES('later','thread-a',4,'completed');
+    UPDATE orchestration_v2_projection_turn_items SET status='completed',payload_json='{"text":"note answer"}' WHERE run_id='queued';
+    INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('thread-a','later',5,'assistant_message','completed','{"text":"newer answer"}');"#).unwrap();
+    f.pass();
+    let after = fs::read_to_string(&log).unwrap();
+    assert_eq!(log.metadata().unwrap().ino(), ino);
+    assert!(
+        partial.starts_with(&before)
+            && after.starts_with(&partial)
+            && after.matches("note answer").count() == 1
+            && after.contains("Read [completed]")
+            && after.ends_with("newer answer\n"),
+        "{after}"
+    );
+    assert_eq!(f.read(&format!("{n}/result")).unwrap(), "newer answer\n");
+    let wait = waiter.wait_with_output().unwrap();
+    assert!(wait.status.success(), "{wait:?}");
+    assert_eq!(
+        String::from_utf8(wait.stdout).unwrap().trim(),
+        "note answer"
     );
 }
 
@@ -437,4 +522,63 @@ exit $?"#
         "{out:?}"
     );
     assert_eq!(notes(&f.state(), "thread-a").unwrap().len(), 1);
+}
+
+#[test]
+fn long_t3_watch_reads_a_page_and_caches_until_wal_changes() {
+    use cones::transcript::{Reader, Source, Target};
+    use std::time::{Duration, Instant};
+    let d = Dashboard::new("t3-long", &["codex"]);
+    let db = fixture(&d.home(), &d.project());
+    streaming(&db);
+    db.execute_batch(r#"
+    PRAGMA journal_mode=WAL;
+    WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+    INSERT INTO orchestration_v2_projection_turn_items
+    SELECT 'thread-b','b',i,'assistant_message','completed',json_object('text',printf('%01024d',i)) FROM seq;
+    "#).unwrap();
+    let target = Target {
+        key: "thread-b".into(),
+        harness: "codex".into(),
+        source: Source::T3 {
+            database: d.home().join(".t3/userdata/statev2.sqlite"),
+            session_id: "thread-b".into(),
+        },
+    };
+    let mut reader = Reader::new().unwrap();
+    let mut read = |cursor| {
+        assert!(reader.request_page(target.clone(), cursor).unwrap());
+        let start = Instant::now();
+        loop {
+            if let Some(r) = reader.poll() {
+                break r.unwrap();
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+    };
+    let first = read(None);
+    let page = first.result.unwrap();
+    assert_eq!(page.messages.len(), 40);
+    assert!(page.messages.last().unwrap().text.ends_with("10000"));
+    assert!(page.earlier && page.bytes_read < 45000 && page.bytes_read > 40000);
+    let mut elapsed = 0.;
+    for _ in 0..100 {
+        let cached = read(None);
+        assert!(cached.cache_hit && cached.bytes_read == 0);
+        elapsed += cached.elapsed_ms;
+    }
+    eprintln!(
+        "T3 10000 items: {} bytes in {:.3}ms, 100 unchanged polls: 0 payload bytes in {:.3}ms",
+        page.bytes_read, first.elapsed_ms, elapsed
+    );
+    let older = read(Some(page.older.clone().unwrap())).result.unwrap();
+    assert!(older.messages.last().unwrap().text.ends_with("9960"));
+    db.execute_batch(r#"INSERT INTO orchestration_v2_projection_turn_items VALUES ('thread-b','b',10001,'command_execution','running','{"input":"echo fresh"}')"#).unwrap();
+    let changed = read(None);
+    assert!(!changed.cache_hit && changed.bytes_read < 45000);
+    let doc = changed.result.unwrap();
+    let tool = &doc.messages.last().unwrap().tools[0];
+    assert_eq!(tool.name, "command [running]");
+    assert_eq!(tool.input, "echo fresh");
 }

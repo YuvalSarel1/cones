@@ -954,7 +954,7 @@ pub(crate) fn message_from(
     sender: Origin<'_>,
 ) -> Result<String, Delivery> {
     if session.is_t3() {
-        return crate::t3::send(&session.session_id, text);
+        return crate::t3::send(&session.session_id, text).map(|_| String::new());
     }
     use std::io::Write;
     let spec = by_name(&session.harness)

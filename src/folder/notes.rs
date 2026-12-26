@@ -30,6 +30,8 @@ pub(super) struct Record {
     #[serde(flatten)]
     pub note: Note,
     pickup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_run: Option<String>,
     pub source: Option<Source>,
     #[serde(default)]
     pub boundary: Option<Boundary>,
@@ -302,7 +304,11 @@ fn deliver(
         record.note.phase = Phase::Delivering { offset };
         save(dir, record)?;
         let note = &record.note;
-        let result = deliver_once(row, state, claude, &note.text, &note.from);
+        let result = if row.is_t3() {
+            crate::t3::send(&row.session_id, &note.text).map(|run| record.t3_run = run)
+        } else {
+            deliver_once(row, state, claude, &note.text, &note.from)
+        };
         crash("after-call");
         record.note.phase = match result {
             Ok(()) => Phase::Sent { offset },
@@ -371,7 +377,7 @@ fn settle(
                 }
             }
             Phase::Delivering { offset } | Phase::Sent { offset }
-                if record.read_through.is_none() =>
+                if record.read_through.is_none() && record.t3_run.is_none() =>
             {
                 let interrupted = matches!(record.note.phase, Phase::Delivering { .. });
                 record.acknowledged |= !interrupted;
@@ -552,6 +558,7 @@ fn enqueue(
             held: false,
         },
         pickup: pickup.map(str::to_owned),
+        t3_run: None,
         source: Source::of(row, claude)?,
         boundary: None,
         acknowledged: false,
@@ -587,8 +594,11 @@ pub fn recover(state: &Path, rows: &[Session]) -> Result<Vec<Note>> {
                 && (super::command::live(r) || super::command::daemon_thread(r))
         });
         changed.extend(settle(&dir, state, &claude, row, &mut records)?);
-        let fin =
-            |r: &Record| r.read_through.is_some() || matches!(r.note.phase, Phase::Unsent { .. });
+        let fin = |r: &Record| {
+            r.t3_run.is_some()
+                || r.read_through.is_some()
+                || matches!(r.note.phase, Phase::Unsent { .. })
+        };
         match (records.iter().all(fin), time(&dir)) {
             (true, Some(at)) => settled.insert(dir, at),
             _ => settled.remove(&dir),
