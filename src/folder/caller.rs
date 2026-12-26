@@ -35,8 +35,26 @@ pub(super) fn identified(rows: &[Session], deadline: Option<Instant>) -> Option<
                 })
                 .map(Caller::Agent);
         }
-        if let Some(row) = rows.iter().find(|s| s.pid == Some(pid) && !s.state.left()) {
+        if let Some(row) = rows
+            .iter()
+            .find(|s| s.caller_pid() == Some(pid) && !s.state.left())
+        {
             return Some(Caller::Agent(row));
+        }
+        // T3 owns a separate stdio app-server. Only a unique writer lock in
+        // that process identifies a folder sender. Environment IDs alone cannot.
+        if rows.iter().any(|s| {
+            s.harness == "codex" && s.t3_identity.as_ref().is_some_and(|i| i.server == pid)
+        }) {
+            let home = codex::home(&crate::fleet::claude_dir().ok()?);
+            let locks = codex::locks(&home, &[child]);
+            let mut candidates = rows
+                .iter()
+                .filter(|s| s.is_t3() && s.harness == "codex" && locks.contains_key(s.native()));
+            if let Some(row) = candidates.next() {
+                return (locks.len() == 1 && candidates.next().is_none())
+                    .then_some(Caller::Agent(row));
+            }
         }
         child = pid;
     }

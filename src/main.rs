@@ -1425,8 +1425,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 return Ok(relay(&said));
             }
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
-            let ids = rows.iter().map(|s| s.session_id.clone());
-            let id = full_id(ids, &id)?;
+            let id = listed_id(&rows, &id)?;
             print!(
                 "{}",
                 cones::coordinator::send_direct(&state, &claude, &rows, &id, &text)?
@@ -1439,8 +1438,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 return Ok(relay(&said));
             }
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
-            let ids = rows.iter().map(|s| s.session_id.clone());
-            let id = full_id(ids, &id)?;
+            let id = listed_id(&rows, &id)?;
             let session = rows
                 .iter()
                 .find(|s| s.session_id == id)
@@ -1451,7 +1449,7 @@ fn execute(cli: Cli) -> Result<i32> {
         }
         Action::Adopt { id, parent, remove } => {
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
-            let id = full_id(rows.iter().map(|s| s.session_id.clone()), &id)?;
+            let id = listed_id(&rows, &id)?;
             let child = rows
                 .iter()
                 .find(|s| s.session_id == id)
@@ -1490,11 +1488,11 @@ fn execute(cli: Cli) -> Result<i32> {
                 return Ok(0);
             };
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
-            let id = full_id(rows.iter().map(|s| s.session_id.clone()), &id)?;
+            let id = listed_id(&rows, &id)?;
             let parent = |id: &str| {
                 rows.iter()
                     .find(|s| s.session_id == id)
-                    .and_then(|s| s.forked_from.as_deref())
+                    .and_then(|s| s.place_parent())
             };
             let to = match change {
                 Some(PlaceChange::Set { place }) => Some(cones::places::Place::parse(&place)?),
@@ -1550,8 +1548,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 return Ok(relay(&said));
             }
             let rows = cones::tui::sessions(&claude, &state, &config::defaults(&jobs_path))?;
-            let ids = rows.iter().map(|s| s.session_id.clone());
-            let id = full_id(ids, &id)?;
+            let id = listed_id(&rows, &id)?;
             let session = rows
                 .iter()
                 .find(|s| s.session_id == id)
@@ -2174,7 +2171,13 @@ fn quote(s: &std::ffi::OsStr) -> String {
     format!("'{}'", s.to_string_lossy().replace('\'', "'\\''"))
 }
 
-/// `id` unchanged, unless it is a prefix of ids `cones ls` prints: that is refused, naming them.
+fn listed_id(rows: &[cones::fleet::Session], id: &str) -> Result<String> {
+    full_id(
+        rows.iter().map(|s| s.session_id.clone()),
+        cones::t3::canonical(rows, id)?,
+    )
+}
+
 /// A live session's full id from `--parent`'s value: a full id, or `self` for the session
 /// running this command.
 fn live_parent(rows: &[cones::fleet::Session], parent: &str) -> Result<String> {
@@ -2184,7 +2187,7 @@ fn live_parent(rows: &[cones::fleet::Session], parent: &str) -> Result<String> {
             .session_id
             .clone());
     }
-    let id = full_id(rows.iter().map(|s| s.session_id.clone()), parent)?;
+    let id = listed_id(rows, parent)?;
     ensure!(
         rows.iter().any(|s| s.session_id == id),
         "--parent {parent}: no live session; `cones ls` lists them"

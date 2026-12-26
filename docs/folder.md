@@ -135,6 +135,12 @@ agent above is the user. A caller with neither, such as a process that detached 
 recorded as `no agent above`. If a Codex daemon cannot identify which thread ran a command,
 `send`, `wait`, `start` and `fork` refuse it.
 
+For T3, a native worker in the parent chain identifies its thread even though the
+listed thread has no process to signal. A Codex app-server directly under T3 can
+identify a sender by its single open thread writer lock. Multiple locks make the
+caller ambiguous and cones refuses delivery. Environment IDs alone cannot establish
+the sender of a folder note.
+
 The sender travels where the harness keeps one: Claude's cross-session envelope and Codex's queued
 message metadata. pi and OpenCode have no such place, so they get the bare text and the sender is
 only in `mail`. A note from the user reaches Claude the same way, so Claude heads it as a message

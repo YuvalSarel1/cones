@@ -362,6 +362,7 @@ fn row(p: &Process, file: Option<(PathBuf, Meta)>) -> Session {
         launched_by: None,
         activity: t.activity,
         moved_to: None,
+        t3_identity: None,
         native_id: None,
     }
 }

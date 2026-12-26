@@ -693,6 +693,7 @@ pub fn rows(home: &Path, procs: &[Process]) -> Result<Vec<Session>> {
                 launched_by: None,
                 activity: Vec::new(),
                 moved_to: None,
+                t3_identity: None,
                 native_id: None,
             })
         })

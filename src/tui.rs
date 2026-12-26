@@ -959,7 +959,7 @@ impl Data {
             .sessions
             .iter()
             .chain(&runs)
-            .filter_map(|s| Some((s.session_id.as_str(), s.forked_from.as_deref()?)))
+            .filter_map(|s| Some((s.session_id.as_str(), s.place_parent()?)))
             .collect();
         let parent = |id: &str| parents.get(id).copied();
         let mut placed: Vec<(&Session, (String, String, String), bool)> = Vec::new();
@@ -4280,7 +4280,11 @@ fn fleet_rows_observed(
     let claims = crate::coordinator::claims(state);
     if !claims.is_empty() {
         for s in &mut out {
-            s.coordinator = claims.contains(&(s.native().to_owned(), s.cwd.clone()));
+            s.coordinator = claims.contains(&(s.native().to_owned(), s.cwd.clone()))
+                || (s.is_t3()
+                    && claims.iter().any(|(id, cwd)| {
+                        *id == s.session_id && crate::coordinator::member(cwd, &s.cwd)
+                    }));
         }
     }
     fleet::sort(&mut out);
@@ -10070,6 +10074,7 @@ pub(crate) fn history_session(entry: &history::Entry) -> Session {
         launched_by: None,
         activity: Vec::new(),
         moved_to: entry.moved_to.clone(),
+        t3_identity: None,
         native_id: None,
     }
 }
@@ -10625,6 +10630,7 @@ pub(crate) fn placeholder(kind: HarnessKind, id: &str, dir: &Path, prompt: &str)
         launched_by: None,
         activity: Vec::new(),
         moved_to: None,
+        t3_identity: None,
         native_id: None,
     }
 }
@@ -13709,7 +13715,7 @@ impl App {
             .sessions
             .iter()
             .find(|s| s.session_id == id)
-            .and_then(|s| s.forked_from.as_deref())
+            .and_then(Session::place_parent)
     }
 
     /// Move a session to `place` through the state file. The file is read first, so
@@ -17830,6 +17836,7 @@ impl App {
             launched_by: None,
             activity: Vec::new(),
             moved_to: None,
+            t3_identity: None,
             native_id: None,
         };
         self.terminals.push(session.clone());
@@ -25793,6 +25800,7 @@ states:
             launched_by: None,
             activity: Vec::new(),
             moved_to: None,
+            t3_identity: None,
             native_id: None,
         }
     }
@@ -25839,6 +25847,7 @@ states:
         );
         // Stopped, it has no launcher and is listed anew, here under a native id it now has.
         let renamed = Session {
+            t3_identity: None,
             native_id: Some(A.into()),
             ..at("pid-1", &sub, None)
         };
@@ -27696,6 +27705,7 @@ while True:
             launched_by: None,
             activity: Vec::new(),
             moved_to: None,
+            t3_identity: None,
             native_id: None,
         });
         app.apply(data);

@@ -110,6 +110,9 @@ pub struct Session {
     /// The conversation a `client_pid` client reports now, when it differs from the row key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_id: Option<String>,
+    /// Local attribution only. Never send a worker PID to control or to another client.
+    #[serde(skip)]
+    pub t3_identity: Option<crate::t3::Identity>,
     #[serde(default = "claude")]
     pub harness: String,
     /// Native kind: Claude `bg`/`interactive`, or Codex `daemon`.
@@ -294,6 +297,37 @@ impl Session {
     pub fn is_t3(&self) -> bool {
         self.kind.as_deref() == Some("t3")
     }
+    pub(crate) fn caller_pid(&self) -> Option<u32> {
+        self.pid.or_else(|| self.t3_identity.as_ref()?.worker)
+    }
+
+    /// A place saved under the native ID before T3 discovery still applies.
+    pub fn place_parent(&self) -> Option<&str> {
+        if self.is_t3() {
+            self.native_id.as_deref()
+        } else {
+            self.forked_from.as_deref()
+        }
+    }
+
+    /// Launch relationships follow a T3 conversation across provider changes.
+    pub(crate) fn relation_id(&self) -> &str {
+        if self.is_t3() {
+            &self.session_id
+        } else {
+            self.native()
+        }
+    }
+
+    pub(crate) fn matches_t3(&self, id: &str) -> bool {
+        self.is_t3()
+            && (self.native() == id
+                || self
+                    .t3_identity
+                    .as_ref()
+                    .is_some_and(|t| t.aliases.iter().any(|a| a == id)))
+    }
+
     /// The conversation id the harness reported: what history, forks and transcripts name.
     pub fn native(&self) -> &str {
         self.native_id.as_deref().unwrap_or(&self.session_id)
@@ -1104,6 +1138,7 @@ fn build(
         harness: claude(),
         kind: v["kind"].as_str().map(Into::into),
         moved_to: (now != launch).then_some(now),
+        t3_identity: None,
         native_id: None,
         cwd: launch,
         state: state(job, v["status"].as_str().unwrap_or("-")),
@@ -3353,6 +3388,7 @@ mod tests {
             launched_by: None,
             activity: Vec::new(),
             moved_to: None,
+            t3_identity: None,
             native_id: None,
         };
         assert!(rename(&session, "  ").is_err(), "a blank title is refused");

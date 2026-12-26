@@ -966,9 +966,10 @@ pub fn wait(
             Ok(rows) => {
                 failures = 0;
                 for (i, id) in ids.iter().enumerate() {
+                    let listed = crate::t3::canonical(&rows, id)?;
                     let row = rows
                         .iter()
-                        .find(|s| s.session_id == *id || s.native_id.as_deref() == Some(id));
+                        .find(|s| s.session_id == listed || s.native_id.as_deref() == Some(listed));
                     if row.is_none() {
                         crate::show::refuse_prefix(
                             id,

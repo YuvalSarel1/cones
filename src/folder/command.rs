@@ -488,6 +488,7 @@ fn resolve(env: &Env, rows: &[Session], id: &str) -> Result<String> {
             return Ok(row.session_id.clone());
         }
     } else {
+        let id = crate::t3::canonical(rows, id)?;
         let mut matches = rows
             .iter()
             .filter(|s| s.session_id == id || s.native() == id);
@@ -744,22 +745,25 @@ pub fn wait(env: &Env, ids: &[String], timeout: Option<Duration>) -> Result<i32>
         let agents = files::load(env.state)?;
         for link in relations::read(env.state)? {
             if link.kind != relations::Kind::Launch
-                || link.parent != me.native()
-                || link.parent_harness.as_ref().unwrap_or(&link.harness) != &me.harness
-                || link
-                    .parent_home
-                    .as_ref()
-                    .is_some_and(|home| *home != harness::home_of(me, env.claude))
+                || !relations::matches_launch(
+                    me,
+                    link.parent_harness(),
+                    &link.parent,
+                    link.parent_home.as_deref(),
+                    Some(&harness::home_of(me, env.claude)),
+                )
             {
                 continue;
             }
             // A PID alone says nothing about which process started there.
             let row = rows.iter().find(|s| {
-                !link.child.is_empty()
-                    && s.native() == link.child
-                    && s.harness == link.harness
-                    && (link.home.as_os_str().is_empty()
-                        || harness::home_of(s, env.claude) == link.home)
+                relations::matches_launch(
+                    s,
+                    &link.harness,
+                    &link.child,
+                    Some(&link.home),
+                    Some(&harness::home_of(s, env.claude)),
+                )
             });
             let session = row.map_or_else(|| link.child.clone(), |s| s.session_id.clone());
             let number = agents

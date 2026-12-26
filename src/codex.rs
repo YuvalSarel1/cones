@@ -1174,6 +1174,7 @@ pub fn rows(codex: &Path, procs: &[Process]) -> Vec<Session> {
                 launched_by: None,
                 activity: t.activity,
                 moved_to: None,
+                t3_identity: None,
                 native_id: None,
             }
         })
@@ -1357,6 +1358,7 @@ pub(crate) fn thread_rows_observed(
                 launched_by: None,
                 activity: tail.activity,
                 moved_to: None,
+                t3_identity: None,
                 native_id: None,
                 session_id: id,
             })

@@ -184,6 +184,7 @@ pub fn sessions(kind: HarnessKind, home: &Path) -> Result<Vec<Session>> {
                 launched_by: None,
                 activity: Vec::new(),
                 moved_to: None,
+                t3_identity: None,
                 native_id: reported.remove(&p.pid),
             })
         })

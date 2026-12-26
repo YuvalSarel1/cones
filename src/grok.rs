@@ -544,6 +544,7 @@ pub fn sessions(home: &Path) -> Result<Vec<Session>> {
             let native = !r.id.is_empty();
             Some(Session {
                 session_id: format!("grok-{}", p.pid),
+                t3_identity: None,
                 native_id: native.then(|| r.id.clone()),
                 harness: "grok".into(),
                 kind: None,

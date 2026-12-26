@@ -49,7 +49,7 @@ pub struct Link {
 }
 
 impl Link {
-    fn parent_harness(&self) -> &str {
+    pub(crate) fn parent_harness(&self) -> &str {
         self.parent_harness.as_deref().unwrap_or(&self.harness)
     }
 }
@@ -106,9 +106,10 @@ pub fn forget_launcher(state: &Path, child: &Session) -> Result<bool> {
     let before = links.len();
     links.retain(|l| {
         !(l.kind == Kind::Launch
-            && l.harness == child.harness
-            && ((!l.child.is_empty() && l.child == child.native())
-                || (l.child_pid.is_some() && l.child_pid == child.pid)))
+            && (matches_launch(child, &l.harness, &l.child, None, None)
+                || (l.harness == child.harness
+                    && l.child_pid.is_some()
+                    && l.child_pid == child.pid)))
     });
     if links.len() == before {
         return Ok(false);
@@ -155,9 +156,9 @@ pub fn launch(
         harness: harness.to_owned(),
         home: row.map(home).unwrap_or_default(),
         cwd: row.map(|s| s.cwd.clone()).unwrap_or_default(),
-        parent: parent.native().to_owned(),
+        parent: parent.relation_id().to_owned(),
         child: match row {
-            Some(s) => s.native().to_owned(),
+            Some(s) => s.relation_id().to_owned(),
             None if named => id.to_owned(),
             None => String::new(),
         },
@@ -188,6 +189,26 @@ fn load(state: &Path) -> Result<Vec<Link>> {
     }
 }
 
+/// The T3 thread ID is independent of the provider serving this turn.
+/// Older links use a native ID scoped to the harness and home.
+pub(crate) fn matches_launch(
+    s: &Session,
+    harness: &str,
+    id: &str,
+    home: Option<&Path>,
+    actual: Option<&Path>,
+) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    if s.is_t3() && s.session_id == id {
+        return true;
+    }
+    s.harness == harness
+        && (s.native() == id || s.matches_t3(id))
+        && home.is_none_or(|h| h.as_os_str().is_empty() || actual == Some(h))
+}
+
 /// Mark each listed fork with its parent's id, and, with `launches`, each listed launch with
 /// the id its launcher is listed under now. A launcher listed by its process is found by
 /// that pid once its harness names it.
@@ -200,11 +221,8 @@ pub fn apply(links: &[Link], claude: &Path, sessions: &mut [Session], launches: 
     // native id is checked first, so only a launch its harness never named is exposed.
     let is = |i: usize, harness: &str, home: Option<&Path>, id: &str, pid: Option<u32>| {
         let s = &sessions[i];
-        s.harness == harness
-            && ((!id.is_empty()
-                && s.native() == id
-                && home.is_none_or(|h| h.as_os_str().is_empty() || homes[i].as_deref() == Some(h)))
-                || pid.is_some_and(|p| s.pid == Some(p)))
+        matches_launch(s, harness, id, home, homes[i].as_deref())
+            || (s.harness == harness && pid.is_some_and(|p| s.pid == Some(p)))
     };
     let mut forks = Vec::new();
     let mut launchers = Vec::new();

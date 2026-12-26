@@ -245,3 +245,196 @@ fn custom_home_worktree_and_disabled_provider() {
             .any(|r| r["id"] == "thread-b" && r["session"]["cwd"] == json!(d.path("elsewhere")))
     );
 }
+
+#[test]
+fn caller_and_native_ids_follow_the_listed_thread() {
+    let d = Dashboard::new("t3-caller", &["claude", "codex", "grok"]);
+    d.install("claude", "fake_claude_fleet.py");
+    let db = fixture(&d.home(), &d.project());
+    let daemon = d.home().join(".codex/app-server-daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::write(
+        daemon.join("app-server.pid"),
+        json!({"pid":std::process::id()}).to_string(),
+    )
+    .unwrap();
+    let cli = d.home().join(".local/bin/codex");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+echo '{"socketPath":"/tmp/fixture.sock","cliVersion":"0.162.1"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o755)).unwrap();
+    let claude = [("CLAUDE_CODE_SESSION_ID", "native-a")];
+    let codex = [("CODEX_THREAD_ID", "native-b")];
+    let as_agent = |args: &[&str], env: &[(&str, &str)]| {
+        let out = d.cli(args, env);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (env, id, child) in [
+        (&claude, "thread-a", "codex"),
+        (&codex, "thread-b", "claude"),
+    ] {
+        let launch = as_agent(
+            &[
+                "launch",
+                "--dir",
+                ".",
+                "--harness",
+                child,
+                "--parent",
+                "self",
+                "--print-command",
+                "hi",
+            ],
+            env,
+        );
+        assert!(launch.contains(child) && launch.contains("hi"), "{launch}");
+        assert!(as_agent(&["coordinator", "tick"], env).starts_with(&format!("self={id} ")));
+    }
+    as_agent(&["adopt", "native-b"], &claude);
+    let row = |id: &str| {
+        run(&d, &["ls", "--json"])
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|r| r["id"] == id)
+            .unwrap()["session"]
+            .clone()
+    };
+    assert_eq!(row("thread-b")["launched_by"], "thread-a");
+    // A placement saved by an older cones still applies when the T3 row takes over.
+    let mut places = cones::places::Places::load(&d.path("state"));
+    places.set(
+        "native-b",
+        cones::places::Place::parse("# earlier").unwrap(),
+        |_| None,
+    );
+    places.save(&d.path("state")).unwrap();
+    assert_eq!(run(&d, &["place", "thread-b"]).trim(), "# earlier");
+    run(&d, &["place", "native-b", "set", "# review"]);
+    assert_eq!(run(&d, &["place", "thread-b"]).trim(), "# review");
+    assert_eq!(run(&d, &["wait", "native-b"]), "native-b\tblocked\n");
+    as_agent(&["send", "native-c", "hello"], &codex);
+    let sent = || fs::read_to_string(d.home().join("thread-c.sent")).unwrap();
+    assert!(
+        sent().contains("codex session thread-b") && sent().contains("cones send thread-b "),
+        "{}",
+        sent()
+    );
+    assert!(as_agent(&["coordinator", "claim"], &claude).contains("session=thread-a"));
+    assert_eq!(row("thread-a")["coordinator"], true);
+    assert!(!d.cli(&["comms", "mail"], &codex).status.success());
+    assert!(!d.cli(&["coordinator", "claim"], &codex).status.success());
+    as_agent(&["comms", "mail"], &claude);
+    as_agent(&["comms", "send", "native-c", "check"], &claude);
+    assert!(
+        sent().contains("[coordinator, not the owner]") && sent().contains("send thread-a "),
+        "{}",
+        sent()
+    );
+    assert!(
+        as_agent(
+            &["comms", "wait", "--id", "native-b", "--timeout", "5"],
+            &claude
+        )
+        .contains("thread-b\tblocked")
+    );
+    as_agent(&["coordinator", "claim", "--release"], &claude);
+    db.execute_batch(r#"
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES
+        ('replacement','claudeAgent','claudeAgent','idle','{"nativeThreadRef":{"nativeId":"changed"}}','thread-b');
+        UPDATE orchestration_v2_projection_threads SET active_provider_thread_id='replacement' WHERE thread_id='thread-b'
+    "#).unwrap();
+    run(&d, &["send", "native-b", "after handoff"]);
+    assert!(
+        fs::read_to_string(d.home().join("thread-b.sent"))
+            .unwrap()
+            .contains("after handoff")
+    );
+    assert_eq!(run(&d, &["wait", "native-b"]), "native-b\tblocked\n");
+    assert!(as_agent(&["coordinator", "tick"], &codex).starts_with("self=- "));
+    assert_eq!(row("thread-b")["launched_by"], "thread-a");
+    assert_eq!(row("thread-b")["harness"], "claude");
+    assert_eq!(run(&d, &["place", "changed"]).trim(), "# review");
+    run(&d, &["adopt", "changed", "--remove"]);
+    assert!(row("thread-b")["launched_by"].is_null());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn folder_sender_is_the_worker_or_unique_app_server_thread() {
+    use cones::folder::{Sender, notes};
+    let mut f = crate::folder_common::Folder::new();
+    fixture(f.home(), &f.work);
+    let jobs = f.home().join("jobs.yaml");
+    fs::write(
+        &jobs,
+        fs::read_to_string(&jobs)
+            .unwrap()
+            .replace("codex_enabled: false", "codex_enabled: true"),
+    )
+    .unwrap();
+    let registry = f.claude().join("sessions");
+    fs::create_dir_all(&registry).unwrap();
+    let pid = std::process::id();
+    let file = registry.join(format!("{pid}.json"));
+    fs::write(
+        &file,
+        json!({"sessionId":"native-a","pid":pid,"kind":"interactive","cwd":f.work,"status":"busy"})
+            .to_string(),
+    )
+    .unwrap();
+    f.start_serve();
+    let out = f
+        .command(&["folder", "send", "native-b", "hello"])
+        .env("CODEX_THREAD_ID", "native-b")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let posted = notes(&f.state(), "thread-b").unwrap();
+    assert!(
+        matches!(&posted[0].from, Sender::Agent{session_id,harness,..} if session_id=="thread-a"&&harness=="claude"),
+        "{posted:?}"
+    );
+    fs::remove_file(file).unwrap();
+    let locks = f.home().join(".codex/thread-writer-locks");
+    fs::create_dir_all(&locks).unwrap();
+    for name in ["native-b", "native-d"] {
+        fs::write(locks.join(format!("{name}.lock")), "").unwrap();
+    }
+    // The test process is the fixture's T3 server. Its child holds Codex writer
+    // locks open while the command runs beneath it.
+    let send = |extra: &str| {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                r#"exec 3<"$HOME/.codex/thread-writer-locks/native-b.lock"
+{extra}
+"$HOME/agents/send" native-a hello
+exit $?"#
+            ))
+            .current_dir(&f.work)
+            .env("HOME", f.home())
+            .env("CLAUDE_CONFIG_DIR", f.claude())
+            .env("CODEX_HOME", f.home().join(".codex"))
+            .env("CODEX_THREAD_ID", "native-d")
+            .output()
+            .unwrap()
+    };
+    let out = send("");
+    assert!(out.status.success(), "{out:?}");
+    let posted = notes(&f.state(), "thread-a").unwrap();
+    assert!(
+        matches!(&posted[0].from, Sender::Agent{session_id,harness,..} if session_id=="thread-b"&&harness=="codex"),
+        "{posted:?}"
+    );
+    let out = send(r#"exec 4<"$HOME/.codex/thread-writer-locks/native-d.lock""#);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("cannot identify"),
+        "{out:?}"
+    );
+    assert_eq!(notes(&f.state(), "thread-a").unwrap().len(), 1);
+}

@@ -47,7 +47,14 @@ reports `active`, and an interrupted turn returns to `idle`. The folder is the w
 when present, otherwise the project root. The model is T3's selection, including
 `default` when T3 leaves the choice to the provider.
 
-Use the T3 thread ID from `ls`. The row replaces matching native clients, including
+Use the T3 thread ID from `ls` for scripts. An unambiguous previous native ID
+also works for `send`, `wait`, `comms`, `adopt`, `place` and `--parent`. A message
+goes to the current provider in that T3 conversation. `wait` echoes the ID supplied.
+For `--parent self` and coordinator commands, cones checks the process chain first,
+then matches `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` to the current provider.
+A T3 coordinator holds its claim while its thread is listed in the folder.
+
+The row replaces matching native clients, including
 previous providers after a handoff. `show` and the dashboard preview read T3 message
 text. Enter watches the conversation. `send` and the dashboard's send action pipe the
 note to `t3 thread send`, so T3 handles busy turns and pending questions. `cones wait`

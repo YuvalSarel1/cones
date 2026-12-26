@@ -95,7 +95,7 @@ impl Folder {
 /// subfolder outside that repository is another project, so a coordinator of a hub folder that
 /// holds many projects does not take on every session under it. A folder outside any
 /// repository therefore has only the sessions working in it exactly.
-fn member(folder: &Path, cwd: &Path) -> bool {
+pub(crate) fn member(folder: &Path, cwd: &Path) -> bool {
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let (folder, cwd) = (real(folder), real(cwd));
     if cwd == folder {
@@ -127,12 +127,15 @@ fn hold(dir: &Path) -> Result<File> {
     Ok(f)
 }
 
-/// The live record for one folder, or none. A record whose process has gone is not live: the
-/// coordinator that wrote it cannot release a folder it crashed out of.
+/// A T3 claim follows the listed thread. Other claims expire with their process.
 pub fn status(state: &Path, folder: &Path) -> Option<Value> {
     let record: Value =
         serde_json::from_slice(&fs::read(directory(state, folder).join("status.json")).ok()?)
             .ok()?;
+    if record["t3"] == true {
+        let row = crate::t3::listed(record["session"].as_str()?)?;
+        return member(folder, &row.cwd).then_some(record);
+    }
     fleet::alive(record["pid"].as_u64()? as u32).then_some(record)
 }
 
@@ -165,15 +168,27 @@ pub fn own_session(rows: &[Session]) -> Option<&Session> {
     let mut pid = Some(std::process::id());
     let mut seen = HashSet::new();
     while let Some(current) = pid.filter(|p| *p > 1 && seen.insert(*p)) {
-        if let Some(row) = rows.iter().find(|s| s.pid == Some(current)) {
+        if let Some(row) = rows.iter().find(|s| s.caller_pid() == Some(current)) {
             return Some(row);
         }
         pid = crate::process_info::parent(current);
     }
-    ["CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find_map(|id| rows.iter().find(|s| s.session_id == id))
+    [
+        ("CODEX_THREAD_ID", "codex"),
+        ("CLAUDE_CODE_SESSION_ID", "claude"),
+    ]
+    .into_iter()
+    .find_map(|(name, harness)| {
+        let id = std::env::var(name).ok()?;
+        if let Some(row) = rows.iter().find(|s| s.session_id == id) {
+            return Some(row);
+        }
+        let mut found = rows
+            .iter()
+            .filter(|s| s.harness == harness && s.native_id.as_deref() == Some(&id));
+        let row = found.next()?;
+        found.next().is_none().then_some(row)
+    })
 }
 
 pub fn claim(folder: &Folder, release: bool) -> Result<String> {
@@ -209,7 +224,7 @@ pub fn claim(folder: &Folder, release: bool) -> Result<String> {
     write_atomically(
         &record,
         &json!({
-            "cwd": folder.path, "pid": me.pid, "session": me.session_id, "harness": me.harness,
+            "cwd": folder.path, "pid": me.pid, "t3": me.is_t3(), "session": me.session_id, "harness": me.harness,
         })
         .to_string(),
     )?;
@@ -277,13 +292,17 @@ fn refresh(folder: &Folder, rows: &[Session]) {
 fn foreign_holder(record: &Path, rows: &[Session]) -> Option<String> {
     let live = read_json::<Value>(record).ok()?;
     let held = live["session"].as_str()?;
-    if own_session(rows).is_some_and(|me| me.session_id == held) || own_process(&live) {
+    if own_session(rows).is_some_and(|me| me.session_id == held || me.matches_t3(held))
+        || own_process(&live)
+    {
         return None;
     }
     // Either reading proves the holder is still there: the harness reports its session, or the
     // process it recorded is running. A background session re-hosted since it claimed fails the
     // second and passes the first, which is the whole point of naming the session.
-    let running = rows.iter().any(|s| s.session_id == held)
+    let running = rows
+        .iter()
+        .any(|s| s.session_id == held || s.matches_t3(held))
         || live["pid"]
             .as_u64()
             .is_some_and(|pid| fleet::alive(pid as u32));
@@ -307,6 +326,11 @@ fn own_process(record: &Value) -> bool {
     false
 }
 
+fn owns_thread(record: &Value, rows: &[Session]) -> bool {
+    record["t3"] == true
+        && own_session(rows).is_some_and(|me| me.is_t3() && record["session"] == me.session_id)
+}
+
 /// A folder has one consumer of its inbox and its watcher, and that is whoever holds its claim.
 /// Anyone may send into a folder; two agents reading out of one split a single acknowledgement
 /// cursor between them, so the one that loses a line never learns the line existed.
@@ -314,6 +338,15 @@ fn consumer(folder: &Folder) -> Result<()> {
     let Some(live) = status(&folder.state, &folder.path) else {
         return Ok(());
     };
+    if live["t3"] == true {
+        ensure!(
+            owns_thread(&live, &folder.roster()?),
+            "{} is coordinated by T3 session {}",
+            folder.path.display(),
+            live["session"]
+        );
+        return Ok(());
+    }
     ensure!(
         own_process(&live),
         "{} is coordinated by pid {} (session {}); one agent consumes a folder's inbox and \
@@ -428,7 +461,10 @@ pub fn wait(folder: &Folder, ids: &[String], timeout: Option<Duration>) -> Resul
             known.extend(seen.workers.keys().map(String::as_str));
             known.sort_unstable();
             ids.iter()
-                .map(|id| resolve(&folder.path, &known, id).map(str::to_owned))
+                .map(|id| {
+                    resolve(&folder.path, &known, crate::t3::canonical(&roster, id)?)
+                        .map(str::to_owned)
+                })
                 .collect::<Result<_>>()?
         }
     };
@@ -610,6 +646,7 @@ pub fn send(folder: &Folder, id: &str, text: &str, greet: bool) -> Result<String
         .collect();
     let known: Vec<&str> = roster.iter().map(|s| s.session_id.as_str()).collect();
     let dir = folder.dir();
+    let id = crate::t3::canonical(&fleet_rows, id)?;
     let row = match fleet_rows.iter().find(|s| s.session_id == id) {
         Some(row) => row,
         None => {
@@ -713,7 +750,9 @@ pub fn send_direct(
 /// weigh what it just read, and every one of these is peer input either way.
 fn sender(folder: &Folder, rows: &[Session], greet: bool) -> String {
     let who = match status(&folder.state, &folder.path) {
-        Some(live) if own_process(&live) => "coordinator, not the owner".to_owned(),
+        Some(live) if own_process(&live) || owns_thread(&live, rows) => {
+            "coordinator, not the owner".to_owned()
+        }
         _ => match own_session(rows) {
             Some(me) => format!(
                 "{} session {}, a peer agent, not the owner",

@@ -35,11 +35,17 @@ fn open(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+#[derive(Debug, Clone)]
+pub struct Identity {
+    pub(crate) worker: Option<u32>,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) server: u32,
+}
+
 struct Thread {
     row: Session,
     listed: bool,
     database: PathBuf,
-    aliases: Vec<String>,
 }
 
 // Read one consistent projection, including hidden conversations whose worker
@@ -115,6 +121,11 @@ fn snapshot() -> Result<Vec<Thread>> {
             model: r.get(5)?,
             harness,
             native_id: r.get(7)?,
+            t3_identity: Some(Identity {
+                worker: None,
+                aliases: serde_json::from_str(&r.get::<_, String>(11)?)?,
+                server: pid,
+            }),
             kind: Some("t3".into()),
             state,
             ..Default::default()
@@ -123,19 +134,35 @@ fn snapshot() -> Result<Vec<Thread>> {
             row,
             listed,
             database: database.clone(),
-            aliases: serde_json::from_str(&r.get::<_, String>(11)?)?,
         });
     }
     Ok(threads)
 }
 
 pub(crate) fn merge(rows: &mut Vec<Session>, policy: &Policy) {
-    let Ok(threads) = snapshot() else { return };
+    let Ok(mut threads) = snapshot() else { return };
+    // Keep process ancestry for a native worker we folded into the thread.
+    // A shared daemon is never evidence that one particular thread is the caller.
+    for thread in &mut threads {
+        let row = &mut thread.row;
+        if let Some(identity) = &mut row.t3_identity {
+            identity.worker = rows
+                .iter()
+                .find(|s| {
+                    s.harness == row.harness
+                        && Some(s.native()) == row.native_id.as_deref()
+                        && s.kind.as_deref() != Some("daemon")
+                })
+                .and_then(|s| s.pid);
+        }
+    }
     let owned: std::collections::HashSet<_> = threads
         .iter()
         .flat_map(|t| {
-            t.aliases
+            t.row
+                .t3_identity
                 .iter()
+                .flat_map(|i| &i.aliases)
                 .map(String::as_str)
                 .chain(t.row.native_id.as_deref())
         })
@@ -149,9 +176,31 @@ pub(crate) fn merge(rows: &mut Vec<Session>, policy: &Policy) {
 }
 
 fn lookup(id: &str) -> Option<Thread> {
-    snapshot().ok()?.into_iter().find(|t| {
-        t.row.session_id == id || t.row.native() == id || t.aliases.iter().any(|a| a == id)
-    })
+    snapshot()
+        .ok()?
+        .into_iter()
+        .find(|t| t.row.session_id == id || t.row.matches_t3(id))
+}
+
+/// Resolve a script's saved provider ID to the listed T3 thread. An exact row
+/// always wins. A provider history shared by two threads cannot choose a recipient.
+pub fn canonical<'a>(rows: &'a [Session], id: &'a str) -> Result<&'a str> {
+    if rows.iter().any(|s| s.session_id == id) {
+        return Ok(id);
+    }
+    let mut found = rows.iter().filter(|s| s.matches_t3(id));
+    let Some(row) = found.next() else {
+        return Ok(id);
+    };
+    ensure!(
+        found.next().is_none(),
+        "multiple T3 threads match {id}. Use the thread ID from cones ls"
+    );
+    Ok(&row.session_id)
+}
+
+pub(crate) fn listed(id: &str) -> Option<Session> {
+    lookup(id).filter(|t| t.listed).map(|t| t.row)
 }
 
 pub fn refuse(id: &str) -> Result<()> {
