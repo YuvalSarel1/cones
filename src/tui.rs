@@ -2947,6 +2947,11 @@ fn session_cells(
             .unwrap_or_else(|| s.session_id.chars().take(8).collect()),
         40,
     );
+    let title = if s.is_t3() {
+        format!("[T3] {title}")
+    } else {
+        title
+    };
     let title = match fork {
         Some(depth) => format!("{}↳ {title}", "  ".repeat(depth.min(8))),
         None => title,
@@ -4255,6 +4260,9 @@ fn fleet_rows_observed(
                 .or_default() += started.elapsed().as_secs_f64() * 1000.0;
         }
         out.extend(rows);
+    }
+    if fleet::claude_dir().is_ok_and(|own| own == claude) {
+        crate::t3::merge(&mut out, offered);
     }
     if runs.is_some() {
         // A session a run owns is drawn as that run's row, so it is measured like any other.
@@ -11603,6 +11611,13 @@ impl App {
             // native pane, and entering the row still revives the session.
             Kind::Session(id, _) => {
                 let s = self.data.sessions.iter().find(|s| &s.session_id == id)?;
+                if s.is_t3() {
+                    return Some(transcript::Target {
+                        key: id.clone(),
+                        harness: s.harness.clone(),
+                        source: crate::t3::source(id)?,
+                    });
+                }
                 let spec = harness::by_name(&s.harness)?;
                 let settled = s.pid.is_none()
                     && spec
@@ -14204,6 +14219,10 @@ impl App {
     }
 
     fn rename_selected(&mut self) {
+        if self.selected_session().is_some_and(Session::is_t3) {
+            self.status = "Rename this thread in T3 Code".into();
+            return;
+        }
         if self.remote_session().is_some() {
             self.mode = Mode::Rename(Input::default());
             return;
@@ -15125,6 +15144,9 @@ impl App {
     /// Done Claude background jobs still have a worker; failed or stopped jobs do not. A Codex
     /// thread is joinable only behind the daemon, which `own_terminal` already decides.
     fn joinable(s: &Session) -> bool {
+        if s.is_t3() {
+            return false;
+        }
         harness::by_name(&s.harness).is_some_and(|spec| spec.permits_peek(s))
     }
 
@@ -17014,6 +17036,9 @@ impl App {
     }
 
     fn can_send(&self) -> bool {
+        if self.selected_session().is_some_and(Session::is_t3) {
+            return true;
+        }
         self.selected_session().is_some_and(|s| {
             harness::by_name(&s.harness).is_some_and(|spec| spec.operations.message.is_some())
         })
@@ -17026,6 +17051,9 @@ impl App {
     }
 
     fn can_compact(&self) -> bool {
+        if self.selected_session().is_some_and(Session::is_t3) {
+            return false;
+        }
         self.selected_session().is_some_and(|s| {
             harness::by_name(&s.harness).is_some_and(|spec| spec.operations.compact)
         })
@@ -17276,6 +17304,10 @@ impl App {
     /// one; every other row starts a new session in a launchable harness, seeded with the
     /// conversation as cones exports it. The model is the one ctrl+o set for that harness.
     fn open_fork_menu(&mut self) {
+        if self.selected_session().is_some_and(Session::is_t3) {
+            self.status = "Fork this thread in T3 Code".into();
+            return;
+        }
         if self.remote_session().is_some() {
             if !self.phone_session_there() {
                 return self.fork_there();
@@ -17543,6 +17575,10 @@ impl App {
     /// whose first prompt carries the latest messages of the old one. It is linked under its
     /// parent for display only and has none of the source's tool state, files read or hidden context, and only the tail.
     fn seed_fork(&mut self, entry: history::Entry, kind: HarnessKind) {
+        if let Err(e) = crate::t3::refuse(&entry.key.session_id) {
+            self.status = warning(e.to_string());
+            return;
+        }
         let source = if entry.key.harness == "opencode" {
             transcript::Source::Opencode {
                 database: entry.transcript.clone(),
@@ -18672,6 +18708,10 @@ impl App {
     }
 
     fn stop(&mut self) {
+        if self.selected_session().is_some_and(Session::is_t3) {
+            self.status = "Use Stop in T3 Code to interrupt this thread".into();
+            return;
+        }
         let id = match self.selected().map(|r| r.kind.clone()) {
             Some(Kind::Folder(dir)) => return self.remove_folder(dir),
             Some(Kind::Remote(key, _)) => return self.stop_remote(key),

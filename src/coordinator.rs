@@ -624,7 +624,9 @@ pub fn send(folder: &Folder, id: &str, text: &str, greet: bool) -> Result<String
     let me = own_session(&fleet_rows).filter(|me| me.session_id != id);
     // Between two Claude sessions SendMessage is the native channel: the recipient sees who wrote
     // and answers in the same conversation. A note from cones arrives as an anonymous prompt.
-    if let Some(me) = me.filter(|me| me.harness == "claude" && row.harness == "claude") {
+    if let Some(me) =
+        me.filter(|me| me.harness == "claude" && row.harness == "claude" && !row.is_t3())
+    {
         bail!(
             "{} and {id} are both Claude sessions: use your native SendMessage, \
              which ListAgents addresses. `send` is for workers on other harnesses",

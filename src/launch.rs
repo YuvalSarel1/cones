@@ -271,6 +271,7 @@ pub fn take_over(
     entry: &crate::history::Entry,
     mut rows: Vec<Session>,
 ) -> Result<Launched> {
+    crate::t3::refuse(&entry.key.session_id)?;
     let id = &entry.key.session_id;
     let at = rows
         .iter()

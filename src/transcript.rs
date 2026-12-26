@@ -43,6 +43,10 @@ pub enum Source {
         source: Box<Source>,
         anchor: crate::search::Anchor,
     },
+    T3 {
+        database: PathBuf,
+        session_id: String,
+    },
     Opencode {
         database: PathBuf,
         session_id: String,
@@ -263,7 +267,7 @@ impl Source {
         match self {
             Self::Match { source, .. } => source.stamps(),
             Self::Conversation(path) => Ok(vec![Some(Stamp::of(path)?)]),
-            Self::Opencode { database, .. } => {
+            Self::T3 { database, .. } | Self::Opencode { database, .. } => {
                 let mut stamp = Stamp::of(database)?;
                 stamp.database = Some(crate::opencode::fingerprint(database)?);
                 Ok(vec![Some(stamp)])
@@ -358,6 +362,10 @@ impl Cache {
                 );
                 document
             }
+            Source::T3 { .. } => Transcript {
+                messages: export(source, &target.harness, None)?.messages,
+                ..Default::default()
+            },
             Source::Run { events, stderr } => read_run(events, stderr, &stamps)?,
             Source::Opencode {
                 database,
@@ -624,7 +632,8 @@ pub struct Export {
 /// every one. Reading opens files for reading only: no harness client, no native state.
 pub fn export(source: &Source, harness: &str, tail: Option<usize>) -> Result<Export> {
     ensure!(
-        harness::by_name(harness).is_some_and(|spec| spec.transcript.available),
+        matches!(source, Source::T3 { .. })
+            || harness::by_name(harness).is_some_and(|spec| spec.transcript.available),
         "{harness} keeps no transcript cones can read"
     );
     ensure!(
@@ -681,6 +690,33 @@ pub fn export(source: &Source, harness: &str, tail: Option<usize>) -> Result<Exp
                 at += count;
                 if count < EXPORT_PAGE {
                     break;
+                }
+            }
+        }
+        Source::T3 {
+            database,
+            session_id,
+        } => {
+            for (offset, v) in crate::t3::messages(database, session_id)?
+                .into_iter()
+                .enumerate()
+            {
+                let role = match v["role"].as_str() {
+                    Some("user") => Role::User,
+                    Some("assistant") => Role::Assistant,
+                    _ => Role::Output,
+                };
+                kept.push_back(Message {
+                    role,
+                    text: plain(v["text"].as_str().unwrap_or_default()),
+                    tools: vec![],
+                    at: v["createdAt"].as_str().and_then(|t| t.parse().ok()),
+                    id: v["id"].as_str().map(str::to_owned),
+                    offset: offset as u64,
+                });
+                if tail.is_some_and(|n| kept.len() > n) {
+                    kept.pop_front();
+                    out.omitted += 1
                 }
             }
         }

@@ -191,7 +191,9 @@ fn remember(root: &Path, agents: &mut Agents, row: &Session) -> Result<u32> {
     }
     a.number = Some(number);
     a.harness.clone_from(&row.harness);
-    if let Some(native) = &row.native_id {
+    if !row.is_t3()
+        && let Some(native) = &row.native_id
+    {
         let home = crate::harness::home_of(row, &crate::fleet::claude_dir()?);
         a.conversation = Some((home, native.clone()));
     }
@@ -552,6 +554,11 @@ fn pass(
             .chars()
             .take(24)
             .collect();
+        let name = if row.is_t3() {
+            format!("[T3] {name} ({})", row.model.as_deref().unwrap_or("-"))
+        } else {
+            name
+        };
         let parent = a.parent.as_ref().and_then(|p| numbers.get(p));
         table += &ps_row(
             width,
@@ -674,7 +681,7 @@ pub(super) fn ps_row(
     [number, state, tool, name, parent, folder]: [&str; 6],
 ) -> String {
     let p = width.max(9);
-    format!("{number:<width$}{state:<11}{tool:<8}{name:<26}{parent:<p$}{folder}\n")
+    format!("{number:<width$}{state:<11}{tool:<8}{name:<25} {parent:<p$}{folder}\n")
 }
 
 /// What `status` says first: the agent's state in the folder's words.
@@ -704,10 +711,19 @@ fn files(
     seen: &mut Seen,
 ) -> Result<()> {
     inbox(at)?;
-    log(at, a)?;
+    let t3 = row.is_some_and(Session::is_t3);
+    if t3 {
+        replace_if(
+            &at.join("log"),
+            format!("T3 Code conversation · cones show {sid}\n").as_bytes(),
+        )?;
+    } else {
+        log(at, a)?;
+    }
     let notes = notes(state, sid, seen)?;
     let working = row.is_some_and(|r| matches!(r.state, State::Active | State::Started));
     let result = match working {
+        _ if t3 => format!("T3 Code · cones wait {sid} && cones show {sid}\n"),
         true => format!(
             "working: to wait for the answer run: {} {n}\n",
             root.join("wait").display()
@@ -736,6 +752,12 @@ fn files(
         a.cwd.display(),
         parent.map(|p| p.to_string()).unwrap_or_default()
     );
+    if let Some(row) = row.filter(|r| r.is_t3()) {
+        status += &format!(
+            "source  T3 Code\nmodel   {}\nthread  {sid}\n",
+            row.model.as_deref().unwrap_or("-")
+        );
+    }
     if let Some(why) = super::notes::trouble(&notes) {
         status += &format!("trouble {}, it is in {UNSENT}\n", first_line(why));
     }

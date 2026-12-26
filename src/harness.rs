@@ -369,6 +369,7 @@ fn bind_stdin_prompt(
 
 /// Fork through the native CLI. No transcript copying and no synthetic user turn.
 pub fn fork(entry: &crate::history::Entry, new_id: Option<&str>, policy: &Policy) -> Result<Start> {
+    crate::t3::refuse(&entry.key.session_id)?;
     let mut entry = entry.clone();
     if entry.key.harness == "opencode" {
         entry.transcript = crate::opencode::session_database(
@@ -860,6 +861,7 @@ pub fn codex_resume(home: &Path, id: &str, cwd: &Path) -> Result<std::process::C
 /// not running, and return the new thread's id. The fork skips approvals and the sandbox when
 /// the skip-permissions setting is on, as a launch does.
 pub fn codex_fork(entry: &crate::history::Entry, policy: &Policy) -> Result<String> {
+    crate::t3::refuse(&entry.key.session_id)?;
     let definition = spec(HarnessKind::Codex);
     check_operation(definition, &definition.operations.fork, "fork")?;
     let path = executable("codex", &launch_path())
@@ -951,6 +953,9 @@ pub(crate) fn message_from(
     text: &str,
     sender: Origin<'_>,
 ) -> Result<String, Delivery> {
+    if session.is_t3() {
+        return crate::t3::send(&session.session_id, text);
+    }
     use std::io::Write;
     let spec = by_name(&session.harness)
         .context("unknown session harness")
@@ -1115,6 +1120,10 @@ pub fn rename(
     state: &Path,
     name: &str,
 ) -> Result<()> {
+    ensure!(
+        !session.is_t3(),
+        "T3 Code owns this thread. Use T3 Code for this action."
+    );
     let name = name.trim();
     ensure!(!name.is_empty(), "a name is needed");
     ensure!(
@@ -1176,6 +1185,10 @@ const COMPACT_WITHIN: std::time::Duration = std::time::Duration::from_secs(600);
 /// compacts through the reporter: pi's `compact`, OpenCode's `session.summarize`. A session
 /// whose turn is running is refused, since every harness's own command waits for the turn.
 pub fn compact(session: &crate::fleet::Session, home: &Path, state: &Path) -> Result<()> {
+    ensure!(
+        !session.is_t3(),
+        "T3 Code owns this thread. Use T3 Code for this action."
+    );
     let spec = by_name(&session.harness).context("unknown session harness")?;
     let id = &session.session_id;
     ensure!(
@@ -1277,6 +1290,7 @@ pub fn btw(
     model: Option<&str>,
     timeout: Option<std::time::Duration>,
 ) -> Result<Option<String>> {
+    crate::t3::refuse(&entry.key.session_id)?;
     ensure!(!question.trim().is_empty(), "a question is needed");
     let mut entry = entry.clone();
     if entry.key.harness == "opencode" {
@@ -1736,6 +1750,10 @@ pub fn join(
     home: &Path,
     speculative: bool,
 ) -> Result<std::process::Command> {
+    ensure!(
+        !session.is_t3(),
+        "T3 Code owns this thread. Use T3 Code for this action."
+    );
     let spec = by_name(&session.harness).context("unknown session harness")?;
     let mut command = match spec.session(session.kind.as_deref()).join {
         spec::Join::Unavailable => bail!(own_terminal(&spec.name)),
@@ -1781,6 +1799,7 @@ pub fn resume_history(
     entry: &crate::history::Entry,
     policy: &Policy,
 ) -> Result<std::process::Command> {
+    crate::t3::refuse(&entry.key.session_id)?;
     ensure!(
         entry.cwd.is_dir(),
         "session directory no longer exists: {}",

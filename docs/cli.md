@@ -52,6 +52,11 @@ Install and authenticate each CLI separately. cones searches `~/.local/bin`, `~/
 
 ### Reading runs and sessions
 
+[T3 Code threads](harness.md#t3-code-threads) carry `[T3]` in the table and
+`session.kind: "t3"` in JSON. The last tab-separated field carries the marked title
+and model for these threads. Use the row ID with `show`, `send` and `wait` and
+interrupt turns in T3 Code.
+
 `cones ls` prints the session list's rows: the runs it shows, then the live sessions no run owns. A run is listed while it is supervised, its agent is live or the dashboard marks its finish unread; an agent its harness reports `done` or `stopped` is not live. `--runs` adds every finished run in the ledger, and `--job` lists that job's whole history. A run the dashboard hid is left out either way. A run's status is its agent's state while that agent is live, and its cost is its session's, which may have gone on after the run. `--job` and `--status` narrow the read; naming a job leaves the sessions out, since a session belongs to no job.
 
 On a terminal the rows are a table under folder headings, fitted to its width: state, title, age, harness, cost and the full id. The title is cut to fit, and a narrow terminal drops the harness, then the age. Output with no terminal is the same table, 75 columns wide, when stdout and stderr go to one place, as in a Claude Code `!` command. When stdout is piped or redirected alone, rows are tab-separated for a script: id, job or folder, status, start time, harness, cost, then a run's reason or a session's tokens. Their column names go to stderr, so stdout is rows only; times use your local timezone and include its UTC offset. The model is in `--json`.

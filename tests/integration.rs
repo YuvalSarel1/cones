@@ -49,6 +49,7 @@ mod remote;
 mod runner;
 mod show_screen;
 mod stop;
+mod t3;
 mod terminals;
 mod transcript;
 

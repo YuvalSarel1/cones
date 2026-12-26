@@ -31,6 +31,11 @@ pub fn answer(
     initial: Option<&Session>,
     deadline: Option<Instant>,
 ) -> Result<Outcome> {
+    if initial.is_some_and(Session::is_t3) {
+        return Ok(Outcome::Failed(format!(
+            "T3 Code does not expose folder note receipts. Use cones wait {session} and cones show {session}."
+        )));
+    }
     let mut record = notes::pending(env.state, session, from)?;
     // A test learns here that this waiter has chosen its note, instead of guessing how long
     // a loaded machine takes to get this far.

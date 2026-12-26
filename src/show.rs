@@ -65,6 +65,11 @@ pub fn locate_scoped(
     harness: Option<&str>,
     home: Option<&Path>,
 ) -> Result<Located> {
+    if let Some(thread) = crate::t3::locate(id).filter(|t| {
+        harness.is_none_or(|h| h == t.key.harness) && home.is_none_or(|p| p == t.key.home)
+    }) {
+        return Ok(thread);
+    }
     // A live client names the home it runs against; nothing else has looked for one yet.
     crate::observe::reset();
     crate::fleet::detect_all_homes(claude);
@@ -74,6 +79,7 @@ pub fn locate_scoped(
 /// The history entry `id` names by its full id, for the
 /// commands that act on a conversation rather than print it.
 pub fn entry(claude: &Path, id: &str) -> Result<history::Entry> {
+    crate::t3::refuse(id)?;
     crate::observe::reset();
     crate::fleet::detect_all_homes(claude);
     find_entry(&history::all(&history::sources(claude))?, id, None, None).cloned()

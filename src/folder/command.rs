@@ -40,6 +40,9 @@ impl Env<'_> {
         // The dashboard follows a client through /new and /resume. The folder, its
         // held inboxes and its ledger follow the conversation instead.
         for row in &mut rows {
+            if row.is_t3() {
+                continue;
+            }
             if let Some(id) = &row.native_id {
                 // A resumed Claude conversation can also appear directly,
                 // without its background job. Both rows use its native id.
@@ -443,6 +446,9 @@ fn sender(state: &Path, caller: &Caller) -> Result<Sender> {
 }
 
 pub(super) fn live(row: &Session) -> bool {
+    if row.is_t3() {
+        return true;
+    }
     // A Claude background job reports `done` after each turn while its process idles for the
     // next; its record without a process is the settled one.
     (!row.state.left() || row.harness == "claude" && row.state == crate::fleet::State::Done)
@@ -454,6 +460,9 @@ pub(super) fn live(row: &Session) -> bool {
 /// Also what a Codex start lists before its thread: the launch's placeholder and the client
 /// with no rollout yet. Both leave when the thread appears, which is numbered instead.
 pub(super) fn unlisted(row: &Session) -> bool {
+    if row.is_t3() {
+        return false;
+    }
     let id = &row.session_id;
     row.harness == "codex"
         && (id.starts_with("codex:start:")
@@ -1090,6 +1099,7 @@ pub fn stop(env: &Env, ids: &[String]) -> Result<i32> {
                     .iter()
                     .find(|s| s.session_id == session)
                     .with_context(|| format!("{id} is not a live session"))?;
+                ensure!(!row.is_t3(), "Use Stop in T3 Code to interrupt this thread");
                 let outcome = crate::stop::session(env.state, env.claude, row.native())?;
                 Ok(if daemon_thread(row) {
                     outcome

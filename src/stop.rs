@@ -23,6 +23,7 @@ use std::{
 /// End the work `id` names. Returns the line describing what was stopped; every other outcome,
 /// including an unsupported target, is an error.
 pub fn session(state: &Path, claude: &Path, id: &str) -> Result<String> {
+    crate::t3::refuse(id)?;
     // A Codex thread runs in its daemon, so closing a client that shows it would end nothing.
     // Its id is settled here, before any terminal that might be showing it is considered.
     if let Some(thread) = crate::codex::thread(claude, state, id) {
@@ -227,6 +228,7 @@ pub fn remove(
     rows: &[crate::fleet::Session],
     id: &str,
 ) -> Result<String> {
+    crate::t3::refuse(id)?;
     if let (Some(record), session) = host(state, claude, id)? {
         stop_host(state, &record, session.as_ref())
             .with_context(|| format!("stopping the cones terminal for {id}"))?;
@@ -263,6 +265,10 @@ pub fn remove_session(
     claude: &Path,
     session: &crate::fleet::Session,
 ) -> Result<String> {
+    ensure!(
+        !session.is_t3(),
+        "T3 Code owns this thread. Stop or archive it in T3 Code."
+    );
     let id = session.session_id.as_str();
     let spec = harness::by_name(&session.harness).context("unknown session harness")?;
     let kind = spec.session(session.kind.as_deref());

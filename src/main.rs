@@ -1256,7 +1256,7 @@ fn execute(cli: Cli) -> Result<i32> {
                         host: None,
                         folder: cones::fleet::tilde(&s.cwd),
                         state: s.state.to_string(),
-                        title: s.title.clone().unwrap_or_else(|| "-".into()),
+                        title: list_title(&s),
                         age: s.started.map_or_else(|| "-".into(), cones::fleet::age),
                         harness: s.harness.clone(),
                         cost: cones::cost::display(s.cost_usd, s.cost_info.as_ref()),
@@ -1271,7 +1271,7 @@ fn execute(cli: Cli) -> Result<i32> {
                         local_time(s.started),
                         s.harness,
                         cones::cost::display(s.cost_usd, s.cost_info.as_ref()),
-                        cones::fleet::tokens(&s)
+                        list_detail(&s)
                     );
                 }
             }
@@ -1372,6 +1372,7 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(code
                 | each(&ids, |id| {
                     let id = full_id(rows.iter().map(|s| s.session_id.clone()), id)?;
+                    cones::t3::refuse(&id)?;
                     // An agent that read a worker's report may not know its own later note started a
                     // new turn; stopping would cut that turn off. Only a reported working state refuses.
                     ensure!(
@@ -1574,6 +1575,7 @@ fn execute(cli: Cli) -> Result<i32> {
             let serial = std::sync::Mutex::new(());
             Ok(code
                 | each(&list, |target| -> Result<String> {
+                    cones::t3::refuse(target)?;
                     let target = target.to_owned();
                     // Asked from another machine, where a row was picked: never a job or a folder.
                     let rows_only = std::env::var_os(cones::remote::NO_HOSTS).is_some();
@@ -1698,6 +1700,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 }
                 bail!("ssh could not run here: {}", command.exec());
             }
+            cones::t3::refuse(&id)?;
             let ledger = Ledger::new(&state)?;
             // A live session is joined the way the dashboard's Enter joins it; what has ended
             // is resumed below.
@@ -2345,7 +2348,7 @@ fn remote_row(
             |dir| roster.folder(host, &dir).replace(char::is_control, " "),
         ),
         state: row.status.replace(char::is_control, " "),
-        title: match (job, session.and_then(|s| s.title.clone())) {
+        title: match (job, session.map(list_title)) {
             (Some(job), _) => format!("◆ {job}"),
             (None, title) => title.unwrap_or_else(|| "-".into()),
         },
@@ -2361,10 +2364,27 @@ fn remote_row(
         id: row.id.clone(),
     };
     let last = match session {
-        Some(s) => cones::fleet::tokens(s),
+        Some(s) => list_detail(s),
         None => text(&row.value["terminal"]["reason"]).unwrap_or_else(|| "-".into()),
     };
     (listed, at, last)
+}
+
+fn list_title(s: &cones::fleet::Session) -> String {
+    let title = s.title.as_deref().unwrap_or("-");
+    if s.is_t3() {
+        format!("[T3] {title} ({})", s.model.as_deref().unwrap_or("-"))
+    } else {
+        title.into()
+    }
+}
+
+fn list_detail(s: &cones::fleet::Session) -> String {
+    if s.is_t3() {
+        list_title(s).replace(char::is_control, " ")
+    } else {
+        cones::fleet::tokens(s)
+    }
 }
 
 /// One row of the table `ls` draws for a reader.

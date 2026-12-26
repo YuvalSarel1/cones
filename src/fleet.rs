@@ -103,7 +103,7 @@ impl std::fmt::Display for State {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     /// The row's identity, which the harness definition's launch identity decides; see `identify`.
     pub session_id: String,
@@ -291,6 +291,9 @@ pub fn bars(values: &[f64], bound: f64) -> String {
 }
 
 impl Session {
+    pub fn is_t3(&self) -> bool {
+        self.kind.as_deref() == Some("t3")
+    }
     /// The conversation id the harness reported: what history, forks and transcripts name.
     pub fn native(&self) -> &str {
         self.native_id.as_deref().unwrap_or(&self.session_id)
@@ -308,6 +311,9 @@ impl Session {
 
     /// Only Claude background sessions and Codex daemon threads are joinable.
     pub fn own_terminal(&self) -> bool {
+        if self.is_t3() {
+            return true;
+        }
         crate::harness::by_name(&self.harness).is_none_or(|spec| {
             spec.session(self.kind.as_deref()).join == crate::harness::spec::Join::Unavailable
         })

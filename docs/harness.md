@@ -32,6 +32,33 @@ and Kimi. The [command reference](cli.md#commands) has each verb's rules.
 `wait` needs a reported state, so a session with none never settles. `rm` removes from the
 harness's own list where it keeps one and otherwise stops the verified process.
 
+## T3 Code threads
+
+While the local T3 Code server runs, cones reads its SQLite projections under
+`$T3CODE_HOME/userdata` (default `~/.t3/userdata`) read-only. Missing runtime, dead
+server PID or incompatible tables leave native discovery unchanged. This adapter
+targets the statev2 schema in T3 Code 0.1.17. It does not start a server or pair a client.
+
+The list includes Claude, Codex and Grok threads with a provider record and an enabled
+harness. Archived or deleted threads and projects stay hidden. Settled and snoozed
+threads stay hidden unless working or waiting for input. Other idle and failed threads
+remain visible. Pending requests and waiting runs report `blocked`, work in progress
+reports `active`, and an interrupted turn returns to `idle`. The folder is the worktree
+when present, otherwise the project root. The model is T3's selection, including
+`default` when T3 leaves the choice to the provider.
+
+Use the T3 thread ID from `ls`. The row replaces matching native clients, including
+previous providers after a handoff. `show` and the dashboard preview read T3 message
+text. Enter watches the conversation. `send` and the dashboard's send action pipe the
+note to `t3 thread send`, so T3 handles busy turns and pending questions. `cones wait`
+waits for the thread state. The agents folder points to these commands in `log` and
+`result` because it cannot match a folder note to an individual T3 turn.
+
+Use Stop in T3 Code to interrupt a turn. The CLI has no interrupt command and the
+MCP endpoint requires authentication. Even `stop --force` refuses to kill the provider.
+Native attach, rename, removal, resume, fork, compact and side questions are unavailable
+on T3 threads. Use T3 Code to manage the conversation.
+
 ## Discovery
 
 | Harness | Native home | Live source |

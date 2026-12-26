@@ -31,6 +31,7 @@ pub mod show;
 pub mod sqlite;
 pub mod stop;
 pub mod systemd;
+pub mod t3;
 pub mod terminal;
 pub mod terminal_host;
 pub mod transcript;
